@@ -93,3 +93,6 @@ memory.v1.json
 
 # Generated test output and local editor state
 .coverage*
+
+# Explicitly requested private-repository identity and memory snapshot
+!/data/guest_profiles.sqlite3

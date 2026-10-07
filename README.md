@@ -435,3 +435,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow and [`AGENTS
 ## License
 
 Apache 2.0
+
+## Personal data snapshot
+
+This private repository includes `data/guest_profiles.sqlite3`, an explicitly requested snapshot of local face profiles, face vectors, saved facts, and conversation notes. It contains personal data and is retained in Git history. Runtime changes do not automatically update this snapshot.
+
+To restore it, stop the app, back up the destination database, and copy the snapshot to `guest_profiles.sqlite3` inside the app's instance directory. The current Mac launcher uses `cache/reachy-instance/`. Restart with that same instance directory. Model downloads and credentials are not part of this snapshot.
