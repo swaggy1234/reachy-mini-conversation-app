@@ -4,7 +4,7 @@ Design overview
 - Primary moves (emotions, dances, goto, breathing) are mutually exclusive and run
   sequentially.
 - There is a single control point to the robot: `ReachyMini.set_target`.
-- The control loop runs near 100 Hz and is phase-aligned via a monotonic clock.
+- The control loop runs near 60 Hz and is phase-aligned via a monotonic clock.
 - Idle behaviour starts an infinite `BreathingMove` after a short inactivity delay
   unless listening is active.
 
@@ -24,6 +24,7 @@ Safety
 """
 
 from __future__ import annotations
+import math
 import time
 import logging
 import threading
@@ -38,8 +39,8 @@ from numpy.typing import NDArray
 from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
-from reachy_mini.utils.interpolation import compose_world_offset, linear_pose_interpolation
-from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
+from reachy_mini.utils.interpolation import linear_pose_interpolation
+from reachy_mini_conversation_app.head_control import TrackingAxis, TrackingSettings
 
 
 logger = logging.getLogger(__name__)
@@ -165,7 +166,7 @@ class LoopFrequencyStats:
 
 
 class MovementManager:
-    """Coordinate sequential moves and robot output at 100 Hz.
+    """Coordinate sequential moves and robot output at 60 Hz.
 
     Responsibilities:
     - Own a real-time loop that samples the current primary move (if any) and calls
@@ -178,7 +179,7 @@ class MovementManager:
     Timing:
     - All elapsed-time calculations rely on `time.monotonic()` through `self._now`
       to avoid wall-clock jumps.
-    - The loop attempts 100 Hz
+    - The loop attempts 60 Hz
 
     Concurrency:
     - External threads communicate via `_command_queue` messages.
@@ -187,10 +188,30 @@ class MovementManager:
     def __init__(
         self,
         current_robot: ReachyMini,
+        tracking_settings: TrackingSettings | None = None,
     ):
         """Initialize movement manager."""
         self.current_robot = current_robot
         self._head_tracking = False
+        self.tracking_settings = tracking_settings or TrackingSettings()
+        self._tracking_yaw = TrackingAxis(self.tracking_settings, self.tracking_settings.yaw_limit)
+        self._tracking_pitch = TrackingAxis(self.tracking_settings, self.tracking_settings.pitch_limit)
+        self._tracking_observation: tuple[int, float, float, float] | None = None
+        self._tracking_person: int | None = None
+        self._tracking_seen = 0.0
+        self._tracking_generation = 0
+        self._tracking_active = False
+        self._tracking_applied_person: int | None = None
+        self._gaze_mode = "holding"
+        self._settle_until = 0.0
+        self._search_started = 0.0
+        self._search_targets: deque[float] = deque()
+        self._search_neck_yaw = 0.0
+        self._base_assisting = False
+        self._tracking_body = TrackingAxis(TrackingSettings(kp=2.0, max_speed=0.3, max_acceleration=0.6), 1.0)
+        self._tracking_tick: float | None = None
+        self._tracking_resume_after = 0.0
+        self._gesture_transition: tuple[Move, float, FullBodyPose] | None = None
 
         # Single timing source for durations
         self._now = time.monotonic
@@ -212,9 +233,7 @@ class MovementManager:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._is_listening = False
-        # Speaking pauses tracking; the captured look-at pose anchors queued moves.
         self._is_speaking = False
-        self._track_anchor: NDArray[np.float64] | None = None
         self._last_commanded_pose: FullBodyPose = clone_full_body_pose(self.state.last_primary_pose)
         self._listening_antennas: Tuple[float, float] = self._last_commanded_pose[1]
         self._antenna_unfreeze_blend = 1.0
@@ -290,13 +309,46 @@ class MovementManager:
         """Start or stop following the user's face; thread-safe via the command queue."""
         self._command_queue.put(("set_head_tracking", enabled))
 
-    def set_speaking(self, speaking: bool) -> None:
-        """Pause head tracking while the assistant speaks, resume it afterwards.
+    def request_face_search(self) -> None:
+        """Request one base sweep when the robot is not already following someone."""
+        self._command_queue.put(("search_for_face", None))
 
-        On speaking, the current look-at pose is captured as an anchor so queued
-        moves stay on the user; when speaking stops the head is handed back to
-        daemon tracking. Thread-safe: posted to the worker command queue.
-        """
+    def update_tracking_faces(
+        self,
+        faces: list[tuple[int, float, float]],
+        timestamp: float,
+        captured_head: NDArray[np.float64] | None = None,
+    ) -> None:
+        """Publish a calibrated aim from the detector thread without commanding motion."""
+        with self._status_lock:
+            if not self._head_tracking or not faces:
+                return
+            generation = self._tracking_generation
+            selected = next((face for face in faces if face[0] == self._tracking_person), None)
+            if selected is None:
+                if self._tracking_person is not None and timestamp - self._tracking_seen < 0.5:
+                    return
+                selected = faces[0]
+        person, u, v = selected
+        # Projection uses SDK camera calibration and runs outside the control loop.
+        projected_from = self.current_robot.get_current_head_pose()
+        pose = self.current_robot.look_at_image(round(u), round(v), perform_movement=False)
+        if captured_head is not None:
+            # The detector finishes after the head has moved; anchor the ray to frame receipt.
+            pose[:3, :3] = captured_head[:3, :3] @ projected_from[:3, :3].T @ pose[:3, :3]
+        yaw = math.atan2(float(pose[1, 0]), float(pose[0, 0]))
+        pitch = math.atan2(-float(pose[2, 0]), math.hypot(float(pose[2, 1]), float(pose[2, 2])))
+        if not all(math.isfinite(value) for value in (yaw, pitch, timestamp)):
+            logger.warning("Ignoring nonfinite face-tracking observation")
+            return
+        with self._status_lock:
+            if self._head_tracking and self._tracking_generation == generation:
+                self._tracking_person = person
+                self._tracking_seen = timestamp
+                self._tracking_observation = (person, yaw, pitch, timestamp)
+
+    def set_speaking(self, speaking: bool) -> None:
+        """Record speaking state without interrupting face tracking."""
         self._command_queue.put(("set_speaking", speaking))
 
     def _poll_signals(self, current_time: float) -> None:
@@ -371,34 +423,40 @@ class MovementManager:
             enabled = bool(payload)
             if self._head_tracking == enabled:
                 return
-            self._head_tracking = enabled
-            self._track_anchor = None
-            # set_speaking is gated off while disabled, so its state would go stale across a toggle.
-            self._is_speaking = False
             try:
+                # The app must acquire sole tracking ownership before publishing targets.
+                self.current_robot.stop_head_tracking()
                 if enabled:
-                    self.current_robot.start_head_tracking(weight=1.0)
-                else:
-                    self.current_robot.stop_head_tracking()
+                    self.current_robot.disable_wobbling()
+                    self.current_robot.set_automatic_body_yaw(False)
+                head = self.current_robot.get_current_head_pose() if enabled else self._last_commanded_pose[0]
             except Exception as e:
                 logger.warning("Head-tracking toggle failed: %s", e)
+                return
+            with self._status_lock:
+                self._head_tracking = enabled
+                self._tracking_generation += 1
+                self._tracking_observation = None
+                self._tracking_person = None
+            self._tracking_active = False
+            self._base_assisting = False
+            self._tracking_tick = None
+            self._gaze_mode = "settling" if enabled else "holding"
+            self._settle_until = current_time + self.tracking_settings.settle_time
+            self._search_targets.clear()
+            self.state.last_primary_pose = (head.copy(), self._last_commanded_pose[1], self._last_commanded_pose[2])
+            self._last_commanded_pose = clone_full_body_pose(self.state.last_primary_pose)
+            if isinstance(self.state.current_move, BreathingMove):
+                self.state.current_move = None
+                self.state.move_start_time = None
+                self._breathing_active = False
+            self.state.update_activity()
+        elif command == "search_for_face":
+            if self._head_tracking and self._gaze_mode == "holding":
+                self._gaze_mode = "settling"
+                self._settle_until = current_time + self.tracking_settings.settle_time
         elif command == "set_speaking":
-            if not self._head_tracking:
-                return
-            speaking = bool(payload)
-            if self._is_speaking == speaking:
-                return
-            self._is_speaking = speaking
-            try:
-                if speaking and self.current_robot.get_tracked_face(wait=False).detected:
-                    # Pause only once a face is locked, else speech blocks acquisition.
-                    self._track_anchor = self.current_robot.get_current_head_pose()
-                    self.current_robot.start_head_tracking(weight=0.0)
-                elif not speaking:
-                    self._track_anchor = None
-                    self.current_robot.start_head_tracking(weight=1.0)
-            except Exception as e:
-                logger.warning("Head-tracking speaking handoff failed: %s", e)
+            self._is_speaking = bool(payload)
         else:
             logger.warning("Unknown command received by MovementManager: %s", command)
 
@@ -420,6 +478,13 @@ class MovementManager:
             if self.move_queue:
                 self.state.current_move = self.move_queue.popleft()
                 self.state.move_start_time = current_time
+                if self._tracking_active and not isinstance(self.state.current_move, BreathingMove):
+                    self._gesture_transition = (
+                        self.state.current_move,
+                        current_time,
+                        clone_full_body_pose(self._last_commanded_pose),
+                    )
+                    self.state.move_start_time += 0.5
                 # Any real move cancels breathing mode flag
                 self._breathing_active = isinstance(self.state.current_move, BreathingMove)
                 logger.debug(f"Starting new move, duration: {self.state.current_move.duration}s")
@@ -431,6 +496,7 @@ class MovementManager:
             and not self.move_queue
             and not self._is_listening
             and not self._breathing_active
+            and not self._head_tracking
         ):
             idle_for = current_time - self.state.last_activity_time
             if idle_for >= self.idle_inactivity_delay:
@@ -467,7 +533,7 @@ class MovementManager:
         """Get the primary full body pose from current move or neutral."""
         # When a primary move is playing, sample it and cache the resulting pose
         if self.state.current_move is not None and self.state.move_start_time is not None:
-            move_time = current_time - self.state.move_start_time
+            move_time = max(0.0, current_time - self.state.move_start_time)
             head, antennas, body_yaw = self.state.current_move.evaluate(move_time)
 
             if head is None:
@@ -494,22 +560,122 @@ class MovementManager:
             primary_full_body_pose = (neutral_head_pose, (0.0, 0.0), 0.0)
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
 
-        # Speaking pauses tracking: hold the look-at anchor, overlay emotions on it, dance from neutral.
-        if self._track_anchor is not None:
-            head_pose, antennas, body_yaw = primary_full_body_pose
-            move = self.state.current_move
-            if move is None:
-                head_pose = self._track_anchor.copy()
-            elif isinstance(move, EmotionQueueMove):
-                head_pose = compose_world_offset(self._track_anchor, head_pose)
-            primary_full_body_pose = (head_pose, antennas, body_yaw)
-
         return primary_full_body_pose
 
     def _update_primary_motion(self, current_time: float) -> None:
         """Advance queue state and idle behaviours for this tick."""
         self._manage_move_queue(current_time)
         self._manage_breathing(current_time)
+
+    def _apply_head_tracking(self, pose: FullBodyPose, now: float) -> FullBodyPose:
+        move = self.state.current_move
+        if move is not None and not isinstance(move, BreathingMove):
+            self._tracking_active = False
+            self._base_assisting = False
+            self._tracking_tick = None
+            self._tracking_resume_after = now
+            self._gaze_mode = "holding"
+            self._search_targets.clear()
+            transition = self._gesture_transition
+            if transition is not None and transition[0] is move:
+                fraction = min(1.0, max(0.0, (now - transition[1]) / 0.5))
+                blend = fraction**3 * (10.0 - 15.0 * fraction + 6.0 * fraction**2)
+                start_head, start_antennas, start_yaw = transition[2]
+                head, antennas, yaw = pose
+                if fraction >= 1.0:
+                    self._gesture_transition = None
+                return (
+                    linear_pose_interpolation(start_head, head, blend),
+                    (
+                        start_antennas[0] + blend * (antennas[0] - start_antennas[0]),
+                        start_antennas[1] + blend * (antennas[1] - start_antennas[1]),
+                    ),
+                    start_yaw + blend * (yaw - start_yaw),
+                )
+            return pose
+        self._gesture_transition = None
+        if not self._head_tracking:
+            return pose
+        head = self._last_commanded_pose[0].copy()
+        if not self._tracking_active:
+            self._tracking_yaw.reset(math.atan2(float(head[1, 0]), float(head[0, 0])))
+            self._tracking_pitch.reset(
+                math.atan2(-float(head[2, 0]), math.hypot(float(head[2, 1]), float(head[2, 2])))
+            )
+            self._tracking_body.reset(self._last_commanded_pose[2])
+            self._tracking_applied_person = None
+            self._base_assisting = False
+            self._tracking_active = True
+        dt = 0.0 if self._tracking_tick is None else now - self._tracking_tick
+        self._tracking_tick = now
+        with self._status_lock:
+            observation = self._tracking_observation
+        fresh = (
+            observation is not None
+            and self._tracking_resume_after <= observation[3] <= now
+            and now - observation[3] <= self.tracking_settings.stale_after
+        )
+        if self._gaze_mode == "settling" and now >= self._settle_until:
+            self._gaze_mode = "searching"
+            self._search_started = now
+            origin = self._tracking_body.position
+            self._search_neck_yaw = self._tracking_yaw.position - origin
+            lower = max(-1.0, -self.tracking_settings.yaw_limit - self._search_neck_yaw)
+            upper = min(1.0, self.tracking_settings.yaw_limit - self._search_neck_yaw)
+            self._search_targets = deque(
+                max(lower, min(upper, target))
+                for target in (
+                    origin + self.tracking_settings.search_angle,
+                    origin - self.tracking_settings.search_angle,
+                    origin,
+                )
+            )
+        if fresh and self._gaze_mode != "settling":
+            self._gaze_mode = "tracking"
+            self._search_targets.clear()
+        elif not fresh and self._gaze_mode == "tracking":
+            self._gaze_mode = "holding"
+
+        yaw_target = pitch_target = None
+        if self._gaze_mode == "searching":
+            if now - self._search_started > self.tracking_settings.search_timeout:
+                self._search_targets.clear()
+            if self._search_targets:
+                target = self._search_targets[0]
+                body = self._tracking_body.step(target, dt)
+                if abs(body - target) < 0.02 and abs(self._tracking_body.velocity) < 0.03:
+                    self._search_targets.popleft()
+            else:
+                body = self._tracking_body.step(None, dt)
+                if abs(self._tracking_body.velocity) < 1e-6:
+                    self._gaze_mode = "holding"
+            yaw = self._search_neck_yaw + body
+            pitch = self._tracking_pitch.position
+            self._tracking_yaw.reset(yaw, self._tracking_body.velocity)
+        else:
+            if fresh and observation is not None and self._gaze_mode == "tracking":
+                person, yaw_target, pitch_target, _timestamp = observation
+                if person != self._tracking_applied_person:
+                    self._tracking_yaw.clear_error()
+                    self._tracking_pitch.clear_error()
+                    self._tracking_applied_person = person
+            yaw = self._tracking_yaw.step(yaw_target, dt)
+            pitch = self._tracking_pitch.step(pitch_target, dt)
+            # Head yaw is world-relative: rotating the base beneath it relieves
+            # neck twist without rotating the camera away from the face.
+            neck_yaw = yaw - self._tracking_body.position
+            if yaw_target is None:
+                self._base_assisting = False
+            elif abs(neck_yaw) >= math.radians(20):
+                self._base_assisting = True
+            elif abs(neck_yaw) <= math.radians(8):
+                self._base_assisting = False
+            body = self._tracking_body.step(yaw if self._base_assisting else None, dt)
+        roll = math.atan2(float(head[2, 1]), float(head[2, 2]))
+        head[:3, :3] = create_head_pose(roll=roll, pitch=pitch, yaw=yaw, degrees=False)[:3, :3]
+        result = (head, pose[1], body)
+        self.state.last_primary_pose = clone_full_body_pose(result)
+        return result
 
     def _calculate_blended_antennas(self, target_antennas: Tuple[float, float]) -> Tuple[float, float]:
         """Blend target antennas with listening freeze state and update blending."""
@@ -554,6 +720,9 @@ class MovementManager:
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
         except Exception as e:
+            self._tracking_active = False
+            self._base_assisting = False
+            self._tracking_tick = None
             now = self._now()
             if now - self._last_set_target_err >= self._set_target_err_interval:
                 msg = f"Failed to set robot target: {e}"
@@ -620,13 +789,32 @@ class MovementManager:
             stats.potential_freq,
             self.target_frequency,
         )
+        if self._head_tracking:
+            with self._status_lock:
+                observation = self._tracking_observation
+            age = self._now() - observation[3] if observation is not None else float("inf")
+            logger.debug(
+                "Tracking person=%s age=%.3fs yaw=%.3f pitch=%.3f velocity=(%.3f, %.3f) rad/s",
+                self._tracking_applied_person,
+                age,
+                self._tracking_yaw.position,
+                self._tracking_pitch.position,
+                self._tracking_yaw.velocity,
+                self._tracking_pitch.velocity,
+            )
         stats.reset()
 
     def start(self) -> None:
-        """Start the worker thread that drives the 100 Hz control loop."""
+        """Start the worker thread that drives the 60 Hz control loop."""
         if self._thread is not None and self._thread.is_alive():
             logger.warning("Move worker already running; start() ignored")
             return
+        head = np.asarray(self.current_robot.get_current_head_pose(), dtype=np.float32)
+        joints, antennas = self.current_robot.get_current_joint_positions()
+        if head.shape != (4, 4) or len(joints) != 7 or len(antennas) != 2:
+            raise RuntimeError("Cannot start movement without a valid current robot pose")
+        self.state.last_primary_pose = (head.copy(), (float(antennas[0]), float(antennas[1])), float(joints[0]))
+        self._last_commanded_pose = clone_full_body_pose(self.state.last_primary_pose)
         self._stop_event.clear()
         self._thread = threading.Thread(target=self.working_loop, daemon=True)
         self._thread.start()
@@ -661,6 +849,13 @@ class MovementManager:
                 self.current_robot.stop_head_tracking()
             except Exception as e:
                 logger.warning("Failed to stop head tracking: %s", e)
+        with self._status_lock:
+            self._head_tracking = False
+            self._tracking_generation += 1
+            self._tracking_observation = None
+            self._tracking_person = None
+        self._tracking_active = False
+        self._tracking_tick = None
 
         if not reset_to_neutral:
             return
@@ -721,7 +916,7 @@ class MovementManager:
 
     def working_loop(self) -> None:
         """Run the primary-move control loop with a single set_target() call per tick."""
-        logger.debug("Starting enhanced movement control loop (100Hz)")
+        logger.debug("Starting enhanced movement control loop (60Hz)")
 
         loop_count = 0
         prev_loop_start = self._now()
@@ -744,6 +939,7 @@ class MovementManager:
 
             # 3) Build the primary full-body pose for this tick
             head, antennas, body_yaw = self._get_primary_pose(loop_start)
+            head, antennas, body_yaw = self._apply_head_tracking((head, antennas, body_yaw), loop_start)
 
             # 4) Apply listening antenna freeze or blend-back
             antennas_cmd = self._calculate_blended_antennas(antennas)

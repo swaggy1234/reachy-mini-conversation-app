@@ -48,16 +48,19 @@ def test_wake_up_if_sleeping_enables_motors_before_wake_up() -> None:
     ]
 
 
-def test_wake_up_if_sleeping_skips_non_sleep_head_pose() -> None:
-    """Startup should leave an already-awake robot alone."""
+def test_startup_settles_non_sleep_head_pose_upright() -> None:
+    """A partially lowered or tilted head must not become the tracking baseline."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
 
     assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
 
     robot.get_current_joint_positions.assert_not_called()
-    robot.enable_motors.assert_not_called()
+    robot.enable_motors.assert_called_once_with()
     robot.wake_up.assert_not_called()
+    np.testing.assert_array_equal(robot.goto_target.call_args.kwargs["head"], np.eye(4))
+    assert robot.goto_target.call_args.kwargs["duration"] == 2.0
+    assert robot.goto_target.call_args.kwargs["body_yaw"] == 0.0
 
 
 def test_run_go_to_sleep_tool_uses_runtime_callback() -> None:

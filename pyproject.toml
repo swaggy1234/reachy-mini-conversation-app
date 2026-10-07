@@ -23,6 +23,12 @@ dependencies = [
     "reachy_mini_dances_library",
     "reachy-mini>=1.10.0rc5",
     "mcp>=1.27.1,<2",
+
+    #Local, opt-in guest face and voice recognition
+    "opencv-contrib-python-headless>=4.10,<5",
+    "speechbrain>=1.0,<2",
+    "torch>=2.6,<3",
+    "torchaudio>=2.6,<3",
 ]
 
 [dependency-groups]

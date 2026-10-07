@@ -24,6 +24,7 @@ Conversational app for the Reachy Mini robot combining realtime voice, vision, p
 - [Architecture](#architecture)
 - [Installation](#installation)
 - [Configuration](#configuration)
+- [Local guest recognition](#local-guest-recognition)
 - [Running the app](#running-the-app)
 - [LLM tools](#llm-tools-exposed-to-the-assistant)
 - [Creating and adding tools](#creating-and-adding-tools)
@@ -34,6 +35,7 @@ Conversational app for the Reachy Mini robot combining realtime voice, vision, p
 ## Overview
 
 - Low-latency audio conversation through the Hugging Face realtime backend, using the built-in server or a local endpoint.
+- Local face tracking and opt-in returning-guest recognition, with voice matching on the robot.
 - Vision is handled by the realtime backend when the `camera` tool is used.
 - Layered motion system queues primary moves (dances, emotions, goto poses, breathing) while blending speech-reactive wobble.
 - Async tools integrate motion, camera capture, and MCP Tool Spaces. The optional web UI (`--ui`) manages conversations, personalities, tools, and settings.
@@ -149,6 +151,22 @@ HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime
 
 In the web UI's Settings view, the Connection section lets you choose either the built-in server or a local `host:port` target. The UI writes `HF_REALTIME_CONNECTION_MODE` for you, and the local path writes `HF_REALTIME_WS_URL` with a default of `localhost:8765`.
 
+Startup smoothly returns an already-awake head to an upright neutral pose before searching or tracking. The default profile keeps replies in English unless a language change is explicitly requested.
+
+During face tracking, the base gently follows when head yaw relative to the base exceeds 20°, stopping assistance within 8°. The head keeps its world-relative aim while the base moves. Assistance uses the existing speed and acceleration limits and decelerates when face observations expire. These thresholds are comfort tuning values, not hardware limits.
+
+## Local guest recognition
+
+A single visible person can say **"My name is Sraghvi"** or **"I am Sraghvi"** to name and enroll their face. Until then they appear as `Person #1`, `Person #2`, etc. Introductions are not assigned when several faces are present or the visible person changes during the speech turn. After a brief tracking gap, enrollment compares face embeddings from the start and end of speech before accepting the name. Failed or pending saves are included in conversation context; a spoken greeting alone does not confirm persistence. Duplicate names with a different face are rejected instead of merging two people's history.
+
+Face identity uses aligned, normalized 128-value [OpenCV SFace embeddings](https://docs.opencv.org/4.12.0/d0/dd4/tutorial_dnn_face.html), independent of the yaw/pitch angles used to point the camera. Tracking uses YuNet at up to 640 pixels on the longest image edge to detect angled faces. Its pinned model downloads on first tracking startup into the Hugging Face cache. Identity models download on first enrollment and stay in the instance's `models/faces` cache. Downloads and recognition run in a separate worker; tracking continues if inference is slow or unavailable. Returning faces need two agreeing matches, with a similarity threshold and a margin over the next candidate. These are conservative starting settings, not a guarantee of recognition accuracy.
+
+When exactly one identified person is visible, their completed speech is stored as dated notes (up to 200 per person). The `remember` tool also saves up to 60 concise facts or plans. Only that person's facts and latest eight speech notes enter the conversation context, which refreshes when they return. Unidentified or ambiguous scenes do not receive another person's memories. Times such as "an errand at 12:00" are notes, **not scheduled alarms**; date and AM/PM still need clarification. `forget` removes matching facts/notes, and `forget_guest` deletes the person's face, optional voice, and all associated memory.
+
+Optional voice matching still uses SpeechBrain's ECAPA-TDNN on CPU and requires the explicit phrase **"I consent to save my face and voice as <name>."**, a usable voice sample, and one face in view. Face-only introductions do not load the voice model.
+
+Vectors and personal memory are stored in the local `guest_profiles.sqlite3` with owner-only file permissions. New face enrollments store vectors, not image crops. Existing legacy LBPH samples and voice profiles are preserved, but legacy faces need a fresh introduction to acquire SFace vectors. Raw audio and enrollment crops remain temporary in memory. The identity pipeline does not upload face images or vectors; current-person names and notes are included in the configured conversation backend's context. Existing conversation audio and explicitly requested camera-tool images still use that backend. Recognition is personalization, not authentication.
+
 ## Running the app
 
 Activate your virtual environment, then launch:
@@ -186,6 +204,14 @@ reachy-mini-conversation-app --ui
 The default profile exposes these tools. Use Tools → Tool access to customize any profile.
 Every bundled profile enables `head_tracking` by default; users can still disable it per personality.
 
+On startup, the movement worker begins at the measured robot pose, settles for 0.8 seconds, and performs one slow base sweep left, right, and back. The head keeps its roll, pitch, height, and orientation relative to the base during the sweep. If nobody appears, it stops and holds. Saying **"Hi Reachy"**, **"Hey Reachy"**, or **"Hello Reachy"** requests another sweep through the existing completed-transcription path; this is not an offline wake-word detector. A face entering the camera view can also resume tracking without a new greeting.
+
+The app disables daemon tracking, automatic body-yaw selection, and audio wobbling while it owns movement. Idle breathing is suppressed during tracking/search/hold. The camera worker targets 20 detections per second; the movement owner runs at 60 Hz. These rates intentionally differ. Face observations carry receipt times and the head pose before detection, so projection can compensate for movement during inference. The SDK does not expose the camera exposure timestamp here, so camera/network latency still requires on-robot measurement. Old observations cause smooth deceleration rather than repeated correction from stale pixels. Face recognition runs separately at at most 2.5 Hz and never queues a backlog of frames.
+
+Tracking acquires the largest face and retains its id through brief gaps. It filters angular error and limits angular velocity and acceleration, including braking near angle limits. Dances and explicit moves take priority, with a 0.5-second transition into the gesture; tracking resumes from its last commanded pose and requires a new observation. Speaking alone does not interrupt tracking.
+
+`TrackingSettings` in `head_control.py`, optionally passed to `MovementManager`, contains the tuning values. Defaults: `kp=2.0`, `ki=0.0`, `filter_tau=0.12` seconds, `max_speed=0.6` rad/s, `max_acceleration=1.2` rad/s² per head axis, and a 0.3-second observation timeout. Targets are bounded to ±0.9 radians yaw and ±0.45 radians pitch. Search uses ±0.45-radian base offsets, a maximum base speed of 0.3 rad/s, and 0.6 rad/s² acceleration. The scan ends within the 18-second search budget plus deceleration. Integral action includes anti-windup but is disabled initially. Debug logging reports observation age and commanded angular velocities. Physical smoothness, camera latency, and face-match thresholds still require testing on your robot; explicit gestures are not constrained by these tracking limits.
+
 | Tool | Action | Dependencies |
 |------|--------|--------------|
 | `dance` | Queue a dance from `reachy_mini_dances_library`. | Core install only. |
@@ -195,10 +221,10 @@ Every bundled profile enables `head_tracking` by default; users can still disabl
 | `camera` | Capture the latest camera frame and analyze it with the selected realtime backend. | Core install only. Requires the camera (disable with `--no-camera`). |
 | `idle_do_nothing` | Explicitly remain idle during an idle turn. Not intended for normal conversation turns. | Core install only. |
 | `move_head` | Queue a head pose change (left/right/up/down/front). | Core install only. |
-| `head_tracking` | Follow the user's face with the head, or stop following. | Core install only. Requires a daemon with the `vision` extra and a camera. |
+| `head_tracking` | Follow the user's face with the head, or stop following. | App people detector, calibrated camera, and SDK daemon tracking-disable support. |
 | `go_to_sleep` | Run Reachy's sleep movement and stop the current app after an explicit user request. | Core install only. |
 | `sweep_look` | Sweep Reachy's head left, right, and back to center. | Shared tool, enabled by default in the default profile. |
-| `remember` | Save one short, stable fact about the user for future sessions. | Core install only. Stored in the app instance data directory. |
+| `remember` | Save a useful fact or plan for the identified person. | One identified face; stored in local person memory. |
 | `forget` | Remove a saved memory fact by matching a short query. | Core install only. |
 | `volume_control` | Read or change Reachy's speaker or microphone volume. | Core install only. Uses the daemon REST API; setting the speaker volume plays a short confirmation sound. |
 | `robot_status` | Read one status topic: `name`, `software` (version, update available), `wifi` (IP address, network), `account` (Hugging Face sign-in), `imu` (which way the head is tilted, motion, temperature), `apps` (installed apps). | Core install only. Uses the daemon REST API. The update check and the Wi-Fi network details are wireless-version only; the IP address is reported on any robot. |

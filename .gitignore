@@ -71,3 +71,25 @@ external_content/external_tools/*
 external_content/user_personalities/
 external_content/installed_tool_spaces.json
 external_content/profile_toolsets.json
+
+# Local environments and generated metadata
+.venv*/
+reachy_mini_env/
+
+# Credentials (keep the documented template)
+.env.*
+!.env.example
+
+# Private robot identity, memories, and local checkpoints
+checkpoints/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.sqlite-*
+*.db
+*.db-wal
+*.db-shm
+memory.v1.json
+
+# Generated test output and local editor state
+.coverage*

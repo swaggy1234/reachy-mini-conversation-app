@@ -17,6 +17,8 @@ class Camera(Tool):
         "Use this when the user asks you to look at something, see what they are holding, "
         "check their appearance, describe the scene, or comment on how they look. "
         "Also use it when the user asks what you can see or wants your visual opinion. "
+        "The result includes people_visible, the number of faces the tracker currently sees. "
+        "When asked how many people are there, answer with people_visible. "
         "The camera is live, each call captures the current moment. "
         "If the user asks you to look without saying at what, do not ask for clarification, call this tool and describe what you see. "
     )
@@ -44,13 +46,51 @@ class Camera(Tool):
 
         logger.info("Tool call: camera question=%s", question[:120])
 
+        people_visible = _people_visible(deps.people)
+
         if not deps.camera_enabled:
+            if people_visible:
+                return {"people_visible": people_visible}
             logger.error("Camera is disabled")
             return {"error": "Camera is disabled"}
 
         jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
-        if jpeg_bytes is None:
+        if not jpeg_bytes:
+            jpeg_bytes = _encode_jpeg(deps.reachy_mini.media.get_frame())
+        if not jpeg_bytes:
+            if people_visible:
+                logger.info("Camera still unavailable; reporting people_visible=%s", people_visible)
+                return {"people_visible": people_visible}
             logger.error("No frame available from camera")
             return {"error": "No frame available"}
 
-        return {"b64_im": base64.b64encode(jpeg_bytes).decode("utf-8")}
+        result: dict[str, Any] = {"b64_im": base64.b64encode(jpeg_bytes).decode("utf-8")}
+        if people_visible is not None:
+            result["people_visible"] = people_visible
+        return result
+
+
+def _people_visible(people: Any) -> int | None:
+    """Return how many tracks are visible, or None when no tracker is running."""
+    if people is None:
+        return None
+    try:
+        tracks = people.tracks()
+    except AttributeError:
+        return None
+    return sum(1 for track in tracks if bool(track.visible))
+
+
+def _encode_jpeg(frame: object) -> bytes | None:
+    """Encode a BGR frame when the SDK JPEG grab returns nothing."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    if not isinstance(frame, np.ndarray):
+        return None
+    ok, encoded = cv2.imencode(".jpg", frame)
+    if not ok:
+        return None
+    return encoded.tobytes()

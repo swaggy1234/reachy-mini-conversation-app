@@ -1,31 +1,20 @@
 import time
 import threading
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock
 from collections.abc import Callable
 
 import numpy as np
 import pytest
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini.utils.interpolation import compose_world_offset
 from reachy_mini_conversation_app.moves import (
     BreathingMove,
     MovementManager,
     LoopFrequencyStats,
     clone_full_body_pose,
 )
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, EmotionQueueMove
-
-
-class _FakeMove:
-    """Minimal non-emotion Move stub returning a fixed head pose."""
-
-    def __init__(self, head: np.ndarray) -> None:
-        self._head = head
-        self.duration = 10.0
-
-    def evaluate(self, t: float):
-        return (self._head, np.array([0.0, 0.0]), 0.0)
+from reachy_mini_conversation_app.head_control import TrackingSettings
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
@@ -40,6 +29,8 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
 def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     """Sleep shutdown should stop the movement loop without undoing the sleep pose."""
     robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
     manager = MovementManager(robot)
     started = threading.Event()
 
@@ -59,61 +50,162 @@ def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     robot.goto_target.assert_not_called()
 
 
-def test_head_tracking_follows_speaking() -> None:
-    """Once enabled, tracking owns the head when idle and releases it while the assistant speaks."""
+def test_head_tracking_uses_app_controller_while_speaking() -> None:
+    """Tracking owns idle head motion without starting a second daemon controller."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
-    robot.get_current_joint_positions.return_value = ([0.0] * 6, [0.0, 0.0])
-    manager = MovementManager(robot)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.look_at_image.return_value = create_head_pose(yaw=20)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0.0))
     manager.start()
     try:
-        # The head_tracking tool enables tracking with full weight.
         manager.set_head_tracking(True)
-        assert _wait_for(lambda: call(weight=1.0) in robot.start_head_tracking.call_args_list)
-
-        # Speaking with a locked face captures the anchor and releases the head.
+        assert _wait_for(lambda: manager._head_tracking)
+        manager.update_tracking_faces([(1, 400.0, 240.0)], time.monotonic())
         manager.set_speaking(True)
-        assert _wait_for(lambda: call(weight=0.0) in robot.start_head_tracking.call_args_list)
-        assert _wait_for(lambda: manager._track_anchor is not None)
-
-        # Done speaking hands the head back to tracking.
-        robot.start_head_tracking.reset_mock()
+        assert _wait_for(lambda: manager._is_speaking)
+        assert _wait_for(lambda: float(manager._last_commanded_pose[0][1, 0]) > 0.001)
         manager.set_speaking(False)
-        assert _wait_for(lambda: call(weight=1.0) in robot.start_head_tracking.call_args_list)
-        assert _wait_for(lambda: manager._track_anchor is None)
+        assert _wait_for(lambda: not manager._is_speaking)
+        robot.start_head_tracking.assert_not_called()
+        robot.look_at_image.assert_called_once_with(400, 240, perform_movement=False)
+        manager.set_head_tracking(False)
+        assert _wait_for(lambda: not manager._head_tracking)
     finally:
         manager.stop(reset_to_neutral=False)
 
-    robot.stop_head_tracking.assert_called_once()
+    assert robot.stop_head_tracking.call_count == 2
 
 
-def test_speaking_anchor_composes_emotions_and_holds_dances_from_neutral() -> None:
-    """While speaking: hold the anchor, compose emotions onto it, play dances from neutral."""
+def test_tracking_retains_person_through_brief_miss() -> None:
+    """A second visible face cannot steal the target during a brief detection gap."""
     robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.look_at_image.return_value = np.eye(4)
     manager = MovementManager(robot)
-    anchor = create_head_pose(0, 0, 0, 0, 0, 20, degrees=True)
-    manager._track_anchor = anchor
+    manager._handle_command("set_head_tracking", True, 1.0)
+    manager.update_tracking_faces([(1, 200.0, 200.0), (2, 400.0, 200.0)], 1.0)
+    manager.update_tracking_faces([(2, 400.0, 200.0)], 1.1)
+    assert robot.look_at_image.call_count == 1
+    manager.update_tracking_faces([(2, 400.0, 200.0)], 1.6)
+    robot.look_at_image.assert_called_with(400, 200, perform_movement=False)
+    robot.set_target.assert_not_called()
 
-    # No move: the head holds the captured look-at anchor.
+
+def test_tracking_toggle_failure_does_not_claim_head() -> None:
+    """A daemon that cannot release tracking must not run two controllers."""
+    robot = MagicMock()
+    robot.stop_head_tracking.side_effect = RuntimeError("offline")
+    manager = MovementManager(robot)
+    manager._handle_command("set_head_tracking", True, 1.0)
+    manager.update_tracking_faces([(1, 200.0, 200.0)], 1.0)
+    assert not manager._head_tracking
+    robot.look_at_image.assert_not_called()
+
+
+def test_tracking_gesture_handoff_and_stale_resume() -> None:
+    """A gesture starts at the held gaze; resuming tracking needs a fresh observation."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = create_head_pose(yaw=20)
+    manager = MovementManager(robot)
+    manager._handle_command("set_head_tracking", True, 1.0)
+    pose = manager._get_primary_pose(1.0)
+    held = manager._apply_head_tracking(pose, 1.0)
+    manager._issue_control_command(*held)
+    move = GotoQueueMove(target_head_pose=create_head_pose(yaw=-20))
+    manager.queue_move(move)
+    manager._poll_signals(1.1)
+    manager._update_primary_motion(1.1)
+    start = manager._apply_head_tracking(manager._get_primary_pose(1.1), 1.1)
+    np.testing.assert_allclose(start[0], held[0])
+    manager._apply_head_tracking(manager._get_primary_pose(1.6), 1.6)
+    expected = move.evaluate(0.2)[0]
+    playing = manager._apply_head_tracking(manager._get_primary_pose(1.8), 1.8)
+    np.testing.assert_allclose(playing[0], expected, atol=1e-12)
+    manager._issue_control_command(*playing)
     manager.state.current_move = None
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, anchor)
+    manager._tracking_observation = (1, 0.5, 0.0, 1.7)
+    resumed = manager._apply_head_tracking(manager._get_primary_pose(1.9), 1.9)
+    np.testing.assert_allclose(resumed[0], playing[0], atol=1e-12)
+    held_again = manager._apply_head_tracking(manager._get_primary_pose(1.92), 1.92)
+    np.testing.assert_allclose(held_again[0], playing[0], atol=1e-12)
 
-    # Emotion: composed onto the anchor exactly like the daemon wobble.
-    emotion_head = create_head_pose(0, 0, 0, 0, 0, 15, degrees=True)
-    recorded = MagicMock()
-    recorded.get.return_value = _FakeMove(emotion_head)
-    manager.state.current_move = EmotionQueueMove("happy", recorded)
-    manager.state.move_start_time = manager._now()
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, compose_world_offset(anchor, emotion_head))
 
-    # Any other move (e.g. a dance) plays from its own neutral base, ignoring the anchor.
-    dance_head = create_head_pose(0, 0, 0, 0, 25, 0, degrees=True)
-    manager.state.current_move = _FakeMove(dance_head)
-    manager.state.move_start_time = manager._now()
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, dance_head)
+def test_startup_scan_turns_base_then_holds_without_bobbing() -> None:
+    """A single bounded sweep preserves head attitude and stops when nobody appears."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = create_head_pose(pitch=8, roll=3)
+    manager = MovementManager(robot)
+    manager._handle_command("set_head_tracking", True, 0.0)
+    commands = []
+    for tick in range(1801):
+        now = tick / 60
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        commands.append(pose)
+    assert min(pose[2] for pose in commands) < -0.35
+    assert max(pose[2] for pose in commands) > 0.35
+    for head, _antennas, body in commands:
+        expected = create_head_pose(pitch=8, roll=3, yaw=np.rad2deg(body))
+        np.testing.assert_allclose(head, expected, atol=1e-6)
+    for pose in commands[:40]:
+        assert pose[2] == 0
+    np.testing.assert_allclose(commands[-1][0], commands[-60][0], atol=1e-8)
+    assert manager._gaze_mode == "holding"
+    robot.disable_wobbling.assert_called_once()
+    robot.set_automatic_body_yaw.assert_called_once_with(False)
+    manager.request_face_search()
+    manager._poll_signals(31.0)
+    assert manager._gaze_mode == "settling"
+
+
+def test_face_interrupts_search_without_stopping_base_abruptly() -> None:
+    """Acquisition decelerates the base instead of snapping from scan to tracking."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    previous_body = previous_velocity = 0.0
+    for tick in range(181):
+        now = tick / 60
+        if tick >= 60:
+            manager._tracking_observation = (1, 0.2, 0.0, now)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        velocity = (pose[2] - previous_body) * 60
+        assert abs(velocity - previous_velocity) <= 0.6 / 60 + 1e-8
+        previous_body, previous_velocity = pose[2], velocity
+    assert manager._gaze_mode == "tracking"
+    assert abs(previous_velocity) < 1e-8
+
+
+def test_projection_compensates_for_detection_delay() -> None:
+    """The face ray is anchored to frame receipt, not the later inference completion."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = create_head_pose(yaw=0.4, degrees=False)
+    robot.look_at_image.return_value = create_head_pose(yaw=0.6, degrees=False)
+    manager = MovementManager(robot)
+    manager._handle_command("set_head_tracking", True, 0.0)
+    manager.update_tracking_faces([(1, 400.0, 240.0)], 1.0, create_head_pose(yaw=0.1, degrees=False))
+    assert manager._tracking_observation is not None
+    assert manager._tracking_observation[1] == pytest.approx(0.3)
+
+
+def test_first_command_preserves_awake_pose() -> None:
+    """Starting the worker must not briefly command its neutral constructor pose."""
+    robot = MagicMock()
+    head = create_head_pose(pitch=8, yaw=20)
+    robot.get_current_head_pose.return_value = head
+    robot.get_current_joint_positions.return_value = ([0.2] + [0.0] * 6, [0.1, -0.1])
+    manager = MovementManager(robot)
+    manager.start()
+    try:
+        assert _wait_for(lambda: robot.set_target.called)
+        first = robot.set_target.call_args_list[0].kwargs
+        np.testing.assert_allclose(first["head"], head, atol=1e-6)
+        assert first["body_yaw"] == 0.2
+    finally:
+        manager.stop(reset_to_neutral=False)
 
 
 def test_clone_full_body_pose_is_a_deep_copy() -> None:
@@ -187,3 +279,45 @@ def test_handle_command_queue_and_clear() -> None:
     manager._handle_command("clear_queue", None, now)
     assert len(manager.move_queue) == 0
     assert manager.state.current_move is None
+
+
+@pytest.mark.parametrize("target", [-0.65, 0.65])
+def test_base_relaxes_neck_without_changing_camera_aim(target: float) -> None:
+    """Base assistance preserves world aim and bounds speed and acceleration."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    previous_body = previous_velocity = 0.0
+    for tick in range(601):
+        now = tick / 60
+        manager._tracking_observation = (1, target, 0.0, now)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        velocity = (pose[2] - previous_body) * 60
+        assert abs(velocity) <= 0.3 + 1e-8
+        assert abs(velocity - previous_velocity) <= 0.6 / 60 + 1e-8
+        previous_body, previous_velocity = pose[2], velocity
+    yaw = np.arctan2(pose[0][1, 0], pose[0][0, 0])
+    assert yaw == pytest.approx(target, abs=0.02)
+    assert abs(yaw - pose[2]) < np.deg2rad(9)
+    assert not manager._base_assisting
+    assert abs(previous_velocity) < 1e-8
+
+
+def test_base_assistance_stops_when_face_observations_expire() -> None:
+    """Losing the face decelerates the assisting base to rest."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    for tick in range(181):
+        now = tick / 60
+        if tick < 100:
+            manager._tracking_observation = (1, 0.65, 0.0, now)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        if tick == 99:
+            assert manager._base_assisting
+    assert not manager._base_assisting
+    assert manager._tracking_body.velocity == 0

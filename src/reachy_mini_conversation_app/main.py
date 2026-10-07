@@ -187,6 +187,8 @@ def run(
             logger.error("Please check your configuration and try again.")
             sys.exit(1)
 
+    robot.stop_head_tracking()
+    robot.disable_wobbling()
     app_lifecycle.wake_up_if_sleeping(robot, logger)
 
     movement_manager = MovementManager(current_robot=robot)
@@ -318,11 +320,14 @@ def run(
         sys.exit(1)
 
     # Each async service → its own thread/loop
+    movement_manager.set_head_tracking(not args.no_camera)
     movement_manager.start()
-    # Audio-reactive head motion is driven by the daemon's wobbler, which
-    # taps the media pipeline at push_audio_sample. The console stream pushes
-    # assistant audio through that pipeline directly.
-    robot.enable_wobbling()
+    from reachy_mini_conversation_app.people import PeopleGaze
+
+    people = PeopleGaze(robot, movement_manager, instance_path)
+    deps.people = people
+    people.start()
+    logger.info("Face tracking is on. Attention stays with the current person until they leave.")
 
     timeout_minutes = resolve_app_timeout_minutes()
     if timeout_minutes is not None:
@@ -362,6 +367,7 @@ def run(
         # the shutdown came from the voice go_to_sleep tool the robot is
         # already in the sleep pose; on a plain stop it stays awake and
         # the daemon returns it to neutral once the process exits.
+        people.stop()
         movement_manager.stop(reset_to_neutral=False)
         try:
             robot.disable_wobbling()

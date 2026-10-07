@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from reachy_mini_conversation_app.memory import forget_memory_fact
+from reachy_mini_conversation_app.identity import IdentityStoreError
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -36,7 +37,14 @@ class Forget(Tool):
             logger.warning("forget: empty query")
             return {"error": "query must be a non-empty string"}
 
-        result = forget_memory_fact(deps.instance_path, query=query)
+        try:
+            result = (
+                deps.people.forget_fact(query)
+                if deps.people is not None
+                else forget_memory_fact(deps.instance_path, query=query)
+            )
+        except IdentityStoreError as exc:
+            return {"error": str(exc)}
         if result.removed is None:
             logger.info("Tool call: forget query=%s no_match", query[:120])
             return {"error": f'no memory matched "{query}"; nothing was removed'}

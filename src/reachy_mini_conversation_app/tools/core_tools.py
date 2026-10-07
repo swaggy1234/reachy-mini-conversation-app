@@ -44,6 +44,7 @@ class ToolDependencies:
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
     go_to_sleep: Callable[[], dict[str, Any]] | None = None
+    people: Any = None
 
 
 class ToolSpec(TypedDict):
@@ -190,11 +191,9 @@ def _tool_classes_from_module(module: ModuleType) -> List[type[Tool]]:
     for value in vars(module).values():
         if not inspect.isclass(value) or value.__module__ != module.__name__:
             continue
-        try:
-            is_tool_class = issubclass(value, Tool)
-        except TypeError:
+        if not issubclass(value, Tool):
             continue
-        if value is Tool or not is_tool_class or inspect.isabstract(value) or not value._auto_register:
+        if value is Tool or inspect.isabstract(value) or not value._auto_register:
             continue
         cls_id = id(value)
         if cls_id in seen_class_ids:

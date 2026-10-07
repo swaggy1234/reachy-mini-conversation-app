@@ -58,3 +58,26 @@ async def test_camera_tool_reports_error_when_camera_disabled() -> None:
 
     assert "error" in result
     reachy_mini.media.get_frame_jpeg.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_camera_tool_reports_tracked_people_when_jpeg_missing() -> None:
+    """A missing still photo still reports how many faces the tracker sees."""
+    visible = MagicMock(visible=True)
+    hidden = MagicMock(visible=False)
+    people = MagicMock()
+    people.tracks.return_value = [visible, hidden, visible]
+    reachy_mini = MagicMock()
+    reachy_mini.media.get_frame_jpeg.return_value = None
+    reachy_mini.media.get_frame.return_value = None
+
+    deps = ToolDependencies(
+        reachy_mini=reachy_mini,
+        movement_manager=MagicMock(),
+        camera_enabled=True,
+        people=people,
+    )
+
+    result = await Camera()(deps, question="How many people do you see?")
+
+    assert result == {"people_visible": 2}

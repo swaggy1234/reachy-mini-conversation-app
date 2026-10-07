@@ -1,0 +1,297 @@
+"""Persisted face identity, isolated memory, and optional voice enrollment."""
+
+from types import SimpleNamespace
+from pathlib import Path
+from threading import Event
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+import reachy_mini_conversation_app.people as people
+import reachy_mini_conversation_app.identity as identity
+from reachy_mini_conversation_app.people import PeopleGaze
+from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdentityStore
+from reachy_mini_conversation_app.face_embeddings import FaceEncoder
+
+
+@pytest.fixture
+def face_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace model inference while exercising real persistence and matching."""
+    monkeypatch.setattr(
+        FaceEncoder, "encode", lambda self, image: np.eye(128, dtype=np.float32)[int(image.mean()) % 128]
+    )
+
+
+def _face(value: int = 0) -> np.ndarray:
+    return np.full((160, 160, 3), value, dtype=np.uint8)
+
+
+def test_profiles_persist_vectors_and_isolate_memory(tmp_path: Path, face_vectors: None) -> None:
+    """A returning face restores only its own facts and dated notes."""
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Sraghvi", _face(0))
+    store.enroll("Bob", _face(1))
+    store.remember("Sraghvi", "Likes soccer")
+    store.remember("Sraghvi", "I need to do an errand at 12:00", utterance=True)
+    store.remember("Bob", "Likes tennis")
+    reopened = LocalIdentityStore(tmp_path)
+    assert reopened.recognize_face(_face(0)) == "Sraghvi"
+    assert reopened.recognize_face(_face(1)) == "Bob"
+    assert reopened.recognize_face(_face(2)) is None
+    assert [fact.text for fact in reopened.memories("Sraghvi")] == ["Likes soccer"]
+    assert "12:00" in reopened.memories("Sraghvi", utterances=True)[0].text
+    assert not reopened.has_voice_profiles()
+    assert reopened.database_path.stat().st_mode & 0o777 == 0o600
+    assert reopened.forget("sraghvi")
+    assert reopened.recognize_face(_face(0)) is None
+    assert reopened.memories("Sraghvi") == []
+    assert reopened.memories("Sraghvi", utterances=True) == []
+    assert reopened.recognize_face(_face(1)) == "Bob"
+
+
+def test_same_name_cannot_merge_different_faces(tmp_path: Path, face_vectors: None) -> None:
+    """A shared name must not grant access to someone else's personal history."""
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Alice", _face(0))
+    with pytest.raises(IdentityStoreError, match="different face"):
+        store.enroll("Alice", _face(1))
+    assert store.recognize_face(_face(1)) is None
+
+
+def test_ambiguous_face_match_is_unknown(tmp_path: Path, face_vectors: None) -> None:
+    """Two equally plausible identities must not produce a guessed name."""
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Alice", _face())
+    store.enroll("Bob", _face())
+    assert store.recognize_face(_face()) is None
+
+
+def test_optional_voice_templates_still_match(tmp_path: Path, face_vectors: None) -> None:
+    """Face-only enrollment does not require voice inference; explicit voice enrollment remains supported."""
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Alice", _face(), np.asarray([1.0, 0.0], dtype=np.float32))
+    assert store.has_voice_profiles()
+    assert store.match_voice(np.asarray([1.0, 0.0]))[0] == "Alice"
+    assert store.match_voice(np.asarray([-1.0, 0.0]))[0] is None
+    assert store.forget("Alice")
+    assert not store.has_voice_profiles()
+
+
+@pytest.mark.parametrize(
+    "introduction", ["My name is Sraghvi", "I am Sraghvi", "Hi Reachy, my name is Sraghvi and I like soccer"]
+)
+def test_introduction_departure_and_return_restore_personal_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None, introduction: str
+) -> None:
+    """Name an anonymous face, remember its speech, and recognize it after its track expires."""
+    clock = [100.0]
+    boxes = [(50, 50, 80, 80)]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(people, "_detect_faces", lambda image: boxes)
+    robot = MagicMock()
+    robot.media.get_frame.return_value = _face()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    tracker = PeopleGaze(robot, MagicMock(), tmp_path)
+    try:
+        tracker._step()
+        assert "Person #1" in tracker.speaker_card()
+        tracker.begin_speech()
+        tracker.hear(introduction)
+        assert tracker._enrollment_future is not None
+        tracker._enrollment_future.result(timeout=2)
+        assert tracker.memory_owner() == "Sraghvi"
+        tracker.hear("I like soccer and I need to do an errand at 12:00")
+        tracker.remember_fact("Likes soccer")
+        assert "12:00" in tracker.speaker_card()
+        boxes.clear()
+        clock[0] += 3
+        tracker._step()
+        assert tracker.memory_owner() is None
+        assert "soccer" not in tracker.speaker_card()
+        boxes.append((50, 50, 80, 80))
+        for _ in range(2):
+            clock[0] += 0.45
+            tracker._step()
+            assert tracker._face_future is not None
+            tracker._face_future.result(timeout=2)
+        assert tracker.tracks()[0].id == 2
+        assert tracker.memory_owner() == "Sraghvi"
+        assert "Likes soccer" in tracker.speaker_card()
+        assert "12:00" in tracker.speaker_card()
+        assert tracker.forget_guest("Sraghvi")
+        assert "soccer" not in tracker.speaker_card()
+    finally:
+        tracker.stop()
+
+
+def test_introduction_in_a_crowd_does_not_enroll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """A self-introduction cannot be assigned to an arbitrary visible face."""
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        tracker.update([(10, 10, 80, 80), (200, 10, 80, 80)])
+        tracker.hear("I am Sraghvi")
+        assert tracker._enrollment_future is None
+        assert tracker.memory_owner() is None
+        with pytest.raises(IdentityStoreError):
+            tracker.remember_fact("Likes soccer")
+    finally:
+        tracker.stop()
+
+
+def test_hi_reachy_requests_a_single_search() -> None:
+    """Only the greeting requests scanning; ordinary conversation does not."""
+    movement = MagicMock()
+    tracker = PeopleGaze(movement_manager=movement)
+    tracker.hear("Hi Reachy!")
+    tracker.hear("I like soccer")
+    movement.request_face_search.assert_called_once_with()
+    tracker.stop()
+
+
+def test_slow_recognition_does_not_block_face_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """A busy embedding worker must not stall the camera-to-motion path."""
+    robot, movement = MagicMock(), MagicMock()
+    robot.media.get_frame.return_value = _face()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    tracker = PeopleGaze(robot, movement, tmp_path)
+    assert tracker._identity_store is not None
+    tracker._identity_store.enroll("Sraghvi", _face())
+    entered, release = Event(), Event()
+
+    def slow_match(image: np.ndarray) -> str:
+        entered.set()
+        assert release.wait(timeout=2)
+        return "Sraghvi"
+
+    monkeypatch.setattr(tracker._identity_store, "recognize_face", slow_match)
+    monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
+    try:
+        tracker._step()
+        assert entered.wait(timeout=1)
+        tracker._step()
+        tracker._step()
+        assert movement.update_tracking_faces.call_count == 3
+    finally:
+        release.set()
+        tracker.stop()
+
+
+def test_departure_during_enrollment_does_not_save_the_old_face(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Delayed inference cannot associate a new occupant with a previous introduction."""
+    clock = [100.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
+    robot = MagicMock()
+    robot.media.get_frame.return_value = _face()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    tracker = PeopleGaze(robot, MagicMock(), tmp_path)
+    entered, release = Event(), Event()
+
+    def slow_embedding(image: np.ndarray) -> np.ndarray:
+        entered.set()
+        assert release.wait(timeout=2)
+        return np.eye(128, dtype=np.float32)[0]
+
+    assert tracker._identity_store is not None
+    monkeypatch.setattr(tracker._identity_store, "embed_face", slow_embedding)
+    try:
+        tracker._step()
+        tracker.hear("My name is Sraghvi")
+        assert entered.wait(timeout=1)
+        clock[0] += 3
+        tracker.update([])
+        tracker._step()
+        release.set()
+        assert tracker._enrollment_future is not None
+        tracker._enrollment_future.result(timeout=2)
+        assert not tracker._identity_store.has_face_profiles()
+        assert tracker.memory_owner() is None
+    finally:
+        release.set()
+        tracker.stop()
+
+
+def test_voice_profile_enrollment_requires_exact_spoken_consent(tmp_path, monkeypatch) -> None:
+    """Voice templates remain opt-in even though face introductions are conversational."""
+    tracker = PeopleGaze(instance_path=tmp_path)
+    scheduled: list[tuple[np.ndarray, int, int | None]] = []
+    monkeypatch.setattr(
+        tracker,
+        "_schedule_voice_analysis",
+        lambda samples, rate, generation=None: scheduled.append((samples, rate, generation)),
+    )
+
+    tracker.begin_speech()
+    tracker.receive_audio_frame(16_000, np.ones(32_000, dtype=np.int16))
+    tracker.end_speech()
+    tracker.hear("My name is Alice.")
+    assert scheduled == []
+    with pytest.raises(IdentityStoreError, match="must say"):
+        tracker.enroll_current_person("Alice")
+
+    tracker.begin_speech()
+    tracker.receive_audio_frame(16_000, np.ones(32_000, dtype=np.int16))
+    tracker.end_speech()
+    tracker.hear("I consent to save my face and voice as Alice.")
+
+    assert len(scheduled) == 1
+    assert scheduled[0][1] == 16_000
+    assert tracker._enrollment_consent is not None
+    assert tracker._enrollment_consent[0] == "Alice"
+    tracker.stop()
+
+
+def test_voice_embeddings_reject_zero_vectors() -> None:
+    """Invalid templates must not be persisted or compared."""
+    with pytest.raises(IdentityStoreError, match="invalid voice embedding"):
+        identity._normalise_embedding(np.zeros(3, dtype=np.float32))
+
+
+@pytest.mark.parametrize("same_person", [True, False])
+def test_camera_gap_during_introduction_and_restart_restore_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None, same_person: bool
+) -> None:
+    """Compare speech-boundary faces across a video gap and reload the saved profile."""
+    clock = [100.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
+    robot = MagicMock()
+    robot.media.get_frame.return_value = _face()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    tracker = PeopleGaze(robot, MagicMock(), tmp_path)
+    try:
+        tracker._step()
+        tracker.begin_speech()
+        clock[0] += 1.5
+        robot.media.get_frame.return_value = _face(0 if same_person else 1)
+        tracker._step()
+        tracker.hear("My name is Sraghvi")
+        assert tracker._enrollment_future is not None
+        tracker._enrollment_future.result(timeout=2)
+        if not same_person:
+            assert tracker._identity_store is not None
+            assert not tracker._identity_store.has_face_profiles()
+            assert "face changed" in tracker.speaker_card()
+            return
+        assert tracker.memory_owner() == "Sraghvi"
+        tracker.remember_fact("Likes soccer")
+    finally:
+        tracker.stop()
+    restarted = PeopleGaze(robot, MagicMock(), tmp_path)
+    try:
+        for _ in range(2):
+            clock[0] += 0.45
+            restarted._step()
+            assert restarted._face_future is not None
+            restarted._face_future.result(timeout=2)
+        assert restarted.memory_owner() == "Sraghvi"
+        assert "Likes soccer" in restarted.speaker_card()
+    finally:
+        restarted.stop()

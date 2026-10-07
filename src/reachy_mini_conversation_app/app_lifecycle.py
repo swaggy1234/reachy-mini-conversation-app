@@ -105,7 +105,7 @@ def _is_sleep_head_pose(head_pose: npt.ArrayLike) -> bool:
 
 
 def wake_up_if_sleeping(robot: ReachyMini, logger: logging.Logger) -> bool:
-    """Run the SDK wake-up movement when Reachy starts from the sleep pose."""
+    """Wake a sleeping robot, otherwise smoothly settle upright before tracking."""
     try:
         head_pose = robot.get_current_head_pose()
     except Exception as e:
@@ -113,6 +113,9 @@ def wake_up_if_sleeping(robot: ReachyMini, logger: logging.Logger) -> bool:
         return False
 
     if not _is_sleep_head_pose(head_pose):
+        logger.info("Settling into the upright startup pose before tracking.")
+        robot.enable_motors()
+        robot.goto_target(head=np.eye(4), body_yaw=0.0, duration=2.0)
         return False
 
     logger.info("Robot is in sleep pose; running wake-up movement.")

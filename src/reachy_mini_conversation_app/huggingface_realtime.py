@@ -291,6 +291,35 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         voice = self._voice_override or get_session_voice(default=default_voice)
         return self._resolve_backend_voice(voice, source="session voice", fallback=default_voice) or default_voice
 
+    async def _refresh_people_instructions(self) -> bool:
+        """Push the per-face speaker card into the live session without restarting it."""
+        if self.connection is None:
+            return False
+        try:
+            await self.connection.session.update(
+                session=RealtimeSessionCreateRequestParam(
+                    type="realtime",
+                    instructions=get_session_instructions(self.instance_path),
+                ),
+            )
+        except Exception:
+            logger.debug("Could not refresh the speaker card", exc_info=True)
+            return False
+        return True
+
+    async def _watch_person_context(self) -> None:
+        last_instructions = ""
+        while self.connection is not None:
+            await asyncio.sleep(0.5)
+            if self.deps.people is None:
+                continue
+            try:
+                instructions = get_session_instructions(self.instance_path)
+                if instructions != last_instructions and await self._refresh_people_instructions():
+                    last_instructions = instructions
+            except Exception:
+                logger.warning("Could not update returning-person context", exc_info=True)
+
     async def apply_personality(self, profile: str | None) -> str:
         """Apply a personality to the active or next realtime connection."""
         previous_profile = config.REACHY_MINI_CUSTOM_PROFILE
@@ -733,6 +762,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception:
                 pass
 
+            people_context_task = asyncio.create_task(self._watch_person_context(), name="person-context")
             response_sender_task: asyncio.Task[None] | None = None
             try:
                 # Start the background tool manager
@@ -746,6 +776,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
+                        if self.deps.people is not None:
+                            self.deps.people.set_responding(False)
+                            self.deps.people.begin_speech()
                         self._turn_user_done_at = None
                         self._turn_response_created_at = None
                         self._turn_first_audio_at = None
@@ -757,10 +790,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "input_audio_buffer.speech_stopped":
                         self._mark_activity("user_speech_stopped")
                         self.deps.movement_manager.set_listening(False)
+                        if self.deps.people is not None:
+                            self.deps.people.end_speech()
                         logger.debug("User speech stopped - server will auto-commit with VAD")
 
                     if event.type == "response.output_audio.done":
                         self.deps.movement_manager.set_speaking(False)
+                        if self.deps.people is not None:
+                            self.deps.people.set_responding(False)
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
@@ -772,6 +809,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "response.created":
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
+                        if self.deps.people is not None:
+                            self.deps.people.set_responding(True)
                         self._response_done_event.clear()
                         self._response_started_or_rejected_event.set()
                         if self._turn_user_done_at is not None and self._turn_response_created_at is None:
@@ -830,6 +869,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
+                        if self.deps.people is not None:
+                            self.deps.people.hear(transcript)
+                            asyncio.create_task(self._refresh_people_instructions())
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
@@ -935,6 +977,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"})
                             )
             finally:
+                people_context_task.cancel()
+                try:
+                    await people_context_task
+                except asyncio.CancelledError:
+                    pass
                 # Stop the response sender worker.
                 if response_sender_task is not None:
                     response_sender_task.cancel()
@@ -960,7 +1007,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if not self.connection:
             return
 
-        _, audio_frame = frame
+        sample_rate, audio_frame = frame
         if audio_frame.size == 0:
             return
 
@@ -975,6 +1022,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         # Cast if needed
         audio_frame = audio_to_int16(audio_frame)
+        if self.deps.people is not None:
+            self.deps.people.receive_audio_frame(int(sample_rate), audio_frame)
 
         # Send to the realtime input buffer (guard against races during reconnect).
         try:

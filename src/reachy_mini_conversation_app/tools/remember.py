@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from reachy_mini_conversation_app.memory import add_memory_fact
+from reachy_mini_conversation_app.identity import IdentityStoreError
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 
 
@@ -13,7 +14,7 @@ class Remember(Tool):
 
     name = "remember"
     description = (
-        "Save ONE short fact about the user to long-term memory so it is available in future sessions. "
+        "Save ONE useful fact or dated plan for the currently identified person, available when their face returns. "
         "Use this for stable user information they explicitly shared: name, preferences, hobbies, recurring projects, "
         "important people, or plans. Keep each fact atomic and under one sentence. Do not save sensitive data "
         "(passwords, addresses, payment info, health diagnoses) or fleeting details. Use this silently in the "
@@ -40,7 +41,14 @@ class Remember(Tool):
             logger.warning("remember: empty fact")
             return {"error": "fact must be a non-empty string"}
 
-        stored = add_memory_fact(deps.instance_path, fact)
+        try:
+            stored = (
+                deps.people.remember_fact(fact)
+                if deps.people is not None
+                else add_memory_fact(deps.instance_path, fact)
+            )
+        except IdentityStoreError as exc:
+            return {"error": str(exc)}
         if stored is None:
             return {"error": "fact was empty or invalid; nothing was saved"}
 
