@@ -38,8 +38,10 @@ class Forget(Tool):
             return {"error": "query must be a non-empty string"}
 
         try:
+            if deps.people is not None:
+                await deps.people.wait_for_speaker(kwargs.get("_memory_turn"))
             result = (
-                deps.people.forget_fact(query)
+                deps.people.forget_fact(query, turn_id=kwargs.get("_memory_turn"))
                 if deps.people is not None
                 else forget_memory_fact(deps.instance_path, query=query)
             )

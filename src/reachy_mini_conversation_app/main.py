@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import sys
+import math
 import time
 import asyncio
 import logging
@@ -323,11 +324,23 @@ def run(
     movement_manager.set_head_tracking(not args.no_camera)
     movement_manager.start()
     from reachy_mini_conversation_app.people import PeopleGaze
+    from reachy_mini_conversation_app.group_attention import SoundDirectionReader
 
-    people = PeopleGaze(robot, movement_manager, instance_path)
+    def face_bearing(u: int, v: int) -> float:
+        pose = robot.look_at_image(u, v, perform_movement=False)
+        return math.atan2(float(pose[1, 0]), float(pose[0, 0]))
+
+    people = PeopleGaze(
+        robot,
+        movement_manager,
+        instance_path,
+        sound_reader=SoundDirectionReader(robot) if not args.no_camera else None,
+        face_bearing=face_bearing if not args.no_camera else None,
+        voice_enabled=getattr(args, "voice_identification", False),
+    )
     deps.people = people
     people.start()
-    logger.info("Face tracking is on. Attention stays with the current person until they leave.")
+    logger.info("Multi-person tracking is on; gaze follows attributed speech and the selected audience.")
 
     timeout_minutes = resolve_app_timeout_minutes()
     if timeout_minutes is not None:

@@ -321,3 +321,28 @@ def test_base_assistance_stops_when_face_observations_expire() -> None:
             assert manager._base_assisting
     assert not manager._base_assisting
     assert manager._tracking_body.velocity == 0
+
+
+def test_group_target_switch_preserves_bounded_head_motion() -> None:
+    """An explicit new speaker overrides face stickiness without snapping the head."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.look_at_image.side_effect = lambda u, v, **kwargs: create_head_pose(
+        yaw=0.6 if u > 300 else -0.6, degrees=False
+    )
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    previous_yaw = previous_velocity = 0.0
+    for tick in range(301):
+        now = tick / 60
+        person = 1 if tick < 150 else 2
+        manager.update_tracking_faces([(1, 400, 200), (2, 200, 200)], now, preferred_person=person)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        yaw = np.arctan2(pose[0][1, 0], pose[0][0, 0])
+        velocity = (yaw - previous_yaw) * 60
+        assert abs(velocity) <= manager.tracking_settings.max_speed + 1e-8
+        assert abs(velocity - previous_velocity) <= manager.tracking_settings.max_acceleration / 60 + 1e-8
+        previous_yaw, previous_velocity = yaw, velocity
+    assert manager._tracking_person == 2
+    assert previous_yaw < -0.3

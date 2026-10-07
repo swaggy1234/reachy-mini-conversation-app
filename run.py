@@ -59,7 +59,9 @@ def main() -> None:
     from reachy_mini import ReachyMini
     from reachy_mini_conversation_app.main import run
 
-    settings = argparse.Namespace(command=None, ui=True, no_camera=False, debug=False, robot_name=None)
+    settings = argparse.Namespace(
+        command=None, ui=True, no_camera=False, debug=False, robot_name=None, voice_identification=args.voice
+    )
     if args.host:
         robot = ReachyMini(connection_mode="network", host=args.host)
         run(settings, robot=robot, instance_path=str(instance))

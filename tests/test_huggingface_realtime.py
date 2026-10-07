@@ -909,3 +909,30 @@ async def test_run_session_response_lifecycle_toggles_done_event(monkeypatch: An
     assert handler._response_done_event.is_set()
     handler.deps.movement_manager.set_speaking.assert_any_call(True)
     handler.deps.movement_manager.set_speaking.assert_any_call(False)
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_keeps_original_response_speaker_after_interruption(monkeypatch: Any) -> None:
+    """A late tool from Ruby's response must not inherit the next speaker's turn."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("response.created", response=SimpleNamespace(id="ruby-response")),
+            _FakeEvent("input_audio_buffer.speech_started"),
+            _FakeEvent(
+                "response.function_call_arguments.done",
+                name="remember",
+                arguments='{"fact":"Attends Northeastern"}',
+                call_id="c1",
+                response_id="ruby-response",
+            ),
+        ),
+    )
+    handler.deps.people = MagicMock()
+    handler.deps.people.turn_id = 7
+    handler.deps.people.begin_speech.side_effect = lambda: setattr(handler.deps.people, "turn_id", 8)
+    start_tool = AsyncMock(return_value=SimpleNamespace(tool_id="remember-1"))
+    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
+    await handler._run_realtime_session()
+    routine = start_tool.call_args.kwargs["tool_call_routine"]
+    assert json.loads(routine.args_json_str)["_memory_turn"] == 7

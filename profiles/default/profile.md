@@ -15,6 +15,7 @@ default_tools = [
   "remember_guest",
   "forget_guest",
   "head_tracking",
+  "address_people",
   "volume_control",
   "robot_status",
   "pollen_robotics_reachy_mini_search_tool__search_web",

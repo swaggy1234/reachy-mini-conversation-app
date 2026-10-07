@@ -42,8 +42,10 @@ class Remember(Tool):
             return {"error": "fact must be a non-empty string"}
 
         try:
+            if deps.people is not None:
+                await deps.people.wait_for_speaker(kwargs.get("_memory_turn"))
             stored = (
-                deps.people.remember_fact(fact)
+                deps.people.remember_fact(fact, turn_id=kwargs.get("_memory_turn"))
                 if deps.people is not None
                 else add_memory_fact(deps.instance_path, fact)
             )

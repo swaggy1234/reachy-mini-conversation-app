@@ -13,7 +13,7 @@ flowchart TB
     Backend@{ label: "<span style='font-size:16px;font-weight:bold;'>Realtime Backend</span><br><span style='font-size:12px; color:#7b1fa2;'>Audio + Tool Calls + Vision</span>" }
 
     Backend -- audio stream -->
-    Motion@{ label: "<span style='font-size:16px;font-weight:bold;'>Motion Control</span><br><span style='font-size:13px;color:#f57f17;'>Wake / Search / Track / Hold</span>" }
+    Motion@{ label: "<span style='font-size:16px;font-weight:bold;'>Motion Control</span><br><span style='font-size:13px;color:#f57f17;'>Wake / Search / Speaker / Group / Hold</span>" }
     
     Backend -- tool calls --> 
     Handlers@{ label: "<span style='font-size:16px;font-weight:bold;'>Tool Layer</span><br><span style='font-size:12px;color:#f9a825;'>Built-in + external tools<br/>+ MCP Tool Spaces</span>" }
@@ -33,11 +33,16 @@ flowchart TB
     frames --> Handlers
 
     Perception["Camera perception<br/>20 Hz target, timestamped face centers"]
-    Identity["Local face identity worker<br/>SFace vectors + per-person SQLite memory"]
+    Identity["Local identity workers<br/>SFace + speaker embeddings + per-person SQLite memory"]
     Robot -- frames and measured pose --> Perception
     Perception -- calibrated face aim --> Motion
     Perception -- latest face crops --> Identity
-    Identity -- current-person context --> Backend
+    Sound["Microphone direction + speech-turn attribution"]
+    Robot -- sound direction --> Sound
+    Perception -- calibrated face bearings --> Sound
+    Sound -- speaker / ordered group gaze --> Motion
+    Sound -- attributed speech turn --> Identity
+    Identity -- visible roster and isolated speaker memory --> Backend
     Backend -- greeting / self-introduction / notes --> Identity
     Backend -- greeting search request --> Motion
 

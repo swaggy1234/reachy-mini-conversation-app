@@ -157,6 +157,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._response_done_event.set()
         self._response_started_or_rejected_event: asyncio.Event = asyncio.Event()
         self._last_response_rejected: bool = False
+        self._response_memory_turns: dict[str, int] = {}
         self._turn_user_done_at: float | None = None
         self._turn_response_created_at: float | None = None
         self._turn_first_audio_at: float | None = None
@@ -807,6 +808,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("response text done: %s", event.text)
 
                     if event.type == "response.created":
+                        if self.deps.people is not None and event.response.id is not None:
+                            self._response_memory_turns[event.response.id] = self.deps.people.turn_id
+                            while len(self._response_memory_turns) > 32:
+                                del self._response_memory_turns[next(iter(self._response_memory_turns))]
                         self._mark_activity("response_created")
                         self.deps.movement_manager.set_speaking(True)
                         if self.deps.people is not None:
@@ -922,6 +927,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
                             continue
 
+                        if tool_name in {"remember", "forget"} and self.deps.people is not None:
+                            try:
+                                memory_args = json.loads(args_json_str)
+                            except json.JSONDecodeError:
+                                logger.warning("Memory tool received invalid JSON arguments")
+                                memory_args = {}
+                            if isinstance(memory_args, dict):
+                                memory_args["_memory_turn"] = self._response_memory_turns.get(event.response_id, -1)
+                                args_json_str = json.dumps(memory_args)
                         self._in_flight_tool_calls.add(call_id)
                         background_tool = await self.tool_manager.start_tool(
                             call_id=call_id,

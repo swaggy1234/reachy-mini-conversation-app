@@ -318,13 +318,16 @@ class MovementManager:
         faces: list[tuple[int, float, float]],
         timestamp: float,
         captured_head: NDArray[np.float64] | None = None,
+        preferred_person: int | None = None,
     ) -> None:
         """Publish a calibrated aim from the detector thread without commanding motion."""
         with self._status_lock:
             if not self._head_tracking or not faces:
                 return
             generation = self._tracking_generation
-            selected = next((face for face in faces if face[0] == self._tracking_person), None)
+            selected = next((face for face in faces if face[0] == preferred_person), None)
+            if selected is None:
+                selected = next((face for face in faces if face[0] == self._tracking_person), None)
             if selected is None:
                 if self._tracking_person is not None and timestamp - self._tracking_seen < 0.5:
                     return

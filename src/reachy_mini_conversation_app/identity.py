@@ -233,6 +233,22 @@ class LocalIdentityStore:
                         removed = MemoryFact(str(row[0]), str(row[1]), int(row[2]))
         return ForgetMemoryResult(removed, candidates)
 
+    def save_voice(self, name: str, embedding: np.ndarray) -> None:
+        """Attach an attributed voice template to an existing face profile."""
+        vector = _normalise_embedding(embedding)
+        with self._lock, self._connect() as connection:
+            row = connection.execute("SELECT voice_embedding FROM profiles WHERE name=?", (name,)).fetchone()
+            if row is None:
+                raise IdentityStoreError("A face profile is required before linking a voice.")
+            previous = np.frombuffer(row[0], dtype=np.float32)
+            if previous.size:
+                if previous.shape != vector.shape or float(np.dot(previous, vector)) < 0.6:
+                    raise IdentityStoreError(
+                        "This voice differs from the saved speaker; the existing template was kept."
+                    )
+                vector = _normalise_embedding(previous + vector)
+            connection.execute("UPDATE profiles SET voice_embedding=? WHERE name=?", (vector.tobytes(), name))
+
     def match_voice(self, embedding: np.ndarray) -> tuple[str | None, float | None]:
         """Match a voice embedding by cosine similarity against saved templates."""
         candidate = _normalise_embedding(embedding)
@@ -243,16 +259,24 @@ class LocalIdentityStore:
 
         best_name: str | None = None
         best_similarity: float | None = None
+        second_similarity = -1.0
         for name, stored in rows:
             template = _normalise_embedding(np.frombuffer(stored, dtype=np.float32))
             if candidate.shape != template.shape:
                 continue
             similarity = float(np.dot(candidate, template))
             if best_similarity is None or similarity > best_similarity:
+                second_similarity = best_similarity if best_similarity is not None else -1.0
                 best_name = str(name)
                 best_similarity = similarity
+            else:
+                second_similarity = max(second_similarity, similarity)
 
-        if best_similarity is None or best_similarity < _VOICE_SIMILARITY_THRESHOLD:
+        if (
+            best_similarity is None
+            or best_similarity < _VOICE_SIMILARITY_THRESHOLD
+            or best_similarity - second_similarity < 0.08
+        ):
             return None, best_similarity
         return best_name, best_similarity
 
