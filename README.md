@@ -16,6 +16,32 @@ tags:
 
 Conversational app for the Reachy Mini robot combining realtime voice, vision, personality-aware tools, and choreographed motion.
 
+## Quick start for this repository
+
+You need Git, Git LFS, Python 3.11 or newer, and access to this private repository. Power on Reachy, start its daemon using Reachy Mini Control, and stop other robot apps. For wireless Reachy, connect your computer to the same network. Internet access is needed for dependencies, face models, and the hosted conversation service.
+
+```bash
+git clone https://github.com/swaggy1234/reachy-mini-conversation-app.git
+cd reachy-mini-conversation-app
+git lfs pull
+python -m pip install uv
+python run.py
+```
+
+Normal voice conversation and face memory do not require the optional voice-identification models. Add `--voice` only if you need voice-template enrollment; this installs the larger SpeechBrain/PyTorch dependencies.
+
+The launcher asks uv to provision Python 3.12 and the project environment, then opens the conversation service with its UI at http://localhost:7860/. First startup downloads dependencies and may take several minutes; later starts reuse the environment. On systems where Python is named `python3`, use that instead.
+
+For a wireless robot that auto-detection cannot reach:
+
+```bash
+python run.py --host reachy-mini.local
+```
+
+Replace the hostname with the robot's IP if necessary. To include the saved Sraghvi face profile and memories on the **first launch**, add `--restore-memory`. This imports personal data from the repository snapshot, never overwrites an existing database, and is optional. Otherwise each person starts with an empty memory database. Subsequent runs keep their own data in `cache/reachy-instance/`; they do not synchronize it to GitHub automatically. Stop with Ctrl+C.
+
+This launcher replaces the development-only commands and temporary environment paths used on the original Mac. The SDK 1.11 ONNX Runtime dependency requires macOS 14 or newer for its Mac wheels. Linux also needs system GStreamer/GObject development packages as described in the Reachy SDK installation guide. Camera/audio support still depends on the Reachy SDK and operating system; a clean-machine installation has not yet been physically verified.
+
 ![Reachy Mini Dance](docs/assets/reachy_mini_dance.gif)
 
 ## Table of contents

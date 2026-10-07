@@ -21,15 +21,15 @@ dependencies = [
 
     #Reachy mini
     "reachy_mini_dances_library",
-    "reachy-mini>=1.10.0rc5",
+    "reachy-mini>=1.11,<1.12",
     "mcp>=1.27.1,<2",
 
-    #Local, opt-in guest face and voice recognition
+    #Local face recognition
     "opencv-contrib-python-headless>=4.10,<5",
-    "speechbrain>=1.0,<2",
-    "torch>=2.6,<3",
-    "torchaudio>=2.6,<3",
 ]
+
+[project.optional-dependencies]
+voice = ["speechbrain>=1.0,<2", "torch>=2.6,<3", "torchaudio>=2.6,<3"]
 
 [dependency-groups]
 dev = [
@@ -112,3 +112,10 @@ ignore_missing_imports = true
 strict = true
 show_error_codes = true
 warn_unused_ignores = true
+
+# Avoid building Linux-only introspection bindings merely to resolve on macOS.
+# Runtime requirements match PyGObject 3.46.0's published setup.py.
+[[tool.uv.dependency-metadata]]
+name = "pygobject"
+version = "3.46.0"
+requires-dist = ["pycairo>=1.16.0"]
