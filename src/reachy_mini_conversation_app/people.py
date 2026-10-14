@@ -10,6 +10,7 @@ import time
 import asyncio
 import logging
 import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Protocol
 from pathlib import Path
 from datetime import datetime, timezone
@@ -199,6 +200,7 @@ class PeopleGaze:
         self._speech_scene_captured = False
         self._turn_owner: str | None = None
         self._last_face_error_log = 0.0
+        self._preview = _FacePreview()
 
     def start(self) -> None:
         """Start the camera loop. Tracking still runs with no robot via update()."""
@@ -211,6 +213,7 @@ class PeopleGaze:
         self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="people-gaze", daemon=True)
         self._thread.start()
+        self._preview.start()
         if self._sound_reader is not None:
             self._direction_thread = threading.Thread(
                 target=self._poll_direction, name="speaker-direction", daemon=True
@@ -807,6 +810,7 @@ class PeopleGaze:
                 for track in sorted(visible, key=lambda track: -(track.bounding_box[2] * track.bounding_box[3]))
             ]
             self._movement_manager.update_tracking_faces(faces, observed_at, captured_head, preferred_person=preferred)
+        self._preview.publish(frame, tracks)
         face_crop: np.ndarray | None = None
         if len(visible) == 1:
             face_crop = _crop_face(frame, visible[0].bounding_box)
@@ -864,7 +868,10 @@ class PeopleGaze:
                 previous, count = self._face_votes.get(person, (None, 0))
                 count = count + 1 if name == previous else 1
                 self._face_votes[person] = (name, count)
-                track.identity_name = name if name is not None and count >= 2 else None
+                recognized = name if name is not None and count >= 2 else None
+                if recognized is not None and track.identity_name != recognized:
+                    logger.info("[Vision] Person %s recognized as %s", person, recognized)
+                track.identity_name = recognized
                 track.identity_seen_at = time.monotonic()
                 self._identity_error = None
 
@@ -1070,6 +1077,74 @@ def current_speaker_card() -> str:
     if active is None:
         return ""
     return active.speaker_card()
+
+
+class _FacePreview:
+    """Serve the tracker's current camera view with boxes and names."""
+
+    def __init__(self) -> None:
+        self._jpeg = b""
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+
+    def publish(self, frame: _Frame, tracks: list[PersonTrack]) -> None:
+        image = np.asarray(frame)
+        if image.ndim != 3 or image.shape[2] != 3:
+            return
+        view = image.copy()
+        for track in tracks:
+            if not track.visible:
+                continue
+            x, y, width, height = track.bounding_box
+            label = track.identity_name or f"Person {track.id}"
+            color = (40, 200, 40) if track.identity_name else (0, 180, 255)
+            cv2.rectangle(view, (x, y), (x + width, y + height), color, 2)
+            cv2.putText(view, label, (x, max(24, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA)
+        ok, encoded = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        if ok:
+            with self._lock:
+                self._jpeg = encoded.tobytes()
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        preview = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path.startswith("/frame.jpg"):
+                    with preview._lock:
+                        payload = preview._jpeg
+                    if not payload:
+                        self.send_error(503)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                page = (
+                    b"<!doctype html><title>Reachy faces</title>"
+                    b"<body style='margin:0;background:#111;color:#eee;font-family:sans-serif'>"
+                    b"<p style='padding:8px'>Live face tracking. A name appears when the face matches a saved profile.</p>"
+                    b"<img id='view' style='max-width:100%'>"
+                    b"<script>const img=document.getElementById('view');"
+                    b"setInterval(()=>{img.src='/frame.jpg?t='+Date.now()},100)</script></body>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(page)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+        threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
+        logger.info("Face preview at http://127.0.0.1:8765")
 
 
 def _crop_face(frame: _Frame, box: tuple[int, int, int, int]) -> np.ndarray | None:

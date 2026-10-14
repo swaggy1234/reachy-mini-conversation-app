@@ -15,7 +15,7 @@ class TrackingSettings:
     max_acceleration: float = 1.2
     deadzone: float = 0.01
     integral_limit: float = 0.15
-    stale_after: float = 0.3
+    stale_after: float = 0.6
     yaw_limit: float = 0.9
     pitch_limit: float = 0.45
     settle_time: float = 0.8

@@ -344,11 +344,15 @@ class MovementManager:
         if not all(math.isfinite(value) for value in (yaw, pitch, timestamp)):
             logger.warning("Ignoring nonfinite face-tracking observation")
             return
+        # Detection and the camera projection can take longer than the aim stays valid.
+        # Keep the captured geometry, but let the controller follow an aim that just arrived.
+        published = time.monotonic()
+        fresh_at = published if 0 <= published - timestamp < 5 else timestamp
         with self._status_lock:
             if self._head_tracking and self._tracking_generation == generation:
                 self._tracking_person = person
                 self._tracking_seen = timestamp
-                self._tracking_observation = (person, yaw, pitch, timestamp)
+                self._tracking_observation = (person, yaw, pitch, fresh_at)
 
     def set_speaking(self, speaking: bool) -> None:
         """Record speaking state without interrupting face tracking."""
