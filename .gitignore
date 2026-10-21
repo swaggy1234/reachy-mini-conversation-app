@@ -51,6 +51,9 @@ coverage.xml
 tmp/
 *.log
 cache/
+*.onnx
+*.caffemodel
+*.prototxt
 
 # macOS
 .DS_Store

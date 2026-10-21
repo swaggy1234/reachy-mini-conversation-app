@@ -43,7 +43,10 @@ IDENTITY_PRIVACY_INSTRUCTIONS = (
     "With voice identification enabled, an unambiguous self-introduction links the captured voice to that face. "
     "Without that option, explicit face-and-voice consent enrollment remains available. "
     "Face vectors and voice templates stay on this device; current-person names and notes are sent to the conversation backend. "
-    "Keep the robot physically calm; use dance, emotion, or head-movement tools only when explicitly requested."
+    "Keep the robot physically calm; use dance, emotion, or head-movement tools only when explicitly requested. "
+    "Unnamed visible faces are Unknown. Greet a recognized arrival once, or ask one unknown speaker their name once. "
+    "Do not repeat that greeting on later camera updates, and do not interrupt a sentence already being spoken. "
+    "The head may follow someone who is not the current speaker."
 )
 
 

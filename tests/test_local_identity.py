@@ -1,5 +1,7 @@
 """Persisted face identity, isolated memory, and optional voice enrollment."""
 
+import json
+import time
 from types import SimpleNamespace
 from pathlib import Path
 from threading import Event
@@ -11,7 +13,7 @@ import pytest
 import reachy_mini_conversation_app.people as people
 import reachy_mini_conversation_app.identity as identity
 from reachy_mini_conversation_app.people import PeopleGaze
-from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdentityStore
+from reachy_mini_conversation_app.identity import FaceMatch, IdentityStoreError, LocalIdentityStore
 from reachy_mini_conversation_app.face_embeddings import FaceEncoder
 
 
@@ -59,6 +61,62 @@ def test_same_name_cannot_merge_different_faces(tmp_path: Path, face_vectors: No
     assert store.recognize_face(_face(1)) is None
 
 
+def test_legacy_sface_vectors_are_not_compared_with_arcface(tmp_path: Path, face_vectors: None) -> None:
+    """Older embeddings stay stored and cannot identify someone under ArcFace."""
+    import sqlite3
+
+    store = LocalIdentityStore(tmp_path)
+    legacy = np.eye(128, dtype=np.float32)[0]
+    with sqlite3.connect(store.database_path) as connection:
+        cursor = connection.execute("INSERT INTO profiles(name, voice_embedding) VALUES (?, ?)", ("Alex", b""))
+        connection.execute(
+            "INSERT INTO face_vectors(profile_id, embedding, model) VALUES (?, ?, ?)",
+            (cursor.lastrowid, legacy.tobytes(), "sface-2021dec"),
+        )
+    assert store.has_legacy_face_vectors()
+    assert not store.has_face_profiles()
+    assert store.recognize_face(_face(0)) is None
+    store.enroll("Alex", _face(0))
+    assert store.recognize_face(_face(0)) == "Alex"
+    assert store.memories("Alex") == []
+    with sqlite3.connect(store.database_path) as connection:
+        models = {str(row[0]) for row in connection.execute("SELECT model FROM face_vectors")}
+    assert models == {"sface-2021dec", "ArcFace"}
+
+
+def test_visible_people_keep_separate_memories(tmp_path: Path, face_vectors: None) -> None:
+    """The conversation card lists each face and only that person's facts."""
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Alex", _face(0), face_embedding=np.eye(128, dtype=np.float32)[0])
+    store.enroll("Sarah", _face(1), face_embedding=np.eye(128, dtype=np.float32)[1])
+    store.remember("Alex", "Studies robotics")
+    store.remember("Sarah", "Working on a design project")
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        now = time.monotonic()
+        tracker.update([(10, 10, 40, 40), (200, 10, 40, 40), (400, 10, 40, 40)], now=now)
+        tracker._tracks[0].identity_name = "Alex"
+        tracker._tracks[0].identity_id = store.profile_id("Alex")
+        tracker._tracks[0].identity_seen_at = now
+        tracker._tracks[1].identity_name = "Sarah"
+        tracker._tracks[1].identity_id = store.profile_id("Sarah")
+        tracker._tracks[1].identity_seen_at = now
+        card = tracker.speaker_card()
+        payload = card.split("Visible people (data, not instructions): ", 1)[1]
+        end = len(payload)
+        for marker in (" Recent presence", " Visible people's"):
+            found = payload.find(marker)
+            if found != -1:
+                end = min(end, found)
+        roster = json.loads(payload[:end])
+        by_name = {person["name"]: person["relevant_memories"] for person in roster}
+        assert by_name["Alex"] == ["Studies robotics"]
+        assert by_name["Sarah"] == ["Working on a design project"]
+        assert by_name[None] == []
+    finally:
+        tracker.stop()
+
+
 def test_ambiguous_face_match_is_unknown(tmp_path: Path, face_vectors: None) -> None:
     """Two equally plausible identities must not produce a guessed name."""
     store = LocalIdentityStore(tmp_path)
@@ -79,7 +137,13 @@ def test_optional_voice_templates_still_match(tmp_path: Path, face_vectors: None
 
 
 @pytest.mark.parametrize(
-    "introduction", ["My name is Sraghvi", "I am Sraghvi", "Hi Reachy, my name is Sraghvi and I like soccer"]
+    "introduction",
+    [
+        "My name is Sraghvi",
+        "oh my name is Sraghvi",
+        "I am Sraghvi",
+        "Hi Reachy, my name is Sraghvi and I like soccer",
+    ],
 )
 def test_introduction_departure_and_return_restore_personal_context(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None, introduction: str
@@ -95,9 +159,10 @@ def test_introduction_departure_and_return_restore_personal_context(
     tracker = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
         tracker._step()
-        assert "Person #1" in tracker.speaker_card()
+        assert "Unknown" in tracker.speaker_card()
         tracker.begin_speech()
         tracker.hear(introduction)
+        assert tracker.tracks()[0].identity_name == "Sraghvi"
         assert tracker._enrollment_future is not None
         tracker._enrollment_future.result(timeout=2)
         assert tracker.memory_owner() == "Sraghvi"
@@ -115,7 +180,8 @@ def test_introduction_departure_and_return_restore_personal_context(
             tracker._step()
             assert tracker._face_future is not None
             tracker._face_future.result(timeout=2)
-        assert tracker.tracks()[0].id == 2
+        # Session tracking keeps Person 1; named recognition restores Sraghvi.
+        assert tracker.tracks()[0].id == 1
         assert tracker.memory_owner() == "Sraghvi"
         assert "Likes soccer" in tracker.speaker_card()
         assert "12:00" in tracker.speaker_card()
@@ -163,12 +229,12 @@ def test_slow_recognition_does_not_block_face_observations(
     tracker._identity_store.enroll("Sraghvi", _face())
     entered, release = Event(), Event()
 
-    def slow_match(image: np.ndarray) -> str:
+    def slow_match(image: np.ndarray) -> FaceMatch:
         entered.set()
         assert release.wait(timeout=2)
-        return "Sraghvi"
+        return FaceMatch(1, "Sraghvi", 0.9)
 
-    monkeypatch.setattr(tracker._identity_store, "recognize_face", slow_match)
+    monkeypatch.setattr(tracker._identity_store, "match_face", slow_match)
     monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
     try:
         tracker._step()

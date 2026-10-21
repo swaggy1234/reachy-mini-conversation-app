@@ -24,8 +24,9 @@ dependencies = [
     "reachy-mini>=1.11,<1.12",
     "mcp>=1.27.1,<2",
 
-    #Local face recognition
+    #Local face recognition. DeepFace supplies detection and ArcFace; YuNet is not used.
     "opencv-contrib-python-headless>=4.10,<5",
+    "deepface>=0.0.102",
 ]
 
 [project.optional-dependencies]
@@ -51,6 +52,7 @@ exclude-newer = "7 days"
 [tool.uv.exclude-newer-package]
 "reachy-mini" = false
 "reachy-mini-dances-library" = false
+"deepface" = false
 
 [project.entry-points."reachy_mini_apps"]
 reachy_mini_conversation_app = "reachy_mini_conversation_app.main:ReachyMiniConversationApp"

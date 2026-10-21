@@ -3,24 +3,40 @@
 import time
 import uuid
 import sqlite3
+import logging
 import threading
 from typing import Any, Iterator
 from pathlib import Path
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.memory import MemoryFact, ForgetMemoryResult, normalize_memory_text
-from reachy_mini_conversation_app.face_embeddings import FaceEncoder
+from reachy_mini_conversation_app.face_embeddings import (
+    FACE_MODEL,
+    FACE_MATCH_MARGIN,
+    FACE_SIMILARITY_THRESHOLD,
+    FaceEncoder,
+)
+
+logger = logging.getLogger(__name__)
 
 
 _SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
-_FACE_SIMILARITY_THRESHOLD = 0.45
-_FACE_MATCH_MARGIN = 0.08
 _VOICE_SIMILARITY_THRESHOLD = 0.35
 _VOICE_SAMPLE_RATE = 16_000
 _MIN_VOICE_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class FaceMatch:
+    """One confident match against the current face model."""
+
+    profile_id: int
+    name: str
+    similarity: float
 
 
 class IdentityStoreError(RuntimeError):
@@ -67,6 +83,7 @@ class LocalIdentityStore:
                 "CREATE TABLE IF NOT EXISTS face_vectors (id INTEGER PRIMARY KEY, "
                 "profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, embedding BLOB NOT NULL)"
             )
+            _ensure_face_schema(connection)
             for table in ("person_facts", "person_utterances"):
                 connection.execute(
                     f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, "
@@ -82,9 +99,22 @@ class LocalIdentityStore:
         return row is not None
 
     def has_face_profiles(self) -> bool:
-        """Return whether SFace templates have been enrolled."""
+        """Return whether the current face model has enrolled vectors."""
         with self._connect() as connection:
-            return connection.execute("SELECT 1 FROM face_vectors LIMIT 1").fetchone() is not None
+            row = connection.execute("SELECT 1 FROM face_vectors WHERE model = ? LIMIT 1", (FACE_MODEL,)).fetchone()
+        return row is not None
+
+    def has_legacy_face_vectors(self) -> bool:
+        """Return whether older, incompatible face vectors are still stored."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT 1 FROM face_vectors WHERE model != ? LIMIT 1", (FACE_MODEL,)).fetchone()
+        return row is not None
+
+    def profile_id(self, name: str) -> int | None:
+        """Return the stable id for a stored name."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT id FROM profiles WHERE name = ?", (name,)).fetchone()
+        return None if row is None else int(row[0])
 
     def embed_face(self, face_crop: NDArray[np.uint8]) -> NDArray[np.float32]:
         """Extract a face vector without blocking the detector or movement worker."""
@@ -108,14 +138,15 @@ class LocalIdentityStore:
             raise IdentityStoreError("Choose a name between 1 and 80 characters.")
         face = self.embed_face(face_crop) if face_embedding is None else _normalise_embedding(face_embedding)
         voice = _normalise_embedding(voice_embedding) if voice_embedding is not None else None
+        seen = int(time.time() * 1000)
         with self._lock, self._connect() as connection:
             row = connection.execute(
                 "SELECT id, voice_embedding FROM profiles WHERE name = ?", (clean_name,)
             ).fetchone()
             if row is None:
                 cursor = connection.execute(
-                    "INSERT INTO profiles(name, voice_embedding) VALUES (?, ?)",
-                    (clean_name, voice.tobytes() if voice is not None else b""),
+                    "INSERT INTO profiles(name, voice_embedding, first_seen, last_seen) VALUES (?, ?, ?, ?)",
+                    (clean_name, voice.tobytes() if voice is not None else b"", seen, seen),
                 )
                 if cursor.lastrowid is None:
                     raise IdentityStoreError("Could not create the profile")
@@ -123,12 +154,17 @@ class LocalIdentityStore:
             else:
                 profile_id = int(row[0])
                 samples = connection.execute(
-                    "SELECT embedding FROM face_vectors WHERE profile_id = ?", (profile_id,)
+                    "SELECT embedding FROM face_vectors WHERE profile_id = ? AND model = ?",
+                    (profile_id, FACE_MODEL),
                 ).fetchall()
+                compatible = [
+                    np.frombuffer(sample[0], dtype=np.float32)
+                    for sample in samples
+                    if np.frombuffer(sample[0], dtype=np.float32).shape == face.shape
+                ]
                 if (
-                    samples
-                    and max(float(np.dot(face, np.frombuffer(sample[0], dtype=np.float32))) for sample in samples)
-                    < _FACE_SIMILARITY_THRESHOLD
+                    compatible
+                    and max(float(np.dot(face, vector)) for vector in compatible) < FACE_SIMILARITY_THRESHOLD
                 ):
                     raise IdentityStoreError("That name already belongs to a different face; choose a distinct name.")
                 if voice is not None:
@@ -137,13 +173,18 @@ class LocalIdentityStore:
                     connection.execute(
                         "UPDATE profiles SET voice_embedding = ? WHERE id = ?", (merged.tobytes(), profile_id)
                     )
+                connection.execute(
+                    "UPDATE profiles SET last_seen = ?, first_seen = COALESCE(first_seen, ?) WHERE id = ?",
+                    (seen, seen, profile_id),
+                )
             connection.execute(
-                "INSERT INTO face_vectors(profile_id, embedding) VALUES (?, ?)", (profile_id, face.tobytes())
+                "INSERT INTO face_vectors(profile_id, embedding, model) VALUES (?, ?, ?)",
+                (profile_id, face.tobytes(), FACE_MODEL),
             )
             connection.execute(
-                "DELETE FROM face_vectors WHERE profile_id = ? AND id NOT IN "
-                "(SELECT id FROM face_vectors WHERE profile_id = ? ORDER BY id DESC LIMIT 5)",
-                (profile_id, profile_id),
+                "DELETE FROM face_vectors WHERE profile_id = ? AND model = ? AND id NOT IN "
+                "(SELECT id FROM face_vectors WHERE profile_id = ? AND model = ? ORDER BY id DESC LIMIT 5)",
+                (profile_id, FACE_MODEL, profile_id, FACE_MODEL),
             )
 
     def forget(self, name: str) -> bool:
@@ -151,27 +192,57 @@ class LocalIdentityStore:
         with self._lock, self._connect() as connection:
             return connection.execute("DELETE FROM profiles WHERE name = ?", (name.strip(),)).rowcount > 0
 
-    def recognize_face(self, face_crop: NDArray[np.uint8]) -> str | None:
-        """Match one face, rejecting weak or ambiguous similarity scores."""
+    def match_face(self, face_crop: NDArray[np.uint8]) -> FaceMatch | None:
+        """Match one face against the current model, rejecting weak or ambiguous scores."""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT profiles.name, face_vectors.embedding FROM profiles "
-                "JOIN face_vectors ON profiles.id = face_vectors.profile_id"
+                "SELECT profiles.id, profiles.name, face_vectors.embedding FROM profiles "
+                "JOIN face_vectors ON profiles.id = face_vectors.profile_id WHERE face_vectors.model = ?",
+                (FACE_MODEL,),
             ).fetchall()
         if not rows:
             return None
         candidate = self.embed_face(face_crop)
-        scores: dict[str, float] = {}
-        for name, stored in rows:
+        scores: dict[int, tuple[str, float]] = {}
+        for profile_id, name, stored in rows:
             vector = np.frombuffer(stored, dtype=np.float32)
-            if vector.shape == candidate.shape:
-                scores[str(name)] = max(scores.get(str(name), -1.0), float(np.dot(candidate, vector)))
-        ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
-        if not ranked or ranked[0][1] < _FACE_SIMILARITY_THRESHOLD:
+            if vector.shape != candidate.shape:
+                continue
+            similarity = float(np.dot(candidate, vector))
+            previous = scores.get(int(profile_id))
+            if previous is None or similarity > previous[1]:
+                scores[int(profile_id)] = (str(name), similarity)
+        ranked = sorted(scores.items(), key=lambda item: item[1][1], reverse=True)
+        if not ranked:
             return None
-        if len(ranked) > 1 and ranked[0][1] - ranked[1][1] < _FACE_MATCH_MARGIN:
+        best_id, (best_name, best_similarity) = ranked[0]
+        second_similarity = ranked[1][1][1] if len(ranked) > 1 else None
+        if best_similarity < FACE_SIMILARITY_THRESHOLD:
+            logger.info(
+                "Face near-miss: best=%s sim=%.3f (need >= %.2f)",
+                best_name,
+                best_similarity,
+                FACE_SIMILARITY_THRESHOLD,
+            )
             return None
-        return ranked[0][0]
+        if second_similarity is not None and best_similarity - second_similarity < FACE_MATCH_MARGIN:
+            logger.info(
+                "Face ambiguous: %s=%.3f vs next=%.3f (need margin %.2f)",
+                best_name,
+                best_similarity,
+                second_similarity,
+                FACE_MATCH_MARGIN,
+            )
+            return None
+        profile_id, (name, similarity) = best_id, (best_name, best_similarity)
+        with self._lock, self._connect() as connection:
+            connection.execute("UPDATE profiles SET last_seen = ? WHERE id = ?", (int(time.time() * 1000), profile_id))
+        return FaceMatch(profile_id, name, similarity)
+
+    def recognize_face(self, face_crop: NDArray[np.uint8]) -> str | None:
+        """Return the matched name, or None when the face is unknown."""
+        match = self.match_face(face_crop)
+        return None if match is None else match.name
 
     def remember(self, name: str, text: str, *, utterance: bool = False) -> MemoryFact:
         """Store a bounded fact or dated conversation note under one profile."""
@@ -329,6 +400,18 @@ class LocalIdentityStore:
             raise
         finally:
             connection.close()
+
+
+def _ensure_face_schema(connection: sqlite3.Connection) -> None:
+    """Add model and seen-time columns without removing existing rows."""
+    profile_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(profiles)")}
+    if "first_seen" not in profile_columns:
+        connection.execute("ALTER TABLE profiles ADD COLUMN first_seen INTEGER")
+    if "last_seen" not in profile_columns:
+        connection.execute("ALTER TABLE profiles ADD COLUMN last_seen INTEGER")
+    vector_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(face_vectors)")}
+    if "model" not in vector_columns:
+        connection.execute("ALTER TABLE face_vectors ADD COLUMN model TEXT NOT NULL DEFAULT 'sface-2021dec'")
 
 
 def _normalise_embedding(embedding: np.ndarray) -> np.ndarray:

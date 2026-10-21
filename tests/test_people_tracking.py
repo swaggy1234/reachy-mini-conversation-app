@@ -85,15 +85,46 @@ def test_leave_and_return_reacquires_the_same_id() -> None:
     assert _ids(tracker) == [1, 2]
 
 
-def test_a_long_absence_ends_the_track() -> None:
-    """A long absence ends the track. A later face is a new id."""
+def test_a_long_absence_still_reuses_the_same_id() -> None:
+    """Session tracks stay remembered: a face that returns minutes later keeps Person 1."""
     tracker = PeopleGaze()
     tracker.update([_box(300, 240)], now=0.0)
     for step in range(1, 31):
         tracker.update([], now=step * 0.1)
     assert tracker.tracks() == []
     tracker.update([_box(300, 240)], now=21.0)
+    assert _ids(tracker) == [1]
+
+
+def test_return_within_forget_window_keeps_the_same_id() -> None:
+    """Leaving for a few seconds and returning reuses Person 1 instead of minting Person 2."""
+    tracker = PeopleGaze()
+    tracker.update([_box(300, 240)], now=0.0)
+    for step in range(1, 40):
+        tracker.update([], now=step * 0.1)
+    assert tracker.tracks() == []
+    tracker.update([_box(310, 245)], now=4.0)
+    assert _ids(tracker) == [1]
+    assert tracker.tracks()[0].state == "visible"
+
+
+def test_anonymous_visual_reid_reclaims_person_id() -> None:
+    """A newly minted id collapses back to the earlier Person when embeddings match."""
+    tracker = PeopleGaze()
+    tracker.update([_box(300, 240)], now=0.0)
+    embedding = np.zeros(8, dtype=np.float32)
+    embedding[0] = 1.0
+    tracker._appearance[1] = embedding
+    # Geometric track is gone; a far-away box mints Person 2.
+    for step in range(1, 40):
+        tracker.update([], now=step * 0.1)
+    tracker.update([_box(900, 240)], now=5.0)
     assert _ids(tracker) == [2]
+    track = next(item for item in tracker._tracks if item.visible)
+    assert track.id == 2
+    assert tracker._reclaim_anonymous_locked(track, embedding) is True
+    assert track.id == 1
+    assert _ids(tracker) == [1]
 
 
 def test_hear_does_not_invent_a_speaker() -> None:
