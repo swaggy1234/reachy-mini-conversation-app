@@ -1,9 +1,27 @@
 """Face detection (YOLO by default) and DeepFace ArcFace embeddings."""
 
-import os
+from __future__ import annotations
+
+import atexit
 import logging
-from typing import Any
+import os
+import threading
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
+from typing import Any
+
+# Cap BLAS / TF threads before DeepFace imports TensorFlow. Unbounded threads
+# hold the GIL long enough that WebRTC get_frame() and YOLO drop to ~0 Hz.
+for _thread_env, _thread_default in (
+    ("OMP_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("VECLIB_MAXIMUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("TF_NUM_INTRAOP_THREADS", "1"),
+    ("TF_NUM_INTEROP_THREADS", "1"),
+):
+    os.environ.setdefault(_thread_env, _thread_default)
 
 import cv2
 import numpy as np
@@ -14,6 +32,29 @@ from reachy_mini_conversation_app import face_yolo
 
 logger = logging.getLogger(__name__)
 _detector_error: str | None = None
+_tf_threads_configured = False
+_arcface_pool: ProcessPoolExecutor | None = None
+_arcface_pool_lock = threading.Lock()
+
+
+def _configure_tf_threads() -> None:
+    """Keep ArcFace from saturating every core during warm / encode."""
+    global _tf_threads_configured
+    if _tf_threads_configured:
+        return
+    _tf_threads_configured = True
+    try:
+        import tensorflow as tf
+
+        tf.config.threading.set_intra_op_parallelism_threads(1)
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+    except Exception:
+        pass
+    try:
+        cv2.setNumThreads(2)
+    except Exception:
+        pass
+
 
 FACE_MODEL = "ArcFace"
 LEGACY_FACE_MODEL = "sface-2021dec"
@@ -84,38 +125,23 @@ def active_face_detector() -> str:
 
 
 def detector_backend() -> str:
-    """Return the DeepFace detector backend used only for the SSD rollback path."""
+    """Map the active detector to a DeepFace backend name when not using YOLO."""
     active = active_face_detector()
-    if active == _YOLO_DETECTOR:
-        return "ssd"
     if active == _DEEPFACE_SSD_ROLLBACK:
         return "ssd"
     return active
 
 
 def _extract_faces(image: NDArray[np.uint8]) -> list[dict[str, Any]]:
-    """Run one DeepFace detection. The library keeps the detector loaded."""
-    global _detector_error
-    if _detector_error is not None:
-        return []
     from deepface import DeepFace
 
-    try:
-        extracted = DeepFace.extract_faces(
-            img_path=image,
-            detector_backend=detector_backend(),
-            enforce_detection=False,
-            align=False,
-            color_face="bgr",
-            normalize_face=False,
-        )
-    except Exception as exc:
-        _detector_error = str(exc)
-        logger.warning("DeepFace detection unavailable: %s", exc)
-        return []
-    if not isinstance(extracted, list) or (extracted and isinstance(extracted[0], list)):
-        return []
-    return [face for face in extracted if isinstance(face, dict)]
+    faces = DeepFace.extract_faces(
+        img_path=image,
+        detector_backend=detector_backend(),
+        enforce_detection=False,
+        align=False,
+    )
+    return faces if isinstance(faces, list) else []
 
 
 def _detect_face_boxes_deepface(frame: NDArray[np.uint8]) -> list[tuple[int, int, int, int, float]]:
@@ -156,17 +182,77 @@ def detect_face_boxes(frame: NDArray[np.uint8]) -> list[tuple[int, int, int, int
     return _detect_face_boxes_deepface(frame)
 
 
+def _arcface_encode_bytes(shape: tuple[int, int, int], raw: bytes) -> bytes:
+    """Child-process ArcFace encode so TensorFlow never freezes the WebRTC camera GIL."""
+    for key, value in (
+        ("OMP_NUM_THREADS", "1"),
+        ("OPENBLAS_NUM_THREADS", "1"),
+        ("MKL_NUM_THREADS", "1"),
+        ("VECLIB_MAXIMUM_THREADS", "1"),
+        ("NUMEXPR_NUM_THREADS", "1"),
+        ("TF_NUM_INTRAOP_THREADS", "1"),
+        ("TF_NUM_INTEROP_THREADS", "1"),
+    ):
+        os.environ.setdefault(key, value)
+    try:
+        import tensorflow as tf
+
+        tf.config.threading.set_intra_op_parallelism_threads(1)
+        tf.config.threading.set_inter_op_parallelism_threads(1)
+    except Exception:
+        pass
+    from deepface import DeepFace
+
+    image = np.frombuffer(raw, dtype=np.uint8).reshape(shape).copy()
+    represented = DeepFace.represent(
+        img_path=image,
+        model_name=FACE_MODEL,
+        detector_backend="skip",
+        enforce_detection=False,
+        align=False,
+        normalization="ArcFace",
+        l2_normalize=True,
+    )
+    if not isinstance(represented, list) or not represented or not isinstance(represented[0], dict):
+        raise ValueError("Look toward the camera with one unobstructed face")
+    vector = np.asarray(represented[0].get("embedding"), dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if vector.size == 0 or not np.isfinite(norm) or norm <= 0:
+        raise ValueError("The face model returned an invalid embedding")
+    return (vector / norm).astype(np.float32, copy=False).tobytes()
+
+
+def _get_arcface_pool() -> ProcessPoolExecutor:
+    global _arcface_pool
+    with _arcface_pool_lock:
+        if _arcface_pool is None:
+            _arcface_pool = ProcessPoolExecutor(max_workers=1)
+            atexit.register(_shutdown_arcface_pool)
+        return _arcface_pool
+
+
+def _shutdown_arcface_pool() -> None:
+    global _arcface_pool
+    with _arcface_pool_lock:
+        pool = _arcface_pool
+        _arcface_pool = None
+    if pool is not None:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def warm_face_models() -> None:
-    """Load the active detector and ArcFace once, before the camera loop needs them."""
+    """Load YOLO in-process; warm ArcFace in a worker process (keeps camera live)."""
+    _configure_tf_threads()
     if active_face_detector() == _YOLO_DETECTOR:
         face_yolo.warm_yolo_face_model()
     else:
         from deepface import DeepFace
 
         DeepFace.build_model(model_name=detector_backend(), task="face_detector")
-    from deepface import DeepFace
-
-    DeepFace.build_model(model_name=FACE_MODEL, task="facial_recognition")
+    dummy = np.zeros((112, 112, 3), dtype=np.uint8)
+    pool = _get_arcface_pool()
+    pool.submit(_arcface_encode_bytes, dummy.shape, dummy.tobytes()).result(timeout=300)
+    logger.info("ArcFace worker process is ready")
 
 
 class FaceEncoder:
@@ -180,21 +266,14 @@ class FaceEncoder:
         """Return one L2-normalized ArcFace vector for a color face crop."""
         if image.size == 0 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("A color face image is required")
-        from deepface import DeepFace
-
-        represented = DeepFace.represent(
-            img_path=image,
-            model_name=FACE_MODEL,
-            detector_backend="skip",
-            enforce_detection=False,
-            align=False,
-            normalization="ArcFace",
-            l2_normalize=True,
-        )
-        if not isinstance(represented, list) or not represented or not isinstance(represented[0], dict):
-            raise ValueError("Look toward the camera with one unobstructed face")
-        vector = np.asarray(represented[0].get("embedding"), dtype=np.float32).reshape(-1)
-        norm = float(np.linalg.norm(vector))
-        if vector.size == 0 or not np.isfinite(norm) or norm <= 0:
+        arr = np.ascontiguousarray(image, dtype=np.uint8)
+        try:
+            raw = _get_arcface_pool().submit(
+                _arcface_encode_bytes, tuple(int(v) for v in arr.shape), arr.tobytes()
+            ).result(timeout=120)
+        except Exception as exc:
+            raise ValueError(f"Face embedding unavailable: {exc}") from exc
+        vector = np.frombuffer(raw, dtype=np.float32).copy()
+        if vector.size == 0:
             raise ValueError("The face model returned an invalid embedding")
-        return vector / norm
+        return vector

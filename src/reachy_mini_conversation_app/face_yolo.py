@@ -16,7 +16,7 @@ YOLO_FACE_ONNX_SHA256 = "8d0bfb0c3383c5bd7a78dd24ef79a21e2aa456619b6ab5e53867092
 YOLO_FACE_SOURCE_URL = "https://github.com/lindevs/yolov8-face/releases/latest/download/yolov8n-face-lindevs.onnx"
 YOLO_FACE_LICENSE = "MIT (https://github.com/lindevs/yolov8-face); trained from YOLOv8 initial weights on WIDER Face"
 YOLO_INPUT_SIZE = 640
-_DEFAULT_CONFIDENCE = 0.55
+_DEFAULT_CONFIDENCE = 0.40
 _DEFAULT_IOU = 0.7
 
 _net: cv2.dnn.Net | None = None
@@ -113,10 +113,17 @@ def detect_face_boxes_yolo(frame: NDArray[np.uint8]) -> list[tuple[int, int, int
     length = max(height, width)
     if length <= 0:
         return []
+    # Resize-then-pad to 640². Never allocate a full-resolution square (e.g. 1280²)
+    # just so blobFromImage can shrink it again — that copy starved the WebRTC camera thread.
     scale = length / float(YOLO_INPUT_SIZE)
-    padded = np.zeros((length, length, 3), dtype=np.uint8)
-    padded[0:height, 0:width] = image
+    new_w = max(1, int(round(width / scale)))
+    new_h = max(1, int(round(height / scale)))
     try:
+        resized = image if (new_w == width and new_h == height) else cv2.resize(
+            image, (new_w, new_h), interpolation=cv2.INTER_LINEAR
+        )
+        padded = np.zeros((YOLO_INPUT_SIZE, YOLO_INPUT_SIZE, 3), dtype=np.uint8)
+        padded[0:new_h, 0:new_w] = resized
         blob = cv2.dnn.blobFromImage(
             padded,
             scalefactor=1 / 255.0,

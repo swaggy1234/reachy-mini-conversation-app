@@ -5,6 +5,7 @@ runs separately and personal context is scoped to one unambiguous visible person
 """
 
 import re
+import sys
 import json
 import time
 import asyncio
@@ -34,6 +35,14 @@ from reachy_mini_conversation_app.face_embeddings import (
     detect_face_boxes,
 )
 from reachy_mini_conversation_app.group_attention import GroupAttention, SoundDirectionReader
+from reachy_mini_conversation_app.camera_pipeline import (
+    CapturedFrame,
+    DetectionResult,
+    DetectionSequencer,
+    LatestFrameSlot,
+    OverlayDetections,
+    PipelineMetrics,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -41,11 +50,17 @@ logger = logging.getLogger(__name__)
 # A miss enters LOST immediately. LEFT waits through a short gap so a turned
 # head or a brief exit does not mint a new id. At the tracker's frame rate
 # this is a couple of seconds, not a face-recognition memory.
-_LEFT_AFTER_SECONDS = 2.0
+_LEFT_AFTER_SECONDS = 3.0
 # Keep departed tracks for the whole session; anonymous visual re-ID reclaims Person N.
 _FORGET_AFTER_SECONDS = 60.0 * 60.0
 _CENTER_FILTER_TAU = 0.08
-_DETECTION_PERIOD = 0.05
+# Brief empty YOLO results should not wipe the box — coast until this gap.
+_COAST_MISS_SECONDS = 0.9
+# Preview keeps the last box this long so slow YOLO does not flash on/off.
+_PREVIEW_BOX_HOLD_SECONDS = 2.5
+# Camera acquisition target period (preview / capture). YOLO runs separately.
+_CAMERA_PERIOD = 1.0 / 30.0
+_YOLO_IDLE_WAIT = 0.005
 # Session-only anonymous face gallery (not the named guest DB).
 _ANON_REID_THRESHOLD = FACE_SIMILARITY_THRESHOLD
 _MAX_CAPTURE_SECONDS = 20
@@ -233,9 +248,18 @@ class PeopleGaze:
         self._presence_seen: dict[int, str | None] = {}
         self._presence_events: list[tuple[float, str]] = []
         self._preview = _FacePreview()
+        self._frame_slot = LatestFrameSlot()
+        self._detection_seq = DetectionSequencer()
+        self._metrics = PipelineMetrics()
+        self._frame_id = 0
+        self._overlay = OverlayDetections(frame_id=0, captured_at=0.0)
+        self._overlay_lock = threading.Lock()
+        self._last_preview_frame_id = 0
+        self._yolo_thread: threading.Thread | None = None
+        self._tracking_publish_lock = threading.Lock()
 
     def start(self) -> None:
-        """Start the camera loop. Tracking still runs with no robot via update()."""
+        """Start camera acquisition and the YOLO worker. Tracking still runs via update()."""
         if self._robot is None:
             return
         if self._thread is not None and self._thread.is_alive():
@@ -243,21 +267,25 @@ class PeopleGaze:
         global _ACTIVE
         _ACTIVE = self
         self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name="people-gaze", daemon=True)
+        self._thread = threading.Thread(target=self._camera_loop, name="people-camera", daemon=True)
+        self._yolo_thread = threading.Thread(target=self._yolo_loop, name="people-yolo", daemon=True)
         self._thread.start()
+        self._yolo_thread.start()
         self._preview.start()
         if self._sound_reader is not None:
             self._direction_thread = threading.Thread(
                 target=self._poll_direction, name="speaker-direction", daemon=True
             )
             self._direction_thread.start()
-        logger.info("People tracker started")
+        logger.info("People tracker started (camera + YOLO workers)")
 
     def stop(self) -> None:
-        """Stop the camera loop."""
+        """Stop the camera loop and YOLO worker."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+        if self._yolo_thread is not None:
+            self._yolo_thread.join(timeout=5.0)
         if self._direction_thread is not None:
             self._direction_thread.join(timeout=2.0)
         if self._sound_reader is not None:
@@ -384,16 +412,19 @@ class PeopleGaze:
             parts.append("Visible labels: " + ", ".join(track.identity_name or "Unknown" for track in visible) + ".")
             roster = []
             for track in visible:
-                fresh = track.identity_name is not None and time.monotonic() - track.identity_seen_at < 2.0
+                named = track.identity_name is not None
+                # "fresh" = just renamed (greet once). Memory/name stay for the whole visit.
+                just_recognized = named and time.monotonic() - track.identity_seen_at < 2.0
                 memories: list[str] = []
-                if fresh and track.identity_name is not None and self._identity_store is not None:
+                if named and self._identity_store is not None:
                     memories = [fact.text for fact in self._identity_store.memories(track.identity_name)]
                 roster.append(
                     {
                         "track_id": track.id,
-                        "person_id": track.identity_id if fresh else None,
-                        "name": track.identity_name if fresh else None,
-                        "recognized": fresh,
+                        "person_id": track.identity_id if named else None,
+                        "name": track.identity_name,
+                        "recognized": named,
+                        "just_recognized": just_recognized,
                         "relevant_memories": memories,
                     }
                 )
@@ -410,7 +441,7 @@ class PeopleGaze:
                     ],
                 }
                 for track in visible
-                if track.identity_name is not None and time.monotonic() - track.identity_seen_at < 2.0
+                if track.identity_name is not None
             }
             if attendees:
                 parts.append(
@@ -814,6 +845,14 @@ class PeopleGaze:
             for track in self._tracks
             if track.state != "left" or now - track.last_seen < _FORGET_AFTER_SECONDS
         ]
+        # Empty YOLO frames are common at 1–3 Hz; coast instead of flashing lost/visible.
+        if not detections:
+            for track in active:
+                if track.state == "left":
+                    continue
+                if now - track.last_seen >= _COAST_MISS_SECONDS:
+                    self._mark_missed(track, now)
+            return
         pairs: list[tuple[float, int, int]] = []
         for track_index, track in enumerate(active):
             for detection_index, (box, _confidence) in enumerate(detections):
@@ -844,7 +883,8 @@ class PeopleGaze:
                 continue
             if track.state == "left":
                 continue
-            self._mark_missed(track, now)
+            if now - track.last_seen >= _COAST_MISS_SECONDS:
+                self._mark_missed(track, now)
 
     def _create(
         self,
@@ -877,7 +917,7 @@ class PeopleGaze:
         confidence: float | None,
         now: float,
     ) -> None:
-        was_lost = track.state == "lost" or now - track.last_seen >= 0.5
+        was_lost = track.state in {"lost", "left"} or now - track.last_seen >= 1.0
         center = _center(box)
         track.bounding_box = box
         track.raw_center = center
@@ -919,30 +959,137 @@ class PeopleGaze:
             logger.info("[Vision] Person %s temporarily lost", track.id)
         track.state = "lost"
 
-    def _loop(self) -> None:
+    def _camera_loop(self) -> None:
+        """Lightweight acquisition: latest frame only; never runs YOLO."""
+        while not self._stop.is_set():
+            started = time.monotonic()
+            try:
+                self._capture_once()
+                self._publish_preview_from_latest()
+                self._metrics.maybe_log(logger, extra=self._frame_slot.stats())
+            except Exception:
+                logger.warning("Camera acquisition step failed", exc_info=True)
+                self._stop.wait(0.2)
+            self._stop.wait(max(0.0, _CAMERA_PERIOD - (time.monotonic() - started)))
+
+    def _yolo_loop(self) -> None:
+        """Single YOLO worker: claim latest pending frame, drop backlog while busy."""
+        # Warm YOLO here only. ArcFace warm must not block detection — it runs on
+        # the identity executor (or on first recognize) so preview/tracking stay live.
+        try:
+            from reachy_mini_conversation_app import face_yolo
+
+            face_yolo.warm_yolo_face_model()
+        except Exception:
+            logger.warning("YOLO face model is not ready", exc_info=True)
+        if self._face_identity and self._identity_store is not None:
+            self._face_executor.submit(self._warm_identity_models)
+        while not self._stop.is_set():
+            claimed = self._frame_slot.take_for_yolo()
+            if claimed is None:
+                self._stop.wait(_YOLO_IDLE_WAIT)
+                continue
+            try:
+                self._infer_and_apply(claimed)
+            except Exception:
+                logger.warning("YOLO worker step failed", exc_info=True)
+                self._stop.wait(0.05)
+            finally:
+                self._frame_slot.release_yolo()
+
+    def _warm_identity_models(self) -> None:
+        """Load ArcFace off the YOLO thread."""
         try:
             warm_face_models()
         except Exception:
             logger.warning("DeepFace models are not ready", exc_info=True)
-        while not self._stop.is_set():
-            started = time.monotonic()
-            try:
-                self._step()
-            except Exception:
-                logger.warning("People tracker step failed", exc_info=True)
-                self._stop.wait(0.2)
-            self._stop.wait(max(0.0, _DETECTION_PERIOD - (time.monotonic() - started)))
 
-    def _step(self) -> None:
+    def _capture_once(self) -> CapturedFrame | None:
         robot = self._robot
         if robot is None:
-            return
+            return None
         frame = robot.media.get_frame()
         if frame is None:
+            return None
+        image = np.asarray(frame)
+        if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+            return None
+        captured_at = time.monotonic()
+        self._frame_id += 1
+        # Head pose is attached on the YOLO worker — keep this loop get_frame-only.
+        captured = CapturedFrame(
+            frame_id=self._frame_id,
+            captured_at=captured_at,
+            image=image.copy(),
+            head_pose=None,
+        )
+        self._frame_slot.publish(captured)
+        self._metrics.camera_frames += 1
+        return captured
+
+    def _publish_preview_from_latest(self) -> None:
+        latest = self._frame_slot.latest()
+        if latest is None:
             return
-        observed_at = time.monotonic()
-        captured_head = robot.get_current_head_pose()
-        tracks = self.update(_detect_faces(frame), now=observed_at)
+        # Re-encode only when the live frame or overlay generation changes.
+        with self._overlay_lock:
+            overlay = self._overlay
+        if (
+            latest.frame_id == self._last_preview_frame_id
+            and overlay.frame_id == getattr(self, "_last_preview_overlay_id", -1)
+        ):
+            return
+        self._last_preview_frame_id = latest.frame_id
+        self._last_preview_overlay_id = overlay.frame_id
+        stale = overlay.frame_id != 0 and overlay.frame_id != latest.frame_id
+        overlay_age = time.monotonic() - overlay.captured_at if overlay.frame_id != 0 else 0.0
+        if stale:
+            self._metrics.stale_overlay_frames += 1
+        # Hold the last box across slow YOLO frames (was 0.6s → flash on/off at ~2 Hz).
+        tracks = (
+            list(overlay.tracks_snapshot)
+            if overlay.tracks_snapshot and overlay_age <= _PREVIEW_BOX_HOLD_SECONDS
+            else []
+        )
+        self._preview.publish(
+            latest.image,
+            tracks,
+            detections_stale=bool(tracks) and (stale or overlay_age > 0.45),
+        )
+        self._metrics.preview_publishes += 1
+        self._metrics.last_frame_age_preview = time.monotonic() - latest.captured_at
+
+    def _infer_and_apply(self, captured: CapturedFrame) -> None:
+        started = time.monotonic()
+        boxes = tuple(_detect_faces(captured.image))
+        inferred_at = time.monotonic()
+        self._metrics.yolo_seconds += inferred_at - started
+        head_pose = captured.head_pose
+        if head_pose is None and self._robot is not None:
+            try:
+                head = self._robot.get_current_head_pose()
+                head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
+            except Exception:
+                head_pose = None
+        result = DetectionResult(
+            frame_id=captured.frame_id,
+            captured_at=captured.captured_at,
+            inferred_at=inferred_at,
+            boxes=boxes,
+            head_pose=head_pose,
+        )
+        if not self._detection_seq.accept(result):
+            return
+        self._metrics.yolo_results += 1
+        self._metrics.last_frame_age_tracking = time.monotonic() - captured.captured_at
+        # Aim age vs controller stale_after (~0.6s): record transitions only.
+        self._metrics.note_stale_target(self._metrics.last_frame_age_tracking > 0.6)
+        self._apply_detection_result(result, captured.image)
+
+    def _apply_detection_result(self, result: DetectionResult, frame: NDArray[np.uint8]) -> None:
+        """Update tracks / attention / motor aims only for an accepted YOLO result."""
+        observed_at = result.captured_at
+        tracks = self.update(list(result.boxes), now=time.monotonic())
         visible = [track for track in tracks if track.visible]
         if self._face_bearing is not None:
             bearings = [
@@ -952,7 +1099,7 @@ class PeopleGaze:
             with self._lock:
                 self._bearings, self._bearings_at = bearings, observed_at
         with self._lock:
-            sound_speaker = self._attention.speaker if observed_at - self._attention.speaker_at < 0.7 else None
+            sound_speaker = self._attention.speaker if time.monotonic() - self._attention.speaker_at < 0.7 else None
             voice_speaker = (
                 next((track.id for track in visible if track.identity_name == self._voice_name), None)
                 if self._voice_name
@@ -965,18 +1112,29 @@ class PeopleGaze:
                 speaker = voice_speaker or sound_speaker
             preferred = self._attention.choose(
                 [track.id for track in sorted(visible, key=lambda track: track.raw_center[0])],
-                observed_at,
+                time.monotonic(),
                 responding=self._responding,
                 speaker=speaker,
             )
+        # Single-writer handoff to moves: only on new YOLO results (never republish old boxes).
         if self._movement_manager is not None:
             height, width = frame.shape[:2]
             faces = [
                 (track.id, min(width - 1, max(1, track.raw_center[0])), min(height - 1, max(1, track.raw_center[1])))
                 for track in sorted(visible, key=lambda track: -(track.bounding_box[2] * track.bounding_box[3]))
             ]
-            self._movement_manager.update_tracking_faces(faces, observed_at, captured_head, preferred_person=preferred)
-        self._preview.publish(frame, tracks)
+            with self._tracking_publish_lock:
+                self._movement_manager.update_tracking_faces(
+                    faces, observed_at, result.head_pose, preferred_person=preferred
+                )
+            self._metrics.tracking_publishes += 1
+        with self._overlay_lock:
+            self._overlay = OverlayDetections(
+                frame_id=result.frame_id,
+                captured_at=result.captured_at,
+                boxes=result.boxes,
+                tracks_snapshot=tuple(replace(track) for track in tracks),
+            )
         face_crop: np.ndarray | None = None
         if len(visible) == 1:
             face_crop = _crop_face(frame, visible[0].bounding_box)
@@ -988,7 +1146,6 @@ class PeopleGaze:
             }
 
         now = time.monotonic()
-        # Face worker: anonymous re-ID + named ArcFace match when identity is on.
         if (
             self._face_identity
             and self._identity_store is not None
@@ -1000,8 +1157,24 @@ class PeopleGaze:
             crops = [
                 (track.id, track.appearance_generation, _crop_face(frame, track.bounding_box)) for track in visible
             ]
-            self._face_check_at = now + FACE_RECOGNITION_INTERVAL
+            # Once every visible face is named, re-check slowly — ArcFace contends with WebRTC.
+            named = all(track.identity_name for track in visible)
+            self._face_check_at = now + (2.5 if named else FACE_RECOGNITION_INTERVAL)
             self._face_future = self._face_executor.submit(self._recognize_faces, crops)
+
+    def _step(self) -> None:
+        """Synchronous one-shot for unit tests: capture → YOLO → apply once."""
+        captured = self._capture_once()
+        if captured is None:
+            return
+        claimed = self._frame_slot.take_for_yolo()
+        if claimed is None:
+            return
+        try:
+            self._infer_and_apply(claimed)
+        finally:
+            self._frame_slot.release_yolo()
+        self._publish_preview_from_latest()
 
     def _recognize_faces(self, crops: list[tuple[int, int, NDArray[np.uint8] | None]]) -> None:
         store = self._identity_store
@@ -1014,7 +1187,7 @@ class PeopleGaze:
                 continue
             try:
                 embedding = store.embed_face(crop)
-                match = store.match_face(crop) if named_profiles else None
+                match = store.match_face(crop, embedding=embedding) if named_profiles else None
             except IdentityStoreError as exc:
                 with self._lock:
                     self._identity_error = str(exc)
@@ -1063,10 +1236,12 @@ class PeopleGaze:
                         track.identity_id = None
                         track.identity_similarity = None
                     continue
-                # Never overwrite a different spoken name with a weak auto-match.
+                # Do not steal a still-enrolled person's label. Deleted / merged ASR
+                # aliases (e.g. "alone" → Sraghvi) may be updated by a confident match.
                 if (
                     track.identity_name is not None
                     and track.identity_name.casefold() != match.name.casefold()
+                    and store.has_current_face_profile(track.identity_name)
                 ):
                     continue
                 if track.identity_name != match.name:
@@ -1372,21 +1547,53 @@ class _FacePreview:
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
 
-    def publish(self, frame: _Frame, tracks: list[PersonTrack]) -> None:
+    def publish(
+        self,
+        frame: _Frame,
+        tracks: list[PersonTrack] | Sequence[PersonTrack],
+        *,
+        detections_stale: bool = False,
+    ) -> None:
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3:
             return
-        view = image.copy()
+        # Downscale for the debug preview only — full-res JPEG was competing with WebRTC.
+        height, width = image.shape[:2]
+        scale = 1.0 if width <= 960 else 960.0 / float(width)
+        if scale < 1.0:
+            view = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))))
+        else:
+            view = image.copy()
+            scale = 1.0
         for track in tracks:
             if not track.visible:
                 continue
-            x, y, width, height = track.bounding_box
+            x, y, box_w, box_h = track.bounding_box
+            x = round(x * scale)
+            y = round(y * scale)
+            box_w = round(box_w * scale)
+            box_h = round(box_h * scale)
             name = track.identity_name or "Unknown"
-            label = f"{name} #{track.id}"
-            color = (40, 200, 40) if track.identity_name else (0, 180, 255)
-            cv2.rectangle(view, (x, y), (x + width, y + height), color, 2)
+            if detections_stale:
+                label = f"{name} #{track.id} (stale)"
+                color = (80, 80, 220)
+            else:
+                label = f"{name} #{track.id}"
+                color = (40, 200, 40) if track.identity_name else (0, 180, 255)
+            cv2.rectangle(view, (x, y), (x + box_w, y + box_h), color, 2)
             cv2.putText(view, label, (x, max(24, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA)
-        ok, encoded = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        if detections_stale:
+            cv2.putText(
+                view,
+                "STALE BOXES (last YOLO)",
+                (12, 28),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (80, 80, 220),
+                2,
+                cv2.LINE_AA,
+            )
+        ok, encoded = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
         if ok:
             with self._lock:
                 self._jpeg = encoded.tobytes()
@@ -1398,38 +1605,59 @@ class _FacePreview:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
-                if self.path.startswith("/frame.jpg"):
-                    with preview._lock:
-                        payload = preview._jpeg
-                    if not payload:
-                        self.send_error(503)
+                try:
+                    if self.path.startswith("/frame.jpg"):
+                        with preview._lock:
+                            payload = preview._jpeg
+                        if not payload:
+                            self.send_error(503)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
                         return
+                    page = (
+                        b"<!doctype html><title>Reachy faces</title>"
+                        b"<body style='margin:0;background:#111;color:#eee;font-family:sans-serif'>"
+                        b"<p style='padding:8px'>Reachy Mini camera via WebRTC (robot IP). "
+                        b"Boxes update with YOLO; names appear after recognition / "
+                        b"&quot;my name is&hellip;&quot;.</p>"
+                        b"<img id='view' style='max-width:100%'>"
+                        b"<script>const img=document.getElementById('view');"
+                        # Poll after each load finishes so the browser does not cancel in-flight JPEGs
+                        # (those cancellations were logged as BrokenPipeError, not a camera failure).
+                        b"function refresh(){img.onload=img.onerror=()=>setTimeout(refresh,150);"
+                        b"img.src='/frame.jpg?t='+Date.now()}refresh();</script></body>"
+                    )
                     self.send_response(200)
-                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Type", "text/html")
                     self.send_header("Cache-Control", "no-store")
-                    self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
-                    self.wfile.write(payload)
+                    self.wfile.write(page)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # Browser navigated away or replaced the <img> request — expected.
                     return
-                page = (
-                    b"<!doctype html><title>Reachy faces</title>"
-                    b"<body style='margin:0;background:#111;color:#eee;font-family:sans-serif'>"
-                    b"<p style='padding:8px'>Live face tracking. A name appears when that person says "
-                    b"&quot;my name is&hellip;&quot; or &quot;I am&hellip;&quot;, and again when the face returns.</p>"
-                    b"<img id='view' style='max-width:100%'>"
-                    b"<script>const img=document.getElementById('view');"
-                    b"setInterval(()=>{img.src='/frame.jpg?t='+Date.now()},100)</script></body>"
-                )
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(page)
 
             def log_message(self, format: str, *args: object) -> None:
                 return
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+            def handle_one_request(self) -> None:
+                try:
+                    super().handle_one_request()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+        class PreviewServer(ThreadingHTTPServer):
+            def handle_error(self, request: object, client_address: object) -> None:
+                exc = sys.exc_info()[1]
+                if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    return
+                super().handle_error(request, client_address)
+
+        self._server = PreviewServer(("127.0.0.1", 8765), Handler)
         threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
         logger.info("Face preview at http://127.0.0.1:8765")
 

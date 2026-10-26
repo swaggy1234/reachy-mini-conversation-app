@@ -104,6 +104,19 @@ class LocalIdentityStore:
             row = connection.execute("SELECT 1 FROM face_vectors WHERE model = ? LIMIT 1", (FACE_MODEL,)).fetchone()
         return row is not None
 
+    def has_current_face_profile(self, name: str) -> bool:
+        """Return whether this name still has vectors for the active face model."""
+        clean = " ".join(name.split()).strip()
+        if not clean:
+            return False
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM profiles JOIN face_vectors ON profiles.id = face_vectors.profile_id "
+                "WHERE profiles.name = ? AND face_vectors.model = ? LIMIT 1",
+                (clean, FACE_MODEL),
+            ).fetchone()
+        return row is not None
+
     def has_legacy_face_vectors(self) -> bool:
         """Return whether older, incompatible face vectors are still stored."""
         with self._connect() as connection:
@@ -192,8 +205,17 @@ class LocalIdentityStore:
         with self._lock, self._connect() as connection:
             return connection.execute("DELETE FROM profiles WHERE name = ?", (name.strip(),)).rowcount > 0
 
-    def match_face(self, face_crop: NDArray[np.uint8]) -> FaceMatch | None:
-        """Match one face against the current model, rejecting weak or ambiguous scores."""
+    def match_face(
+        self,
+        face_crop: NDArray[np.uint8],
+        *,
+        embedding: NDArray[np.float32] | None = None,
+    ) -> FaceMatch | None:
+        """Match one face against the current model, rejecting weak or ambiguous scores.
+
+        Pass a precomputed ``embedding`` to avoid a second ArcFace forward (recognition
+        path already embeds for anonymous re-ID).
+        """
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT profiles.id, profiles.name, face_vectors.embedding FROM profiles "
@@ -202,7 +224,7 @@ class LocalIdentityStore:
             ).fetchall()
         if not rows:
             return None
-        candidate = self.embed_face(face_crop)
+        candidate = embedding if embedding is not None else self.embed_face(face_crop)
         scores: dict[int, tuple[str, float]] = {}
         for profile_id, name, stored in rows:
             vector = np.frombuffer(stored, dtype=np.float32)

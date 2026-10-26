@@ -131,7 +131,7 @@ def test_yolo_inference_error_returns_empty(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_yolo_postprocess_scales_and_clips(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pad-to-square decoding maps YOLO centers back to camera pixels and clips edges."""
+    """Letterbox decoding maps YOLO centers back to camera pixels and clips edges."""
 
     class FakeNet:
         def setInput(self, blob: object) -> None:
@@ -139,7 +139,7 @@ def test_yolo_postprocess_scales_and_clips(monkeypatch: pytest.MonkeyPatch) -> N
 
         def forward(self) -> np.ndarray:
             # One face: center (400, 20) at 640 scale, size 80x80, high score.
-            # After scale=2 (1280 square pad of 720x1280): left=720, top=-40 -> clip top=0.
+            # 720x1280 → scale=2 (max side / 640): left=720, top=-40 -> clip top=0.
             row = np.array([400.0, 20.0, 80.0, 80.0, 0.95], dtype=np.float32)
             return row.reshape(1, 5, 1)
 
