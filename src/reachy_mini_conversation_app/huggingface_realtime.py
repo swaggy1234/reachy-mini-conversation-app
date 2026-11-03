@@ -778,7 +778,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
                         if self.deps.people is not None:
-                            self.deps.people.set_responding(False)
+                            # Barge-in: cancel SPEAKING immediately (do not wait for YOLO).
+                            self.deps.people.notify_response_interrupted()
                             self.deps.people.begin_speech()
                         self._turn_user_done_at = None
                         self._turn_response_created_at = None
@@ -796,9 +797,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("User speech stopped - server will auto-commit with VAD")
 
                     if event.type == "response.output_audio.done":
+                        # Prefer this over response.done: audio may still play after response.done.
                         self.deps.movement_manager.set_speaking(False)
                         if self.deps.people is not None:
-                            self.deps.people.set_responding(False)
+                            self.deps.people.notify_assistant_audio_done()
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":

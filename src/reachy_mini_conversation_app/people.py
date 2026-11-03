@@ -26,15 +26,23 @@ from numpy.typing import NDArray
 from reachy_mini_conversation_app.memory import MemoryFact, ForgetMemoryResult
 from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdentityStore
 from reachy_mini_conversation_app.face_embeddings import (
+    FACE_FAIL_VOTES,
+    FACE_KEEP_LABEL_FLOOR,
     FACE_MATCH_MARGIN,
     FACE_MATCH_VOTES,
     FACE_RECOGNITION_INTERVAL,
+    FACE_REINFORCE_INTERVAL,
+    FACE_REINFORCE_THRESHOLD,
     FACE_SIMILARITY_THRESHOLD,
     face_identity_enabled,
     warm_face_models,
     detect_face_boxes,
 )
-from reachy_mini_conversation_app.group_attention import GroupAttention, SoundDirectionReader
+from reachy_mini_conversation_app.group_attention import (
+    GroupAttention,
+    SoundDirectionReader,
+    social_attention_enabled,
+)
 from reachy_mini_conversation_app.camera_pipeline import (
     CapturedFrame,
     DetectionResult,
@@ -237,6 +245,8 @@ class PeopleGaze:
         self._face_check_at = 0.0
         self._face_retry_at = 0.0
         self._face_votes: dict[int, tuple[str | None, int]] = {}
+        self._face_fail_votes: dict[int, int] = {}
+        self._reinforce_at: dict[str, float] = {}
         # Anonymous visual memory for this session: Person id -> ArcFace vector.
         self._appearance: dict[int, NDArray[np.float32]] = {}
         self._introduction: tuple[str, int, int, float] | None = None
@@ -254,6 +264,7 @@ class PeopleGaze:
         self._frame_id = 0
         self._overlay = OverlayDetections(frame_id=0, captured_at=0.0)
         self._overlay_lock = threading.Lock()
+        self._attention_hud = self._attention.snapshot()
         self._last_preview_frame_id = 0
         self._yolo_thread: threading.Thread | None = None
         self._tracking_publish_lock = threading.Lock()
@@ -500,6 +511,19 @@ class PeopleGaze:
             if audience not in {"group", "speaker"} and audience not in names:
                 raise IdentityStoreError("That person is not currently recognized in the camera.")
             self._audience = audience
+            addressee_track = None
+            if audience not in {"group", "speaker"}:
+                addressee_track = next(
+                    (
+                        track.id
+                        for track in self._tracks
+                        if track.visible
+                        and track.identity_name == audience
+                        and time.monotonic() - track.last_seen < 0.5
+                    ),
+                    None,
+                )
+        self._attention.set_audience(audience, addressee_track_id=addressee_track)
         return audience
 
     def remember_fact(self, text: str, turn_id: int | None = None) -> MemoryFact:
@@ -641,6 +665,8 @@ class PeopleGaze:
 
     def begin_speech(self) -> None:
         """Begin a bounded in-memory audio capture for local voice matching."""
+        # Gaze state updates immediately — do not wait for the next YOLO frame.
+        self._attention.on_user_speech_started()
         if self._identity_store is None:
             return
         with self._lock:
@@ -711,6 +737,7 @@ class PeopleGaze:
 
     def end_speech(self) -> None:
         """Finish the in-memory capture and queue local analysis only when permitted."""
+        self._attention.on_user_speech_stopped()
         if self._identity_store is None:
             return
         with self._lock:
@@ -812,7 +839,28 @@ class PeopleGaze:
     def set_responding(self, responding: bool) -> None:
         """Enable slow group gaze while speaking, yielding to incoming speech."""
         with self._lock:
+            was = self._responding
             self._responding = responding
+        if responding and not was:
+            self._attention.on_assistant_response_started()
+        # Clearing responding alone does not choose audio-done vs interrupt —
+        # callers use notify_assistant_audio_done / notify_response_interrupted.
+
+    def notify_assistant_audio_done(self) -> None:
+        """Assistant audio finished (response.output_audio.done)."""
+        with self._lock:
+            self._responding = False
+        self._attention.on_assistant_audio_done()
+
+    def notify_response_interrupted(self) -> None:
+        """User barge-in or response cancellation while Reachy was speaking."""
+        with self._lock:
+            self._responding = False
+        self._attention.on_response_cancelled()
+
+    def attention_snapshot(self):
+        """Return the social attention debug snapshot for tests / HUD."""
+        return self._attention.snapshot()
 
     def update(
         self,
@@ -1051,10 +1099,13 @@ class PeopleGaze:
             if overlay.tracks_snapshot and overlay_age <= _PREVIEW_BOX_HOLD_SECONDS
             else []
         )
+        with self._overlay_lock:
+            hud = self._attention_hud
         self._preview.publish(
             latest.image,
             tracks,
             detections_stale=bool(tracks) and (stale or overlay_age > 0.45),
+            attention=hud,
         )
         self._metrics.preview_publishes += 1
         self._metrics.last_frame_age_preview = time.monotonic() - latest.captured_at
@@ -1089,8 +1140,18 @@ class PeopleGaze:
     def _apply_detection_result(self, result: DetectionResult, frame: NDArray[np.uint8]) -> None:
         """Update tracks / attention / motor aims only for an accepted YOLO result."""
         observed_at = result.captured_at
-        tracks = self.update(list(result.boxes), now=time.monotonic())
+        now = time.monotonic()
+        with self._lock:
+            previous_visible = {
+                track.id
+                for track in self._tracks
+                if track.visible and now - track.last_seen < 0.5
+            }
+        tracks = self.update(list(result.boxes), now=now)
         visible = [track for track in tracks if track.visible]
+        arrivals = [track.id for track in visible if track.id not in previous_visible]
+        if arrivals:
+            self._attention.note_arrivals(arrivals, now)
         if self._face_bearing is not None:
             bearings = [
                 (track.id, self._face_bearing(round(track.raw_center[0]), round(track.raw_center[1])))
@@ -1099,25 +1160,58 @@ class PeopleGaze:
             with self._lock:
                 self._bearings, self._bearings_at = bearings, observed_at
         with self._lock:
-            sound_speaker = self._attention.speaker if time.monotonic() - self._attention.speaker_at < 0.7 else None
+            sound_speaker = self._attention.speaker if now - self._attention.speaker_at < 0.7 else None
             voice_speaker = (
                 next((track.id for track in visible if track.identity_name == self._voice_name), None)
                 if self._voice_name
                 else None
             )
+            # Reliable speaker only — never invent from largest face for gaze.
+            reliable = voice_speaker or sound_speaker
+            if social_attention_enabled():
+                if reliable is not None:
+                    self._attention.set_reliable_speaker(
+                        reliable,
+                        confidence=0.9 if voice_speaker is not None else 0.85,
+                        now=now,
+                    )
+                elif self._speech_active and len(visible) != 1:
+                    # Multi-person + no DoA/voice: keep addressee; clear speaker claim.
+                    self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
+                elif self._speech_active and len(visible) == 1:
+                    self._attention.set_reliable_speaker(visible[0].id, confidence=0.7, now=now)
             if self._responding:
                 addressed = self._turn_owner if self._audience == "speaker" else self._audience
                 speaker = next((track.id for track in visible if track.identity_name == addressed), None)
             else:
-                speaker = voice_speaker or sound_speaker
+                speaker = reliable
+            audience = self._audience
+            addressee_track = None
+            if audience not in {"group", "speaker"}:
+                addressee_track = next(
+                    (track.id for track in visible if track.identity_name == audience),
+                    None,
+                )
+            ordered_ids = [track.id for track in sorted(visible, key=lambda track: track.raw_center[0])]
             preferred = self._attention.choose(
-                [track.id for track in sorted(visible, key=lambda track: track.raw_center[0])],
-                time.monotonic(),
+                ordered_ids,
+                now,
                 responding=self._responding,
                 speaker=speaker,
+                audience=audience,
+                addressee_track_id=addressee_track,
             )
+            attention_hud = self._attention.snapshot()
         # Single-writer handoff to moves: only on new YOLO results (never republish old boxes).
-        if self._movement_manager is not None:
+        # During social target-loss grace, remember preferred id but do not publish faces that
+        # would let moves fall back to faces[0] (largest) with fresh stale-wrong coordinates.
+        visible_ids = {track.id for track in visible}
+        skip_motor = (
+            preferred is not None
+            and preferred not in visible_ids
+            and self._attention.remembering_lost_target(now)
+        )
+        if self._movement_manager is not None and not skip_motor:
             height, width = frame.shape[:2]
             faces = [
                 (track.id, min(width - 1, max(1, track.raw_center[0])), min(height - 1, max(1, track.raw_center[1])))
@@ -1135,6 +1229,7 @@ class PeopleGaze:
                 boxes=result.boxes,
                 tracks_snapshot=tuple(replace(track) for track in tracks),
             )
+            self._attention_hud = attention_hud
         face_crop: np.ndarray | None = None
         if len(visible) == 1:
             face_crop = _crop_face(frame, visible[0].bounding_box)
@@ -1225,17 +1320,47 @@ class PeopleGaze:
                     continue
                 name = None if match is None else match.name
                 previous, count = self._face_votes.get(person, (None, 0))
-                count = count + 1 if name == previous else 1
-                self._face_votes[person] = (name, count)
-                if count < FACE_MATCH_VOTES:
-                    continue
-                track.identity_seen_at = time.monotonic()
+                if name is None:
+                    # Soft decay: one weak frame should not wipe naming progress.
+                    count = max(0, count - 1) if previous is not None else 0
+                    self._face_votes[person] = (previous, count) if count > 0 and previous else (None, 0)
+                else:
+                    count = count + 1 if name == previous else 1
+                    self._face_votes[person] = (name, count)
+                reinforce: tuple[str, NDArray[np.float32], float] | None = None
                 if match is None:
-                    # Do not strip a spoken/provisional name on a failed DB match.
-                    if track.identity_name is None:
+                    # Sticky ArcFace names must not survive on a *different* face.
+                    # Weak views of the same enrolled person (looking down) keep the label.
+                    labeled = track.identity_name
+                    if labeled and store.has_current_face_profile(labeled):
+                        sim = store.similarity_to_name(labeled, embedding)
+                        if sim is not None and sim >= FACE_KEEP_LABEL_FLOOR:
+                            self._face_fail_votes[person] = 0
+                            if sim >= FACE_SIMILARITY_THRESHOLD:
+                                track.identity_seen_at = time.monotonic()
+                                track.identity_similarity = sim
+                        else:
+                            fails = self._face_fail_votes.get(person, 0) + 1
+                            self._face_fail_votes[person] = fails
+                            if fails >= FACE_FAIL_VOTES:
+                                logger.info(
+                                    "[Vision] Person %s cleared sticky name %s after failed re-ID",
+                                    person,
+                                    labeled,
+                                )
+                                track.identity_name = None
+                                track.identity_id = None
+                                track.identity_similarity = None
+                                self._face_fail_votes.pop(person, None)
+                                self._face_votes.pop(person, None)
+                    elif track.identity_name is None:
                         track.identity_id = None
                         track.identity_similarity = None
                     continue
+                if count < FACE_MATCH_VOTES:
+                    continue
+                self._face_fail_votes.pop(person, None)
+                track.identity_seen_at = time.monotonic()
                 # Do not steal a still-enrolled person's label. Deleted / merged ASR
                 # aliases (e.g. "alone" → Sraghvi) may be updated by a confident match.
                 if (
@@ -1254,6 +1379,29 @@ class PeopleGaze:
                 track.identity_name = match.name
                 track.identity_id = match.profile_id
                 track.identity_similarity = match.similarity
+                # Continuous learning: keep high-confidence live crops as new templates.
+                if match.similarity >= FACE_REINFORCE_THRESHOLD:
+                    due = self._reinforce_at.get(match.name.casefold(), 0.0)
+                    if time.monotonic() >= due:
+                        reinforce = (match.name, embedding.copy(), match.similarity)
+                        self._reinforce_at[match.name.casefold()] = (
+                            time.monotonic() + FACE_REINFORCE_INTERVAL
+                        )
+            if reinforce is not None:
+                reinforce_name, reinforce_embedding, reinforce_sim = reinforce
+                try:
+                    if store.reinforce_face(
+                        reinforce_name,
+                        reinforce_embedding,
+                        min_similarity=FACE_REINFORCE_THRESHOLD,
+                    ):
+                        logger.info(
+                            "[Vision] Learned new %s face sample (sim=%.2f)",
+                            reinforce_name,
+                            reinforce_sim,
+                        )
+                except IdentityStoreError as exc:
+                    logger.debug("Face reinforce skipped: %s", exc)
 
     def _reclaim_anonymous_locked(
         self, track: PersonTrack, embedding: NDArray[np.float32]
@@ -1553,6 +1701,7 @@ class _FacePreview:
         tracks: list[PersonTrack] | Sequence[PersonTrack],
         *,
         detections_stale: bool = False,
+        attention: object | None = None,
     ) -> None:
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3:
@@ -1565,6 +1714,9 @@ class _FacePreview:
         else:
             view = image.copy()
             scale = 1.0
+        gaze_id = getattr(attention, "gaze_target_id", None) if attention is not None else None
+        addressee_id = getattr(attention, "addressee_id", None) if attention is not None else None
+        speaker_id = getattr(attention, "speaker_id", None) if attention is not None else None
         for track in tracks:
             if not track.visible:
                 continue
@@ -1574,25 +1726,61 @@ class _FacePreview:
             box_w = round(box_w * scale)
             box_h = round(box_h * scale)
             name = track.identity_name or "Unknown"
+            markers = []
+            if track.id == gaze_id:
+                markers.append("G")
+            if track.id == addressee_id:
+                markers.append("A")
+            if track.id == speaker_id:
+                markers.append("S")
+            mark = f"[{''.join(markers)}] " if markers else ""
             if detections_stale:
-                label = f"{name} #{track.id} (stale)"
+                label = f"{mark}{name} #{track.id} (stale)"
                 color = (80, 80, 220)
             else:
-                label = f"{name} #{track.id}"
-                color = (40, 200, 40) if track.identity_name else (0, 180, 255)
-            cv2.rectangle(view, (x, y), (x + box_w, y + box_h), color, 2)
-            cv2.putText(view, label, (x, max(24, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA)
+                label = f"{mark}{name} #{track.id}"
+                if track.id == gaze_id:
+                    color = (0, 220, 255)
+                elif track.identity_name:
+                    color = (40, 200, 40)
+                else:
+                    color = (0, 180, 255)
+            thickness = 3 if track.id == gaze_id else 2
+            cv2.rectangle(view, (x, y), (x + box_w, y + box_h), color, thickness)
+            cv2.putText(view, label, (x, max(24, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
+        hud_y = 28
         if detections_stale:
             cv2.putText(
                 view,
                 "STALE BOXES (last YOLO)",
-                (12, 28),
+                (12, hud_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
+                0.7,
                 (80, 80, 220),
                 2,
                 cv2.LINE_AA,
             )
+            hud_y += 26
+        if attention is not None:
+            state = getattr(attention, "state", "?")
+            reason = getattr(attention, "reason", "")
+            switch_age = time.monotonic() - float(getattr(attention, "last_target_change", 0.0) or 0.0)
+            lines = [
+                f"state={state}  speaker={speaker_id or 'unknown'}  addressee={addressee_id or '-'}  gaze={gaze_id or '-'}",
+                f"why={reason}  switch={switch_age:.1f}s ago",
+            ]
+            for line in lines:
+                cv2.putText(
+                    view,
+                    line[:90],
+                    (12, hud_y),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (240, 240, 240),
+                    2,
+                    cv2.LINE_AA,
+                )
+                hud_y += 22
         ok, encoded = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
         if ok:
             with self._lock:

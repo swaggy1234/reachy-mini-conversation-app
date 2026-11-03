@@ -17,7 +17,9 @@ from reachy_mini_conversation_app.memory import MemoryFact, ForgetMemoryResult, 
 from reachy_mini_conversation_app.face_embeddings import (
     FACE_MODEL,
     FACE_MATCH_MARGIN,
+    FACE_REINFORCE_THRESHOLD,
     FACE_SIMILARITY_THRESHOLD,
+    FACE_TEMPLATE_LIMIT,
     FaceEncoder,
 )
 
@@ -196,9 +198,84 @@ class LocalIdentityStore:
             )
             connection.execute(
                 "DELETE FROM face_vectors WHERE profile_id = ? AND model = ? AND id NOT IN "
-                "(SELECT id FROM face_vectors WHERE profile_id = ? AND model = ? ORDER BY id DESC LIMIT 5)",
-                (profile_id, FACE_MODEL, profile_id, FACE_MODEL),
+                "(SELECT id FROM face_vectors WHERE profile_id = ? AND model = ? ORDER BY id DESC LIMIT ?)",
+                (profile_id, FACE_MODEL, profile_id, FACE_MODEL, FACE_TEMPLATE_LIMIT),
             )
+
+    def similarity_to_name(self, name: str, embedding: NDArray[np.float32]) -> float | None:
+        """Best cosine similarity of an embedding against one named profile's ArcFace vectors."""
+        clean = " ".join(name.split()).strip()
+        if not clean:
+            return None
+        candidate = _normalise_embedding(embedding)
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT face_vectors.embedding FROM profiles "
+                "JOIN face_vectors ON profiles.id = face_vectors.profile_id "
+                "WHERE profiles.name = ? AND face_vectors.model = ?",
+                (clean, FACE_MODEL),
+            ).fetchall()
+        best = None
+        for (stored,) in rows:
+            vector = np.frombuffer(stored, dtype=np.float32)
+            if vector.shape != candidate.shape:
+                continue
+            score = float(np.dot(candidate, vector))
+            if best is None or score > best:
+                best = score
+        return best
+
+    def reinforce_face(
+        self,
+        name: str,
+        embedding: NDArray[np.float32],
+        *,
+        min_similarity: float | None = None,
+    ) -> bool:
+        """Append a live face vector when it clearly matches an existing named profile.
+
+        Used for continuous template learning. Rejects weak crops so a stranger cannot
+        poison someone else's gallery.
+        """
+        clean = " ".join(name.split()).strip()
+        if not clean:
+            return False
+        face = _normalise_embedding(embedding)
+        floor = FACE_REINFORCE_THRESHOLD if min_similarity is None else float(min_similarity)
+        with self._lock, self._connect() as connection:
+            row = connection.execute("SELECT id FROM profiles WHERE name = ?", (clean,)).fetchone()
+            if row is None:
+                return False
+            profile_id = int(row[0])
+            samples = connection.execute(
+                "SELECT embedding FROM face_vectors WHERE profile_id = ? AND model = ?",
+                (profile_id, FACE_MODEL),
+            ).fetchall()
+            compatible = [
+                np.frombuffer(sample[0], dtype=np.float32)
+                for sample in samples
+                if np.frombuffer(sample[0], dtype=np.float32).shape == face.shape
+            ]
+            if not compatible:
+                return False
+            best = max(float(np.dot(face, vector)) for vector in compatible)
+            if best < floor:
+                return False
+            connection.execute(
+                "INSERT INTO face_vectors(profile_id, embedding, model) VALUES (?, ?, ?)",
+                (profile_id, face.tobytes(), FACE_MODEL),
+            )
+            connection.execute(
+                "DELETE FROM face_vectors WHERE profile_id = ? AND model = ? AND id NOT IN "
+                "(SELECT id FROM face_vectors WHERE profile_id = ? AND model = ? ORDER BY id DESC LIMIT ?)",
+                (profile_id, FACE_MODEL, profile_id, FACE_MODEL, FACE_TEMPLATE_LIMIT),
+            )
+            connection.execute(
+                "UPDATE profiles SET last_seen = ? WHERE id = ?",
+                (int(time.time() * 1000), profile_id),
+            )
+        logger.info("Reinforced face template for %s (sim=%.2f)", clean, best)
+        return True
 
     def forget(self, name: str) -> bool:
         """Delete the face, optional voice, notes, and facts for one person."""

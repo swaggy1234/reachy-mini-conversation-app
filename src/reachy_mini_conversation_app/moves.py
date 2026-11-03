@@ -657,7 +657,8 @@ class MovementManager:
                 if abs(self._tracking_body.velocity) < 1e-6:
                     self._gaze_mode = "holding"
             yaw = self._search_neck_yaw + body
-            pitch = self._tracking_pitch.position
+            # Search with an upright head — do not freeze a previous look-up/down tilt.
+            pitch = self._tracking_pitch.step(0.0, dt)
             self._tracking_yaw.reset(yaw, self._tracking_body.velocity)
         else:
             if fresh and observation is not None and self._gaze_mode == "tracking":
@@ -666,6 +667,10 @@ class MovementManager:
                     self._tracking_yaw.clear_error()
                     self._tracking_pitch.clear_error()
                     self._tracking_applied_person = person
+            elif self._gaze_mode == "holding":
+                # No fresh face: ease back to centered upright instead of freezing tilted.
+                yaw_target = self._tracking_body.position
+                pitch_target = 0.0
             yaw = self._tracking_yaw.step(yaw_target, dt)
             pitch = self._tracking_pitch.step(pitch_target, dt)
             # Head yaw is world-relative: rotating the base beneath it relieves
@@ -678,8 +683,8 @@ class MovementManager:
             elif abs(neck_yaw) <= math.radians(8):
                 self._base_assisting = False
             body = self._tracking_body.step(yaw if self._base_assisting else None, dt)
-        roll = math.atan2(float(head[2, 1]), float(head[2, 2]))
-        head[:3, :3] = create_head_pose(roll=roll, pitch=pitch, yaw=yaw, degrees=False)[:3, :3]
+        # Never carry side-tilt (roll) from idle/emotion poses into gaze.
+        head[:3, :3] = create_head_pose(roll=0.0, pitch=pitch, yaw=yaw, degrees=False)[:3, :3]
         result = (head, pose[1], body)
         self.state.last_primary_pose = clone_full_body_pose(result)
         return result

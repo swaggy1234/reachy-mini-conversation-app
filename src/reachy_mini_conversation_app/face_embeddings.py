@@ -78,7 +78,16 @@ def _similarity_threshold() -> float:
 FACE_SIMILARITY_THRESHOLD = _similarity_threshold()
 FACE_MATCH_MARGIN = 0.05
 FACE_RECOGNITION_INTERVAL = 0.4
+# Two agreeing hits is enough; three consecutive was too strict when pose/lighting wobbles.
 FACE_MATCH_VOTES = 2
+# Online learning: only add a new template when the live crop is clearly the same person.
+FACE_REINFORCE_THRESHOLD = max(FACE_SIMILARITY_THRESHOLD, 0.50)
+FACE_REINFORCE_INTERVAL = 2.0
+FACE_TEMPLATE_LIMIT = 12
+# Strip a sticky name after this many *strong* mismatches (not weak same-person views).
+FACE_FAIL_VOTES = 4
+# Below-threshold but still "most like labeled person" — keep the name (looking down, etc.).
+FACE_KEEP_LABEL_FLOOR = 0.15
 _DEFAULT_DETECTOR = "yolo"
 _YOLO_DETECTOR = "yolo"
 _DEEPFACE_SSD_ROLLBACK = "deepface_ssd"

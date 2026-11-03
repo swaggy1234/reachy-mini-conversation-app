@@ -15,8 +15,11 @@ from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdent
 from reachy_mini_conversation_app.group_attention import GroupAttention, SoundDirectionReader
 
 
-def test_group_gaze_visits_five_faces_and_reverses_without_jumping() -> None:
-    """A presentation pauses at every face and reverses at the group edges."""
+def test_group_gaze_visits_five_faces_and_reverses_without_jumping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy presentation pauses at every face and reverses at the group edges."""
+    monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", "0")
     attention = GroupAttention()
     visited = [attention.choose([1, 2, 3, 4, 5], tick * 3.1, responding=True, speaker=None) for tick in range(9)]
     assert visited == [1, 2, 3, 4, 5, 4, 3, 2, 1]
@@ -78,7 +81,9 @@ def test_two_people_keep_facts_separate_even_when_tool_finishes_after_next_turn(
         assert [fact.text for fact in tracker._identity_store.memories("Ruby")] == ["Attends Northeastern"]
         assert [fact.text for fact in tracker._identity_store.memories("Sraghvi")] == ["Likes soccer"]
         assert "Northeastern" in tracker.speaker_card()
-        tracker.update([(250, 0, 60, 60)])
+        # Advance past coast so the missing face is marked lost, not held visible.
+        clock[0] += 1.0
+        tracker.update([(250, 0, 60, 60)], now=clock[0])
         assert "Likes soccer" not in tracker.speaker_card()
     finally:
         tracker.stop()

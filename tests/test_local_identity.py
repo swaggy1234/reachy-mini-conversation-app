@@ -229,7 +229,7 @@ def test_slow_recognition_does_not_block_face_observations(
     tracker._identity_store.enroll("Sraghvi", _face())
     entered, release = Event(), Event()
 
-    def slow_match(image: np.ndarray) -> FaceMatch:
+    def slow_match(image: np.ndarray, *args: object, **kwargs: object) -> FaceMatch:
         entered.set()
         assert release.wait(timeout=2)
         return FaceMatch(1, "Sraghvi", 0.9)
@@ -352,7 +352,8 @@ def test_camera_gap_during_introduction_and_restart_restore_memory(
         tracker.stop()
     restarted = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
-        for _ in range(2):
+        # Need FACE_MATCH_VOTES consecutive matches before the name sticks.
+        for _ in range(people.FACE_MATCH_VOTES):
             clock[0] += 0.45
             restarted._step()
             assert restarted._face_future is not None
