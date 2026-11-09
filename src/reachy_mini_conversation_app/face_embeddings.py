@@ -120,6 +120,19 @@ def face_identity_enabled() -> bool:
     return True
 
 
+def face_reinforce_enabled() -> bool:
+    """Return whether automatic face-template reinforcement is on (default off).
+
+    Explicit enrollment and recognition stay available either way. When off,
+    live high-similarity crops are not appended as new templates. Opt in with
+    REACHY_MINI_FACE_REINFORCE=1.
+    """
+    raw = os.environ.get("REACHY_MINI_FACE_REINFORCE", "0").strip().lower()
+    if raw in {"1", "true", "yes", "on", "enable", "enabled"}:
+        return True
+    return False
+
+
 def active_face_detector() -> str:
     """Return the configured Stage-1 detector name (`yolo` or a DeepFace rollback backend)."""
     requested = os.environ.get("REACHY_MINI_FACE_DETECTOR", _DEFAULT_DETECTOR).strip().lower()

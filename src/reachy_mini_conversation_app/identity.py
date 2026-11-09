@@ -282,6 +282,81 @@ class LocalIdentityStore:
         with self._lock, self._connect() as connection:
             return connection.execute("DELETE FROM profiles WHERE name = ?", (name.strip(),)).rowcount > 0
 
+    def list_profile_summaries(self) -> list[dict[str, Any]]:
+        """Read-only profile browser rows (no embeddings, images, or audio)."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT
+                    profiles.id,
+                    profiles.name,
+                    profiles.first_seen,
+                    profiles.last_seen,
+                    length(profiles.voice_embedding) > 0 AS has_voice,
+                    (
+                        SELECT COUNT(*) FROM face_vectors
+                        WHERE face_vectors.profile_id = profiles.id AND face_vectors.model = ?
+                    ) AS face_templates,
+                    (
+                        SELECT COUNT(*) FROM face_vectors
+                        WHERE face_vectors.profile_id = profiles.id AND face_vectors.model != ?
+                    ) AS legacy_face_templates,
+                    (SELECT COUNT(*) FROM person_facts WHERE person_facts.profile_id = profiles.id) AS fact_count,
+                    (SELECT COUNT(*) FROM person_utterances WHERE person_utterances.profile_id = profiles.id) AS utterance_count
+                FROM profiles
+                ORDER BY profiles.name COLLATE NOCASE
+                """,
+                (FACE_MODEL, FACE_MODEL),
+            ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            profile_id = int(row[0])
+            face_templates = int(row[5] or 0)
+            has_voice = bool(row[4])
+            enrollment = "enrolled" if face_templates > 0 else ("voice_only" if has_voice else "incomplete")
+            summaries.append(
+                {
+                    "profile_id": profile_id,
+                    "display_name": str(row[1]),
+                    "first_seen_ms": int(row[2]) if row[2] is not None else None,
+                    "last_seen_ms": int(row[3]) if row[3] is not None else None,
+                    "has_voice_template": has_voice,
+                    "face_template_count": face_templates,
+                    "legacy_face_template_count": int(row[6] or 0),
+                    "fact_count": int(row[7] or 0),
+                    "utterance_count": int(row[8] or 0),
+                    "enrollment_status": enrollment,
+                    "provenance": "legacy_or_unverified",
+                }
+            )
+        return summaries
+
+    def list_fact_summaries(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Read-only facts across profiles (text only; no biometric payloads)."""
+        limit = max(1, min(int(limit), 200))
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT person_facts.id, profiles.id, profiles.name, person_facts.text, person_facts.created_at
+                FROM person_facts
+                JOIN profiles ON profiles.id = person_facts.profile_id
+                ORDER BY person_facts.created_at DESC, person_facts.rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "fact_id": str(row[0]),
+                "profile_id": int(row[1]),
+                "display_name": str(row[2]),
+                "text": str(row[3])[:500],
+                "created_at_ms": int(row[4]),
+                "provenance": "legacy_or_unverified",
+            }
+            for row in rows
+        ]
+
     def match_face(
         self,
         face_crop: NDArray[np.uint8],

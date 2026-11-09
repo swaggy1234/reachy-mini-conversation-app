@@ -1,0 +1,301 @@
+"""Hardware-free tests for the read-only Person Intelligence Dashboard."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from reachy_mini_conversation_app.dashboard import DashboardRouter
+from reachy_mini_conversation_app.identity import LocalIdentityStore
+from reachy_mini_conversation_app.identity_observability import (
+    CameraHealth,
+    TrackSnapshot,
+    get_observatory,
+    label_from_evidence,
+    reset_observatory_for_tests,
+)
+from reachy_mini_conversation_app.people import PeopleGaze
+
+
+def test_label_unknown_without_name_or_votes() -> None:
+    assert (
+        label_from_evidence(
+            identity_name=None,
+            identity_id=None,
+            vote_name=None,
+            votes=0,
+            match_votes_required=2,
+        )
+        == "UNKNOWN"
+    )
+
+
+def test_label_candidate_with_partial_votes() -> None:
+    assert (
+        label_from_evidence(
+            identity_name=None,
+            identity_id=None,
+            vote_name="Ada",
+            votes=1,
+            match_votes_required=2,
+        )
+        == "CANDIDATE"
+    )
+
+
+def test_label_confirmed_with_persistent_id() -> None:
+    assert (
+        label_from_evidence(
+            identity_name="Ada",
+            identity_id=7,
+            vote_name="Ada",
+            votes=2,
+            match_votes_required=2,
+        )
+        == "CONFIRMED"
+    )
+
+
+def test_event_buffer_is_bounded_and_redacts_vectors() -> None:
+    obs = reset_observatory_for_tests()
+    for index in range(600):
+        obs.emit(
+            "track_arrived",
+            "new_visible_face",
+            track_id=index,
+            detail={"embedding": [0.1, 0.2], "crop": "secret", "ok": True},
+        )
+    events = obs.events_since(0, limit=1000)
+    assert len(events) <= 500
+    assert "embedding" not in events[-1]["detail"]
+    assert "crop" not in events[-1]["detail"]
+    assert events[-1]["detail"]["ok"] is True
+
+
+def test_empty_db_profiles_and_facts(tmp_path) -> None:
+    store = LocalIdentityStore(tmp_path)
+    assert store.list_profile_summaries() == []
+    assert store.list_fact_summaries() == []
+    assert store.has_face_profiles() is False
+
+
+def test_three_unknown_tracks_remain_unnamed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Acceptance fixture: three faces stay UNKNOWN with distinct track IDs; no profiles."""
+    reset_observatory_for_tests()
+    robot = MagicMock()
+    robot.media.get_frame.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
+    robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
+    boxes = [
+        (100, 200, 80, 100, 0.9),
+        (500, 220, 80, 100, 0.9),
+        (900, 210, 80, 100, 0.9),
+    ]
+    monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", lambda frame: boxes)
+    tracker = PeopleGaze(robot, MagicMock(), instance_path=None)
+    tracker._step()
+    ids = [track.id for track in tracker.tracks() if track.visible]
+    assert ids == [1, 2, 3]
+    assert all(track.identity_name is None for track in tracker.tracks())
+    assert all(track.identity_id is None for track in tracker.tracks())
+    payload = get_observatory().tracks_payload()
+    labels = {row["track_id"]: row["label"] for row in payload["tracks"]}
+    assert labels[1] == "UNKNOWN"
+    assert labels[2] == "UNKNOWN"
+    assert labels[3] == "UNKNOWN"
+    arrivals = [event for event in get_observatory().events_since(0) if event["kind"] == "track_arrived"]
+    assert len(arrivals) >= 3
+
+
+class _FakeHandler:
+    """Minimal stand-in for BaseHTTPRequestHandler used by DashboardRouter tests."""
+
+    def __init__(self, *, path: str, method: str = "GET", headers: dict | None = None, body: bytes = b"") -> None:
+        self.path = path
+        self.command = method
+        self.headers = headers or {"Host": "127.0.0.1:8765"}
+        self.client_address = ("127.0.0.1", 12345)
+        self.rfile = __import__("io").BytesIO(body)
+        self.wfile = __import__("io").BytesIO()
+        self.status: int | None = None
+        self.response_headers: dict[str, str] = {}
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self.status = code
+
+    def send_header(self, keyword: str, value: str) -> None:
+        self.response_headers[keyword] = value
+
+    def end_headers(self) -> None:
+        return
+
+    def send_error(self, code: int, message: str | None = None) -> None:
+        self.status = code
+
+
+def test_dashboard_requires_auth_and_localhost(tmp_path) -> None:
+    obs = reset_observatory_for_tests()
+    store = LocalIdentityStore(tmp_path)
+    router = DashboardRouter(identity_store_provider=lambda: store)
+
+    unauthorized = _FakeHandler(path="/api/people")
+    router.handle(unauthorized)  # type: ignore[arg-type]
+    assert unauthorized.status == 401
+
+    bad_body = b'{"token":"nope"}'
+    bad_login = _FakeHandler(
+        path="/api/session/login",
+        method="POST",
+        headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(bad_body))},
+        body=bad_body,
+    )
+    router.handle(bad_login)  # type: ignore[arg-type]
+    assert bad_login.status == 401
+
+    token_body = json.dumps({"token": obs.session_token}).encode()
+    login = _FakeHandler(
+        path="/api/session/login",
+        method="POST",
+        headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(token_body))},
+        body=token_body,
+    )
+    router.handle(login)  # type: ignore[arg-type]
+    assert login.status == 200
+    cookie = login.response_headers.get("Set-Cookie", "")
+    assert "reachy_dash_session=" in cookie
+    session = cookie.split("reachy_dash_session=")[1].split(";")[0]
+
+    people = _FakeHandler(
+        path="/api/people",
+        headers={"Host": "127.0.0.1:8765", "Cookie": f"reachy_dash_session={session}"},
+    )
+    router.handle(people)  # type: ignore[arg-type]
+    assert people.status == 200
+    people_payload = json.loads(people.wfile.getvalue().decode())
+    assert people_payload["empty"] is True
+    assert people_payload["profiles"] == []
+
+    tracks = _FakeHandler(
+        path="/api/tracks",
+        headers={"Host": "127.0.0.1:8765", "Cookie": f"reachy_dash_session={session}"},
+    )
+    router.handle(tracks)  # type: ignore[arg-type]
+    assert tracks.status == 200
+    assert "empty_db_note" in json.loads(tracks.wfile.getvalue().decode())
+
+    page = _FakeHandler(
+        path="/dashboard",
+        headers={"Host": "127.0.0.1:8765", "Cookie": f"reachy_dash_session={session}"},
+    )
+    router.handle(page)  # type: ignore[arg-type]
+    assert page.status == 200
+    html = page.wfile.getvalue().decode()
+    assert "Person Intelligence" in html
+    assert "UNKNOWN" in html
+
+    remote = _FakeHandler(path="/api/people", headers={"Host": "127.0.0.1:8765"})
+    remote.client_address = ("192.168.1.50", 9)
+    router.handle(remote)  # type: ignore[arg-type]
+    assert remote.status == 403
+
+
+def test_face_reinforce_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reachy_mini_conversation_app.face_embeddings import face_reinforce_enabled
+
+    monkeypatch.delenv("REACHY_MINI_FACE_REINFORCE", raising=False)
+    assert face_reinforce_enabled() is False
+    monkeypatch.setenv("REACHY_MINI_FACE_REINFORCE", "1")
+    assert face_reinforce_enabled() is True
+    monkeypatch.setenv("REACHY_MINI_FACE_REINFORCE", "0")
+    assert face_reinforce_enabled() is False
+
+
+def test_dashboard_html_uses_sdk_stills_and_overlay_canvas() -> None:
+    from reachy_mini_conversation_app.dashboard import _dashboard_html
+
+    html = _dashboard_html().decode("utf-8")
+    assert 'src="/raw.jpg"' in html
+    assert 'id="cam-overlay"' in html
+    assert "/overlay.json" in html
+    assert "/raw.mjpg" not in html
+
+
+def test_dashboard_enroll_names_visible_track(tmp_path) -> None:
+    obs = reset_observatory_for_tests()
+    store = LocalIdentityStore(tmp_path)
+    people = MagicMock()
+    people.name_track.return_value = {"track_id": 1, "display_name": "sraghvi", "profile_id": 1}
+    router = DashboardRouter(identity_store_provider=lambda: store, people_provider=lambda: people)
+    token_body = json.dumps({"token": obs.session_token}).encode()
+    login = _FakeHandler(
+        path="/api/session/login",
+        method="POST",
+        headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(token_body))},
+        body=token_body,
+    )
+    router.handle(login)  # type: ignore[arg-type]
+    session = login.response_headers.get("Set-Cookie", "").split("reachy_dash_session=")[1].split(";")[0]
+    body = json.dumps({"track_id": 1, "name": "sraghvi"}).encode()
+    enroll = _FakeHandler(
+        path="/api/enroll",
+        method="POST",
+        headers={
+            "Host": "127.0.0.1:8765",
+            "Cookie": f"reachy_dash_session={session}",
+            "Content-Length": str(len(body)),
+        },
+        body=body,
+    )
+    router.handle(enroll)  # type: ignore[arg-type]
+    assert enroll.status == 200
+    payload = json.loads(enroll.wfile.getvalue().decode())
+    assert payload["ok"] is True
+    assert payload["display_name"] == "sraghvi"
+    people.name_track.assert_called_once_with(1, "sraghvi")
+
+    denied = _FakeHandler(
+        path="/api/enroll",
+        method="POST",
+        headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(body))},
+        body=body,
+    )
+    router.handle(denied)  # type: ignore[arg-type]
+    assert denied.status == 401
+
+
+def test_camera_health_distinguishes_empty_scene_from_gap() -> None:
+    obs = reset_observatory_for_tests()
+    obs.set_camera(CameraHealth(status="empty_scene", note="no faces", visible_faces=0))
+    assert obs.diagnostics()["camera"]["status"] == "empty_scene"
+    obs.set_camera(CameraHealth(status="gap", note="webrtc gap", camera_age_s=2.0))
+    assert obs.diagnostics()["camera"]["status"] == "gap"
+
+
+def test_track_snapshot_payload_has_no_vectors() -> None:
+    obs = reset_observatory_for_tests()
+    obs.set_tracks(
+        [
+            TrackSnapshot(
+                track_id=1,
+                bounding_box=(1, 2, 3, 4),
+                center=(2.5, 4.0),
+                visible=True,
+                state="visible",
+                label="UNKNOWN",
+                profile_id=None,
+                display_name=None,
+                similarity=None,
+                votes=0,
+                vote_name=None,
+                appearance_generation=0,
+                identity_seen_at=0.0,
+                markers="",
+            )
+        ]
+    )
+    payload = obs.tracks_payload()
+    dumped = json.dumps(payload)
+    assert "embedding" not in dumped
+    assert payload["tracks"][0]["label"] == "UNKNOWN"

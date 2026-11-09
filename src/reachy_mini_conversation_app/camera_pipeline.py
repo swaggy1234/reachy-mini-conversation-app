@@ -115,9 +115,13 @@ class DetectionSequencer:
         self._accepted = 0
 
     def accept(self, result: DetectionResult) -> bool:
-        """Return True when this result should update tracking state."""
+        """Return True when this result should update tracking state.
+
+        Duplicate and older frame IDs are rejected so a late worker cannot
+        re-publish an obsolete face position as if it were fresh.
+        """
         with self._lock:
-            if result.frame_id < self._last_frame_id:
+            if result.frame_id <= self._last_frame_id:
                 self._rejected += 1
                 return False
             self._last_frame_id = result.frame_id

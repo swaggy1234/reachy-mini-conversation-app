@@ -59,6 +59,122 @@ def test_detection_sequencer_rejects_out_of_order() -> None:
     assert seq.stats()["rejected_out_of_order"] == 1
 
 
+def test_detection_sequencer_rejects_duplicate_frame_id() -> None:
+    seq = DetectionSequencer()
+    first = DetectionResult(frame_id=3, captured_at=1.0, inferred_at=1.1, boxes=())
+    duplicate = DetectionResult(frame_id=3, captured_at=1.0, inferred_at=1.2, boxes=())
+    assert seq.accept(first) is True
+    assert seq.accept(duplicate) is False
+    assert seq.last_frame_id == 3
+
+
+def test_stale_yolo_result_does_not_publish_aims(monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = MagicMock()
+    sink = MagicMock()
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.people._detect_faces",
+        lambda frame: [(10, 10, 20, 20, 0.9)],
+    )
+    tracker = PeopleGaze(robot, sink)
+    old = CapturedFrame(
+        frame_id=1,
+        captured_at=time.monotonic() - 1.0,
+        image=np.zeros((64, 64, 3), dtype=np.uint8),
+    )
+    tracker._infer_and_apply(old)
+    assert sink.update_tracking_faces.call_count == 0
+
+
+def test_preview_raw_and_annotated_share_sdk_frame() -> None:
+    from reachy_mini_conversation_app.people import _FacePreview
+
+    preview = _FacePreview()
+    image = np.full((48, 64, 3), 40, dtype=np.uint8)
+    preview.publish(image, [], frame_id=7, captured_at=time.monotonic())
+    raw = preview.jpeg_snapshot(annotated=False)
+    annotated = preview.jpeg_snapshot(annotated=True)
+    assert raw.startswith(b"\xff\xd8")
+    assert annotated.startswith(b"\xff\xd8")
+    assert preview._frame_id == 7
+    assert preview._image is not None
+    assert preview._image.shape == (48, 64, 3)
+
+
+def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REACHY_MINI_PREVIEW_MODE", raising=False)
+    from reachy_mini_conversation_app.people import _FacePreview
+
+    preview = _FacePreview()
+    html = preview._page_html().decode("utf-8")
+    assert preview._preview_mode == "h264"
+    assert "GstWebRTCAPI" in html
+    assert "8443" in html
+    assert 'id="live"' in html and "<video" in html
+    assert 'id="boxes"' in html
+    assert "/overlay.json" in html
+    assert "get_frame" in html
+
+
+def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    from reachy_mini_conversation_app.people import _FacePreview
+
+    html = _FacePreview()._page_html().decode("utf-8")
+    assert 'src="/raw.mjpg"' in html
+    assert "GstWebRTCAPI" not in html
+
+
+def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
+    import json
+
+    from reachy_mini_conversation_app.people import PersonTrack, _FacePreview
+
+    preview = _FacePreview()
+    image = np.full((720, 1280, 3), 40, dtype=np.uint8)
+    now = time.monotonic()
+    track = PersonTrack(
+        id=1,
+        bounding_box=(100, 200, 80, 100),
+        raw_center=(140.0, 250.0),
+        smoothed_center=(140.0, 250.0),
+        confidence=0.9,
+        first_seen=now,
+        last_seen=now,
+        track_age=0.0,
+        missed_frames=0,
+        visible=True,
+        state="visible",
+        identity_name="sraghvi",
+        identity_id=1,
+    )
+    preview.publish(image, [track], frame_id=9, captured_at=time.monotonic())
+    payload = json.loads(preview._overlay_json.decode("utf-8"))
+    assert payload["width"] == 1280
+    assert payload["height"] == 720
+    assert payload["source"] == "sdk_get_frame"
+    assert payload["tracks"][0]["box"] == [100, 200, 80, 100]
+    assert payload["frame_id"] == 9
+
+
+def test_yolo_uses_latest_frame_slot_not_second_get_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = MagicMock()
+    robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
+    robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.people._detect_faces",
+        lambda frame: [(8, 8, 16, 16, 0.9)],
+    )
+    tracker = PeopleGaze(robot, MagicMock())
+    captured = tracker._capture_once()
+    assert captured is not None
+    calls_after_capture = robot.media.get_frame.call_count
+    claimed = tracker._frame_slot.take_for_yolo()
+    assert claimed is not None
+    tracker._infer_and_apply(claimed)
+    tracker._frame_slot.release_yolo()
+    assert robot.media.get_frame.call_count == calls_after_capture
+
+
 def test_yolo_worker_exception_releases_busy_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
     robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
@@ -169,8 +285,19 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
 
     monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", detect)
     tracker = PeopleGaze(robot, sink)
-    newer = CapturedFrame(frame_id=2, captured_at=2.0, image=np.full((240, 320, 3), 2, dtype=np.uint8))
-    older = CapturedFrame(frame_id=1, captured_at=1.0, image=np.full((240, 320, 3), 1, dtype=np.uint8))
+    now = time.monotonic()
+    newer = CapturedFrame(
+        frame_id=2,
+        captured_at=now,
+        image=np.full((240, 320, 3), 2, dtype=np.uint8),
+        head_pose=np.eye(4, dtype=np.float64),
+    )
+    older = CapturedFrame(
+        frame_id=1,
+        captured_at=now - 0.05,
+        image=np.full((240, 320, 3), 1, dtype=np.uint8),
+        head_pose=np.eye(4, dtype=np.float64),
+    )
     tracker._infer_and_apply(newer)
     assert sink.update_tracking_faces.call_count == 1
     faces_newer = sink.update_tracking_faces.call_args.args[0]
@@ -205,3 +332,46 @@ def test_existing_geometric_tracking_still_works() -> None:
     for step in range(8):
         tracker.update([(200, 200, 80, 80), (500, 220, 80, 80)], now=step * 0.1)
     assert [track.id for track in tracker.tracks()] == [1, 2]
+
+
+def test_camera_gap_triggers_hard_webrtc_recover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    robot = MagicMock()
+    media = robot.media
+    camera = MagicMock()
+    camera._loop = MagicMock()
+    media.camera = camera
+    media.audio = camera
+    media._daemon_url = "http://192.168.1.141:8000"
+    media._init_webrtc = MagicMock()
+    media.close = MagicMock()
+    media.start_recording = MagicMock()
+    media.start_playing = MagicMock()
+    robot.media.get_frame.return_value = None
+    monkeypatch.setenv("REACHY_MINI_CAMERA_HOST", "192.168.1.141")
+
+    sink = MagicMock()
+    tracker = PeopleGaze(robot, sink)
+    tracker._last_capture_ok_at = time.monotonic() - 2.5
+    tracker._capture_once()
+    camera._loop.quit.assert_called()
+    camera.close.assert_called()
+    media._init_webrtc.assert_called()
+    media.start_recording.assert_called()
+    media.start_playing.assert_called()
+    robot.enable_motors.assert_called()
+    sink.update_tracking_faces.assert_called_with([])
+    assert media.camera is not camera or media._init_webrtc.called
+
+
+def test_camera_recover_respects_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    robot = MagicMock()
+    robot.media.get_frame.return_value = None
+    robot.media._init_webrtc = MagicMock()
+    tracker = PeopleGaze(robot, MagicMock())
+    tracker._last_capture_ok_at = time.monotonic() - 3.0
+    tracker._camera_recover_at = time.monotonic()
+    tracker._capture_once()
+    robot.media._init_webrtc.assert_not_called()
+    robot.media.close.assert_not_called()

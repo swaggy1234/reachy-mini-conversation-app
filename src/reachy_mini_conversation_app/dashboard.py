@@ -1,0 +1,594 @@
+"""Localhost Person Intelligence Dashboard (Phase 1 + explicit enroll).
+
+Served from the existing 127.0.0.1:8765 preview server. Reuses SDK MJPEG routes;
+does not open a second camera reader or run inference. Visible faces stay UNKNOWN
+until an authenticated localhost enroll names a track.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+
+from reachy_mini_conversation_app.identity import IdentityStoreError
+from reachy_mini_conversation_app.identity_observability import get_observatory
+
+logger = logging.getLogger(__name__)
+
+_SESSION_COOKIE = "reachy_dash_session"
+_JSON_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
+
+
+def _dashboard_html() -> bytes:
+    return """<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Reachy Person Intelligence</title>
+<style>
+  :root { --bg:#0e1116; --panel:#171b22; --line:#2a3140; --text:#e8ecf1; --muted:#9aa7b8; --accent:#3d9cf0; --ok:#3ecf8e; --warn:#e6b84d; --bad:#e35d6a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 ui-sans-serif, system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:12px; flex-wrap:wrap; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:#0a0d12; }
+  header strong { font-size:15px; }
+  header .muted { color:var(--muted); }
+  header code { background:#11161e; padding:2px 6px; border-radius:4px; }
+  nav { display:flex; gap:8px; }
+  nav button, .btn { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; cursor:pointer; }
+  nav button.active { border-color:var(--accent); color:#fff; }
+  main { display:none; padding:12px; gap:12px; }
+  main.active { display:grid; }
+  #live.active { grid-template-columns: 1.2fr 1fr; }
+  #profiles.active, #timeline.active, #login.active { grid-template-columns: 1fr; }
+  @media (max-width: 980px) { #live.active { grid-template-columns: 1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px; min-height:0; }
+  .card h2 { margin:0 0 8px; font-size:13px; color:var(--muted); font-weight:600; letter-spacing:.02em; text-transform:uppercase; }
+  .stage { position:relative; background:#000; border-radius:8px; overflow:hidden; aspect-ratio:16/9; }
+  .stage img, .stage canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; background:transparent; }
+  .stage img { background:#000; }
+  .stage canvas { pointer-events:none; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; letter-spacing:.04em; }
+  .UNKNOWN { background:#2a3140; color:#c9d3e0; }
+  .CANDIDATE { background:#3a2f12; color:var(--warn); }
+  .CONFIRMED { background:#123526; color:var(--ok); }
+  .status { font-size:12px; color:var(--muted); }
+  .status.bad { color:var(--bad); }
+  .status.warn { color:var(--warn); }
+  .status.ok { color:var(--ok); }
+  #timeline-list { max-height:70vh; overflow:auto; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .evt { padding:6px 0; border-bottom:1px solid var(--line); }
+  .evt .k { color:var(--accent); }
+  input[type=password], input[type=text] { width:min(420px,100%); padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:#0a0d12; color:var(--text); }
+  .empty { color:var(--muted); padding:12px 0; }
+  .note { color:var(--muted); font-size:12px; margin-top:8px; }
+</style>
+</head><body>
+<header>
+  <strong>Reachy Person Intelligence</strong>
+  <span class="muted">empty-DB first · no auto-named profiles · explicit enroll only</span>
+  <nav>
+    <button type="button" data-view="live" class="active">Live</button>
+    <button type="button" data-view="profiles">Profiles</button>
+    <button type="button" data-view="timeline">Timeline</button>
+  </nav>
+  <span id="health" class="status">connecting…</span>
+  <button type="button" class="btn" id="logout" hidden>Log out</button>
+</header>
+
+<main id="login" class="active">
+  <div class="card">
+    <h2>Local session</h2>
+    <p>Dashboard APIs are localhost-only and require the session token printed at app start
+      (<code>REACHY_MINI_DASHBOARD_TOKEN</code> or the generated token in logs).</p>
+    <form id="login-form">
+      <input type="password" id="token" placeholder="Dashboard token" autocomplete="current-password"/>
+      <button class="btn" type="submit">Unlock</button>
+    </form>
+    <p id="login-error" class="status bad"></p>
+  </div>
+</main>
+
+<main id="live">
+  <div class="card">
+    <h2>CV snapshot (SDK get_frame)</h2>
+    <div class="stage">
+      <img id="cam" alt="Reachy camera" src="/raw.jpg"/>
+      <canvas id="cam-overlay"></canvas>
+    </div>
+    <p class="note">Dashboard uses low-rate SDK stills + <code>/overlay.json</code> so it does not open a continuous MJPEG stream. Smooth live video is the H.264 preview at <a href="/" style="color:var(--accent)">/</a>. YOLO/identity still use the single <code>get_frame()</code> loop.</p>
+  </div>
+  <div class="card">
+    <h2>Tracks &amp; attention</h2>
+    <div id="camera-note" class="status"></div>
+    <table>
+      <thead><tr><th>Track</th><th>Label</th><th>Profile</th><th>Similarity</th><th>Votes</th><th>Markers</th></tr></thead>
+      <tbody id="tracks-body"><tr><td colspan="6" class="empty">No tracks yet</td></tr></tbody>
+    </table>
+    <div id="attention" class="note"></div>
+    <form id="enroll-form" style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:end">
+      <label>Track <input type="text" id="enroll-track" value="1" style="width:64px"/></label>
+      <label>Name <input type="text" id="enroll-name" placeholder="display name" autocomplete="off"/></label>
+      <button class="btn" type="submit">Enroll name</button>
+      <span id="enroll-status" class="status"></span>
+    </form>
+    <p class="note">Names a currently visible track from its live face crop. Does not invent profiles from empty scenes.</p>
+  </div>
+</main>
+
+<main id="profiles">
+  <div class="card">
+    <h2>Saved people</h2>
+    <p class="note">Fresh systems show an empty list until someone explicitly enrolls. Visible faces alone never create profiles.</p>
+    <table>
+      <thead><tr><th>ID</th><th>Name</th><th>Enrollment</th><th>Face</th><th>Voice</th><th>Facts</th><th>Last seen</th></tr></thead>
+      <tbody id="profiles-body"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h2>Saved facts</h2>
+    <table>
+      <thead><tr><th>When</th><th>Person</th><th>Fact</th><th>Provenance</th></tr></thead>
+      <tbody id="facts-body"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+    </table>
+  </div>
+</main>
+
+<main id="timeline">
+  <div class="card">
+    <h2>Decision timeline</h2>
+    <div id="timeline-list" class="empty">Waiting for events…</div>
+  </div>
+</main>
+
+<script>
+const views = ["login","live","profiles","timeline"];
+let afterSeq = 0;
+let unlocked = false;
+
+function show(view) {
+  for (const id of views) document.getElementById(id).classList.toggle("active", id === view);
+  document.querySelectorAll("nav button").forEach(btn => btn.classList.toggle("active", btn.dataset.view === view));
+}
+
+document.querySelectorAll("nav button").forEach(btn => btn.addEventListener("click", () => {
+  if (!unlocked) { show("login"); return; }
+  show(btn.dataset.view);
+  if (btn.dataset.view === "profiles") loadProfiles();
+}));
+
+document.getElementById("login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const token = document.getElementById("token").value;
+  const res = await fetch("/api/session/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    document.getElementById("login-error").textContent = data.error || "Login failed";
+    return;
+  }
+  unlocked = true;
+  document.getElementById("logout").hidden = false;
+  document.getElementById("login-error").textContent = "";
+  show("live");
+  tick();
+});
+
+document.getElementById("enroll-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const status = document.getElementById("enroll-status");
+  status.textContent = "saving…";
+  status.className = "status";
+  const track_id = Number(document.getElementById("enroll-track").value);
+  const name = document.getElementById("enroll-name").value.trim();
+  const res = await fetch("/api/enroll", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ track_id, name }),
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    status.textContent = payload.error || ("HTTP " + res.status);
+    status.className = "status bad";
+    return;
+  }
+  status.textContent = "saved " + esc(payload.display_name) + " → track " + esc(payload.track_id);
+  status.className = "status ok";
+  tick();
+  loadProfiles();
+});
+
+document.getElementById("logout").addEventListener("click", async () => {
+  await fetch("/api/session/logout", { method: "POST" });
+  unlocked = false;
+  document.getElementById("logout").hidden = true;
+  show("login");
+});
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
+}
+
+function healthClass(status) {
+  if (status === "live" || status === "empty_scene") return "ok";
+  if (status === "stale" || status === "gap") return "warn";
+  return "bad";
+}
+
+function fitMetrics(srcW, srcH, viewW, viewH) {
+  const fit = Math.min(viewW / srcW, viewH / srcH);
+  const drawW = srcW * fit;
+  const drawH = srcH * fit;
+  return { ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH };
+}
+
+function drawCamOverlay(data) {
+  const img = document.getElementById("cam");
+  const canvas = document.getElementById("cam-overlay");
+  if (!img || !canvas) return;
+  const ctx = canvas.getContext("2d");
+  const r = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width));
+  const h = Math.max(1, Math.round(r.height));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const srcW = Number(data.width) || img.naturalWidth || 1280;
+  const srcH = Number(data.height) || img.naturalHeight || 720;
+  const { ox, oy, drawW, drawH } = fitMetrics(srcW, srcH, canvas.width, canvas.height);
+  const sx = drawW / srcW;
+  const sy = drawH / srcH;
+  ctx.font = "13px sans-serif";
+  for (const t of (data.tracks || [])) {
+    const box = t.box || [];
+    if (box.length < 4) continue;
+    const [x, yy, bw, bh] = box;
+    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#2c2" : "#0af"));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = t.gaze ? 3 : 2;
+    ctx.strokeRect(ox + x * sx, oy + yy * sy, bw * sx, bh * sy);
+    const label = (t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id;
+    ctx.fillStyle = color;
+    ctx.fillText(label, ox + x * sx, Math.max(14, oy + yy * sy - 6));
+  }
+}
+
+async function tick() {
+  if (!unlocked) return;
+  try {
+    const [tracksRes, eventsRes, diagRes, overlayRes] = await Promise.all([
+      fetch("/api/tracks", { cache: "no-store" }),
+      fetch("/api/identity-events?after=" + afterSeq, { cache: "no-store" }),
+      fetch("/api/diagnostics", { cache: "no-store" }),
+      fetch("/overlay.json", { cache: "no-store" }),
+    ]);
+    if (tracksRes.status === 401 || eventsRes.status === 401) {
+      unlocked = false;
+      show("login");
+      return;
+    }
+    const tracks = await tracksRes.json();
+    const events = await eventsRes.json();
+    const diag = await diagRes.json();
+    renderTracks(tracks);
+    renderEvents(events.events || []);
+    if (overlayRes.ok) drawCamOverlay(await overlayRes.json());
+    const camImg = document.getElementById("cam");
+    if (camImg) camImg.src = "/raw.jpg?t=" + Date.now();
+    const cam = (tracks.camera || diag.camera || {});
+    const health = document.getElementById("health");
+    health.textContent = `camera=${cam.status || "?"} faces=${cam.visible_faces ?? 0} frame=${cam.frame_id ?? 0}`;
+    health.className = "status " + healthClass(cam.status || "");
+  } catch (e) {
+    document.getElementById("health").textContent = "dashboard poll failed";
+    document.getElementById("health").className = "status bad";
+  }
+  setTimeout(tick, 500);
+}
+
+function renderTracks(data) {
+  const cam = data.camera || {};
+  const note = document.getElementById("camera-note");
+  note.textContent = cam.note || "";
+  note.className = "status " + healthClass(cam.status || "");
+  const body = document.getElementById("tracks-body");
+  const rows = data.tracks || [];
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="6" class="empty">${esc(cam.status === "empty_scene" ? "Empty scene — no faces" : "No tracks")}</td></tr>`;
+  } else {
+    body.innerHTML = rows.map(t => `
+      <tr>
+        <td>#${esc(t.track_id)}</td>
+        <td><span class="pill ${esc(t.label)}">${esc(t.label)}</span></td>
+        <td>${t.profile_id != null ? esc(t.profile_id) + " / " + esc(t.display_name || "") : "—"}</td>
+        <td>${t.similarity == null ? "—" : Number(t.similarity).toFixed(3) + " <span class='muted'>(cosine)</span>"}</td>
+        <td>${esc(t.votes)}${t.vote_name ? " → " + esc(t.vote_name) : ""}</td>
+        <td>${esc(t.markers || "")}</td>
+      </tr>`).join("");
+  }
+  const a = data.attention || {};
+  document.getElementById("attention").textContent =
+    `state=${a.state || "?"} speaker=${a.speaker_id ?? "none"} addressee=${a.addressee_id ?? "none"} gaze=${a.gaze_target_id ?? "none"} attribution=${a.speaker_attribution || "unavailable"} reason=${a.reason || ""}`;
+}
+
+function renderEvents(events) {
+  if (!events.length) return;
+  const list = document.getElementById("timeline-list");
+  if (list.classList.contains("empty")) { list.classList.remove("empty"); list.innerHTML = ""; }
+  for (const e of events) {
+    afterSeq = Math.max(afterSeq, e.seq || 0);
+    const div = document.createElement("div");
+    div.className = "evt";
+    const when = new Date((e.wall_time || 0) * 1000).toLocaleTimeString();
+    div.innerHTML = `<span class="k">#${esc(e.seq)} ${esc(e.kind)}</span> ${esc(when)} · ${esc(e.reason)}`
+      + (e.track_id != null ? ` · track=${esc(e.track_id)}` : "")
+      + (e.display_name ? ` · name=${esc(e.display_name)}` : "")
+      + (e.similarity != null ? ` · sim=${Number(e.similarity).toFixed(3)}` : "")
+      + (e.votes != null ? ` · votes=${esc(e.votes)}` : "");
+    list.prepend(div);
+  }
+}
+
+async function loadProfiles() {
+  const [peopleRes, factsRes] = await Promise.all([
+    fetch("/api/people", { cache: "no-store" }),
+    fetch("/api/facts", { cache: "no-store" }),
+  ]);
+  if (peopleRes.status === 401) { unlocked = false; show("login"); return; }
+  const people = await peopleRes.json();
+  const facts = await factsRes.json();
+  const pbody = document.getElementById("profiles-body");
+  const profiles = people.profiles || [];
+  if (!profiles.length) {
+    pbody.innerHTML = `<tr><td colspan="7" class="empty">No enrolled people — identity database is empty. Tracks remain UNKNOWN until explicit enrollment.</td></tr>`;
+  } else {
+    pbody.innerHTML = profiles.map(p => `
+      <tr>
+        <td>${esc(p.profile_id)}</td>
+        <td>${esc(p.display_name)}</td>
+        <td>${esc(p.enrollment_status)}</td>
+        <td>${esc(p.face_template_count)}</td>
+        <td>${p.has_voice_template ? "yes" : "no"}</td>
+        <td>${esc(p.fact_count)}</td>
+        <td>${p.last_seen_ms ? new Date(p.last_seen_ms).toLocaleString() : "—"}</td>
+      </tr>`).join("");
+  }
+  const fbody = document.getElementById("facts-body");
+  const flist = facts.facts || [];
+  if (!flist.length) {
+    fbody.innerHTML = `<tr><td colspan="4" class="empty">No saved facts</td></tr>`;
+  } else {
+    fbody.innerHTML = flist.map(f => `
+      <tr>
+        <td>${new Date(f.created_at_ms).toLocaleString()}</td>
+        <td>${esc(f.display_name)}</td>
+        <td>${esc(f.text)}</td>
+        <td>${esc(f.provenance)}</td>
+      </tr>`).join("");
+  }
+}
+
+// Probe existing session cookie
+fetch("/api/diagnostics", { cache: "no-store" }).then(async res => {
+  if (res.ok) { unlocked = true; document.getElementById("logout").hidden = false; show("live"); tick(); }
+}).catch(() => {});
+</script>
+</body></html>
+""".encode("utf-8")
+
+
+class DashboardRouter:
+    """Delegate for preview-server GET/POST paths under /dashboard and /api/*."""
+
+    def __init__(
+        self,
+        *,
+        identity_store_provider: Callable[[], Any] | None = None,
+        people_provider: Callable[[], Any] | None = None,
+    ) -> None:
+        self._identity_store_provider = identity_store_provider
+        self._people_provider = people_provider
+
+    def handles(self, path: str) -> bool:
+        return path == "/dashboard" or path.startswith("/api/")
+
+    def handle(self, handler: BaseHTTPRequestHandler) -> None:
+        parsed = urlparse(handler.path)
+        path = parsed.path
+        if not self._localhost_ok(handler):
+            self._json(handler, 403, {"error": "localhost_only"})
+            return
+        if not self._host_ok(handler):
+            self._json(handler, 403, {"error": "invalid_host"})
+            return
+        method = handler.command.upper()
+        if method == "POST" and path == "/api/session/login":
+            self._login(handler)
+            return
+        if method == "POST" and path == "/api/session/logout":
+            self._logout(handler)
+            return
+        if method == "POST" and path == "/api/enroll":
+            if not get_observatory().authorized(self._session(handler)):
+                self._json(handler, 401, {"error": "unauthorized"})
+                return
+            self._enroll(handler)
+            return
+        if method != "GET":
+            handler.send_error(405)
+            return
+        if path == "/dashboard":
+            self._html(handler, _dashboard_html())
+            return
+        if path == "/api/session/status":
+            obs = get_observatory()
+            self._json(handler, 200, {"authorized": obs.authorized(self._session(handler))})
+            return
+        if not get_observatory().authorized(self._session(handler)):
+            self._json(handler, 401, {"error": "unauthorized"})
+            return
+        if path == "/api/tracks":
+            self._json(handler, 200, get_observatory().tracks_payload())
+            return
+        if path == "/api/identity-events":
+            after = int((parse_qs(parsed.query).get("after") or ["0"])[0] or 0)
+            self._json(handler, 200, {"events": get_observatory().events_since(after)})
+            return
+        if path == "/api/speaker-events":
+            after = int((parse_qs(parsed.query).get("after") or ["0"])[0] or 0)
+            self._json(handler, 200, {"events": get_observatory().speaker_events_since(after)})
+            return
+        if path == "/api/diagnostics":
+            self._json(handler, 200, get_observatory().diagnostics())
+            return
+        if path == "/api/people":
+            store = self._store()
+            profiles = store.list_profile_summaries() if store is not None else []
+            self._json(
+                handler,
+                200,
+                {
+                    "profiles": profiles,
+                    "empty": len(profiles) == 0,
+                    "note": "Visible faces do not create profiles. Enrollment requires an explicit name (dashboard or spoken intro).",
+                },
+            )
+            return
+        if path == "/api/facts":
+            store = self._store()
+            facts = store.list_fact_summaries() if store is not None else []
+            self._json(handler, 200, {"facts": facts, "empty": len(facts) == 0})
+            return
+        handler.send_error(404)
+
+    def _store(self) -> Any:
+        if self._identity_store_provider is None:
+            return None
+        return self._identity_store_provider()
+
+    def _people(self) -> Any:
+        if self._people_provider is None:
+            return None
+        return self._people_provider()
+
+    def _enroll(self, handler: BaseHTTPRequestHandler) -> None:
+        length = int(handler.headers.get("Content-Length", "0") or 0)
+        raw = handler.rfile.read(min(length, 4096)) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._json(handler, 400, {"error": "invalid_json"})
+            return
+        try:
+            track_id = int(payload.get("track_id"))
+        except (TypeError, ValueError):
+            self._json(handler, 400, {"error": "track_id must be an integer"})
+            return
+        name = payload.get("name")
+        if not isinstance(name, str) or not name.strip():
+            self._json(handler, 400, {"error": "name is required"})
+            return
+        people = self._people()
+        if people is None or not hasattr(people, "name_track"):
+            self._json(handler, 503, {"error": "people tracker unavailable"})
+            return
+        try:
+            result = people.name_track(track_id, name)
+        except IdentityStoreError as exc:
+            self._json(handler, 409, {"error": str(exc)})
+            return
+        except Exception as exc:
+            logger.exception("Dashboard enroll failed")
+            self._json(handler, 500, {"error": str(exc)})
+            return
+        self._json(handler, 200, {"ok": True, **result})
+
+    def _session(self, handler: BaseHTTPRequestHandler) -> str | None:
+        raw = handler.headers.get("Cookie", "")
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw)
+        except Exception:
+            return None
+        morsel = cookie.get(_SESSION_COOKIE)
+        return None if morsel is None else morsel.value
+
+    def _localhost_ok(self, handler: BaseHTTPRequestHandler) -> bool:
+        host = handler.client_address[0]
+        return host in {"127.0.0.1", "::1", "localhost"}
+
+    def _host_ok(self, handler: BaseHTTPRequestHandler) -> bool:
+        host = (handler.headers.get("Host") or "").split(":")[0].strip().lower()
+        return host in {"127.0.0.1", "localhost"}
+
+    def _login(self, handler: BaseHTTPRequestHandler) -> None:
+        length = int(handler.headers.get("Content-Length", "0") or 0)
+        raw = handler.rfile.read(min(length, 4096)) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._json(handler, 400, {"error": "invalid_json"})
+            return
+        token = str(payload.get("token") or "")
+        session = get_observatory().login(token)
+        if session is None:
+            self._json(handler, 401, {"error": "invalid_token"})
+            return
+        body = json.dumps({"ok": True}).encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header(
+            "Set-Cookie",
+            f"{_SESSION_COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
+        )
+        for key, value in _JSON_HEADERS.items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def _logout(self, handler: BaseHTTPRequestHandler) -> None:
+        get_observatory().logout(self._session(handler))
+        body = b'{"ok":true}'
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header(
+            "Set-Cookie",
+            f"{_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        )
+        for key, value in _JSON_HEADERS.items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def _json(self, handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        for key, value in _JSON_HEADERS.items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    def _html(self, handler: BaseHTTPRequestHandler, body: bytes) -> None:
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/html; charset=utf-8")
+        for key, value in _JSON_HEADERS.items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)

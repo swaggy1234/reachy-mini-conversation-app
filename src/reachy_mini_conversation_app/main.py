@@ -1,6 +1,7 @@
 """Entrypoint for the Reachy Mini conversation app."""
 
 from __future__ import annotations
+import os
 import sys
 import math
 import time
@@ -191,6 +192,12 @@ def run(
     robot.stop_head_tracking()
     robot.disable_wobbling()
     app_lifecycle.wake_up_if_sleeping(robot, logger)
+    # Wireless WebRTC video often stalls while motors stay in disabled control mode.
+    try:
+        robot.enable_motors()
+        logger.info("Motors enabled for live Reachy Mini camera / motion")
+    except Exception as exc:
+        logger.warning("Could not enable motors at startup: %s", exc)
 
     movement_manager = MovementManager(current_robot=robot)
 
@@ -321,7 +328,19 @@ def run(
         sys.exit(1)
 
     # Each async service → its own thread/loop
-    movement_manager.set_head_tracking(not args.no_camera)
+    # REACHY_MINI_HEAD_TRACKING=0 keeps camera/CV on but disables face-follow motors (camera A/B tests).
+    _head_tracking_env = os.environ.get("REACHY_MINI_HEAD_TRACKING", "1").strip().lower()
+    _enable_head_tracking = (not args.no_camera) and _head_tracking_env not in {
+        "0",
+        "false",
+        "no",
+        "off",
+        "disable",
+        "disabled",
+    }
+    movement_manager.set_head_tracking(_enable_head_tracking)
+    if not _enable_head_tracking:
+        logger.info("Head tracking disabled for this session (REACHY_MINI_HEAD_TRACKING)")
     movement_manager.start()
     from reachy_mini_conversation_app.people import PeopleGaze
     from reachy_mini_conversation_app.group_attention import SoundDirectionReader

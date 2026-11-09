@@ -63,7 +63,37 @@ def main() -> None:
         command=None, ui=True, no_camera=False, debug=False, robot_name=None, voice_identification=args.voice
     )
     if args.host:
-        robot = ReachyMini(connection_mode="network", host=args.host)
+        # Wireless robots always stream camera over WebRTC from the daemon — never a local Mac webcam.
+        # Preview page at :8765 connects to the same robot signalling host for native H.264 video.
+        import os
+        import time
+
+        os.environ["REACHY_MINI_CAMERA_HOST"] = args.host
+        # SDK MediaManager defaults signalling_host to daemon_status.wlan_ip, which can be
+        # the robot SoftAP address (e.g. 10.42.0.1) unreachable from the LAN. Force the
+        # same host the user passed for HTTP control so WebRTC signalling works on Wi‑Fi.
+        from reachy_mini.media.media_manager import MediaManager
+
+        _media_init = MediaManager.__init__
+
+        def _media_init_lan(self, *media_args, **media_kwargs):  # type: ignore[no-untyped-def]
+            media_kwargs["signalling_host"] = args.host
+            return _media_init(self, *media_args, **media_kwargs)
+
+        MediaManager.__init__ = _media_init_lan  # type: ignore[method-assign]
+        # Signalling WS to :8443 is occasionally slow right after a prior client disconnects.
+        robot = None
+        last_error: BaseException | None = None
+        for attempt in range(1, 6):
+            try:
+                robot = ReachyMini(connection_mode="network", host=args.host, media_backend="webrtc")
+                break
+            except (TimeoutError, OSError, KeyError, ConnectionError) as exc:
+                last_error = exc
+                print(f"WebRTC connect attempt {attempt}/5 failed: {exc}", flush=True)
+                time.sleep(2.0 * attempt)
+        if robot is None:
+            raise SystemExit(f"Could not connect to Reachy Mini WebRTC on {args.host}: {last_error}")
         run(settings, robot=robot, instance_path=str(instance))
     else:
         run(settings, instance_path=str(instance))

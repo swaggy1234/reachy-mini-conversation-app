@@ -456,10 +456,8 @@ class GroupAttention:
             self.target = self._gaze_target_id
             return self._gaze_target_id
 
-        # IDLE: light group awareness only when multiple people and no addressee.
-        if audience == "group" or (self._addressee_id is None and len(ordered_ids) > 1):
-            self._group_scan(ordered_ids, now)
-        elif self._addressee_id in ordered_ids:
+        # IDLE: always hold one face (never sweep). Group scanning is SPEAKING-only.
+        if self._addressee_id in ordered_ids:
             self._propose_gaze(self._addressee_id, now, reason="idle_hold_addressee", confidence=0.5)
         elif self._speaker_id in ordered_ids:
             self._propose_gaze(self._speaker_id, now, reason="idle_speaker", confidence=0.55)

@@ -4,6 +4,7 @@ Face detection publishes fresh centers to the movement owner. Identity inference
 runs separately and personal context is scoped to one unambiguous visible person.
 """
 
+import os
 import re
 import sys
 import json
@@ -11,13 +12,14 @@ import time
 import asyncio
 import logging
 import threading
-from typing import Protocol
+from typing import Any, Protocol
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import replace, dataclass
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, TimeoutError, ThreadPoolExecutor
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -35,6 +37,7 @@ from reachy_mini_conversation_app.face_embeddings import (
     FACE_REINFORCE_THRESHOLD,
     FACE_SIMILARITY_THRESHOLD,
     face_identity_enabled,
+    face_reinforce_enabled,
     warm_face_models,
     detect_face_boxes,
 )
@@ -51,6 +54,13 @@ from reachy_mini_conversation_app.camera_pipeline import (
     OverlayDetections,
     PipelineMetrics,
 )
+from reachy_mini_conversation_app.dashboard import DashboardRouter
+from reachy_mini_conversation_app.identity_observability import (
+    CameraHealth,
+    TrackSnapshot,
+    get_observatory,
+    label_from_evidence,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -63,12 +73,27 @@ _LEFT_AFTER_SECONDS = 3.0
 _FORGET_AFTER_SECONDS = 60.0 * 60.0
 _CENTER_FILTER_TAU = 0.08
 # Brief empty YOLO results should not wipe the box — coast until this gap.
-_COAST_MISS_SECONDS = 0.9
+_COAST_MISS_SECONDS = 1.4
 # Preview keeps the last box this long so slow YOLO does not flash on/off.
 _PREVIEW_BOX_HOLD_SECONDS = 2.5
-# Camera acquisition target period (preview / capture). YOLO runs separately.
-_CAMERA_PERIOD = 1.0 / 30.0
+# SDK get_frame rate for CV / head aim. Primary UI preview uses native H.264 separately.
+_CAMERA_PERIOD = 1.0 / 20.0
 _YOLO_IDLE_WAIT = 0.005
+# Wireless WebRTC appsink often goes quiet for many seconds; renegotiate before the UI freezes.
+# Soft NULL→PLAYING does not revive a dead ICE session — go straight to hard reconnect.
+_CAMERA_GAP_RECOVER_SECONDS = 2.0
+# After a successful frame, wait before another renegotiate (avoids peer flapping).
+_CAMERA_RECOVER_COOLDOWN_SECONDS = 8.0
+# If renegotiate produced no frames, retry sooner than the success cooldown.
+_CAMERA_RECOVER_RETRY_SECONDS = 3.0
+# Drop YOLO results older than this before they can refresh motor aims.
+_STALE_DETECT_SECONDS = 0.6
+# Ignore tiny YOLO boxes when aiming the head (reflections / shoulders).
+_MIN_FACE_AREA_FRAC = 0.004
+# Preview JPEG: encode on HTTP pull only; downscale for encode speed (YOLO keeps full res).
+_PREVIEW_JPEG_QUALITY = 70
+_PREVIEW_MAX_WIDTH = 960
+_PREVIEW_STATIC = Path(__file__).resolve().parent / "static"
 # Session-only anonymous face gallery (not the named guest DB).
 _ANON_REID_THRESHOLD = FACE_SIMILARITY_THRESHOLD
 _MAX_CAPTURE_SECONDS = 20
@@ -210,6 +235,7 @@ class PeopleGaze:
         self._thread: threading.Thread | None = None
         self._identity_store = LocalIdentityStore(instance_path) if instance_path is not None else None
         self._face_identity = face_identity_enabled()
+        self._face_reinforce = face_reinforce_enabled()
         if self._identity_store is not None:
             if self._face_identity:
                 logger.info(
@@ -257,7 +283,19 @@ class PeopleGaze:
         self._last_face_error_log = 0.0
         self._presence_seen: dict[int, str | None] = {}
         self._presence_events: list[tuple[float, str]] = []
-        self._preview = _FacePreview()
+        self._preview = _FacePreview(
+            on_vision_frame=self._accept_browser_frame,
+            dashboard=DashboardRouter(
+                identity_store_provider=lambda: self._identity_store,
+                people_provider=lambda: self,
+            ),
+        )
+        obs = get_observatory()
+        logger.info(
+            "Person Intelligence Dashboard at http://127.0.0.1:8765/dashboard "
+            "(session token also in REACHY_MINI_DASHBOARD_TOKEN; token=%s)",
+            obs.session_token,
+        )
         self._frame_slot = LatestFrameSlot()
         self._detection_seq = DetectionSequencer()
         self._metrics = PipelineMetrics()
@@ -266,6 +304,14 @@ class PeopleGaze:
         self._overlay_lock = threading.Lock()
         self._attention_hud = self._attention.snapshot()
         self._last_preview_frame_id = 0
+        self._last_capture_ok_at = 0.0
+        self._camera_gap_logged_at = 0.0
+        self._camera_recover_at = 0.0
+        self._camera_recover_attempts = 0
+        self._media_recover_lock = threading.Lock()
+        self._browser_frame: CapturedFrame | None = None
+        self._browser_frame_lock = threading.Lock()
+        self._browser_vision_at = 0.0
         self._yolo_thread: threading.Thread | None = None
         self._tracking_publish_lock = threading.Lock()
 
@@ -811,6 +857,59 @@ class PeopleGaze:
         logger.info("Saved local face and voice profile for %s", name.strip())
         return name.strip()
 
+    def name_track(self, track_id: int, name: str) -> dict[str, Any]:
+        """Explicitly enroll one visible track from the localhost dashboard."""
+        if self._identity_store is None:
+            raise IdentityStoreError("Local guest profiles require the app's instance storage directory.")
+        if not self._face_identity:
+            raise IdentityStoreError("Face identity is off. Set REACHY_MINI_FACE_IDENTITY=1 and restart.")
+        clean = " ".join(str(name).split()).strip()
+        if not clean or len(clean) > 80:
+            raise IdentityStoreError("Choose a name between 1 and 80 characters.")
+        now = time.monotonic()
+        with self._lock:
+            track = next(
+                (
+                    item
+                    for item in self._tracks
+                    if item.id == int(track_id) and item.visible and now - item.last_seen < 0.5
+                ),
+                None,
+            )
+            if track is None:
+                raise IdentityStoreError(f"Track {track_id} is not currently visible.")
+            crop = self._face_crops.get(track.id)
+            if crop is None and self._latest_face_crop is not None and now - self._latest_face_at < 0.5:
+                visible = [item for item in self._tracks if item.visible and now - item.last_seen < 0.5]
+                if len(visible) == 1 and visible[0].id == track.id:
+                    crop = self._latest_face_crop
+            if crop is None:
+                raise IdentityStoreError(f"No face crop is ready for track {track_id}; face the camera and retry.")
+            crop = crop.copy()
+            person = track.id
+            generation = track.appearance_generation
+        self._identity_store.enroll(clean, crop)
+        profile_id = self._identity_store.profile_id(clean)
+        with self._lock:
+            named = next((item for item in self._tracks if item.id == person), None)
+            if named is not None:
+                named.identity_name = clean
+                named.identity_id = profile_id
+                named.identity_seen_at = time.monotonic()
+            self._face_votes[person] = (clean, 2)
+            self._speech_attendees[(person, generation)] = clean
+            self._identity_error = None
+        get_observatory().emit(
+            "enrollment",
+            "dashboard_explicit_name",
+            track_id=person,
+            profile_id=profile_id,
+            display_name=clean,
+            detail={"source": "dashboard", "track_id": person},
+        )
+        logger.info("Dashboard enrolled track %s as %s (profile_id=%s)", person, clean, profile_id)
+        return {"track_id": person, "display_name": clean, "profile_id": profile_id}
+
     def forget_guest(self, name: str) -> bool:
         """Remove a locally stored guest profile and clear matching live labels."""
         if self._identity_store is None:
@@ -956,6 +1055,12 @@ class PeopleGaze:
         )
         self._next_id += 1
         logger.info("[Vision] Person %s entered", track.id)
+        get_observatory().emit(
+            "track_arrived",
+            "new_visible_face",
+            track_id=track.id,
+            detail={"state": "UNKNOWN", "note": "no_persistent_profile_created"},
+        )
         return track
 
     def _refresh(
@@ -1001,11 +1106,123 @@ class PeopleGaze:
         if now - track.last_seen >= _LEFT_AFTER_SECONDS:
             if track.state != "left":
                 logger.info("[Vision] Person %s left", track.id)
+                get_observatory().emit("track_left", "left_after_timeout", track_id=track.id)
             track.state = "left"
             return
         if track.state != "lost":
             logger.info("[Vision] Person %s temporarily lost", track.id)
+            get_observatory().emit("track_lost", "temporarily_lost", track_id=track.id)
         track.state = "lost"
+
+    def _publish_observability(
+        self,
+        *,
+        frame_id: int,
+        captured_at: float,
+        boxes: tuple[tuple[int, int, int, int, float], ...] | list,
+        frame_shape: tuple[int, ...],
+        attention_hud: object,
+        identity_error: str | None,
+    ) -> None:
+        """Push read-only track/camera snapshots for the dashboard (no decision changes)."""
+        obs = get_observatory()
+        now = time.monotonic()
+        with self._lock:
+            tracks = list(self._tracks)
+            votes = dict(self._face_votes)
+        height = int(frame_shape[0]) if len(frame_shape) >= 1 else 0
+        width = int(frame_shape[1]) if len(frame_shape) >= 2 else 0
+        visible = [track for track in tracks if track.visible]
+        gaze_id = getattr(attention_hud, "gaze_target_id", None)
+        addressee_id = getattr(attention_hud, "addressee_id", None)
+        speaker_id = getattr(attention_hud, "speaker_id", None)
+        snapshots: list[TrackSnapshot] = []
+        for track in tracks:
+            if track.state == "left" and now - track.last_seen > 5.0:
+                continue
+            vote_name, vote_count = votes.get(track.id, (None, 0))
+            label = label_from_evidence(
+                identity_name=track.identity_name,
+                identity_id=track.identity_id,
+                vote_name=vote_name,
+                votes=int(vote_count),
+                match_votes_required=FACE_MATCH_VOTES,
+            )
+            markers = []
+            if track.id == gaze_id:
+                markers.append("G")
+            if track.id == addressee_id:
+                markers.append("A")
+            if track.id == speaker_id:
+                markers.append("S")
+            snapshots.append(
+                TrackSnapshot(
+                    track_id=track.id,
+                    bounding_box=track.bounding_box,
+                    center=track.raw_center,
+                    visible=track.visible,
+                    state=track.state,
+                    label=label,
+                    profile_id=track.identity_id,
+                    display_name=track.identity_name,
+                    similarity=track.identity_similarity,
+                    votes=int(vote_count),
+                    vote_name=vote_name,
+                    appearance_generation=track.appearance_generation,
+                    identity_seen_at=track.identity_seen_at,
+                    markers="".join(markers),
+                )
+            )
+        obs.set_tracks(snapshots)
+        speaker_attribution = "unavailable"
+        if speaker_id is not None:
+            speaker_attribution = "heuristic_visible_or_voice"
+        obs.set_attention(
+            {
+                "state": getattr(attention_hud, "state", "IDLE"),
+                "speaker_id": speaker_id,
+                "addressee_id": addressee_id,
+                "gaze_target_id": gaze_id,
+                "reason": getattr(attention_hud, "reason", ""),
+                "speaker_attribution": speaker_attribution,
+            }
+        )
+        camera_age = now - self._last_capture_ok_at if self._last_capture_ok_at else 999.0
+        detection_age = now - captured_at if captured_at else 999.0
+        if identity_error:
+            status = "detector_error"
+            note = f"Identity/detector error: {identity_error}"
+        elif self._last_capture_ok_at == 0.0:
+            status = "disconnected"
+            note = "No robot camera frames received yet"
+        elif camera_age >= 0.5:
+            status = "gap"
+            note = f"WebRTC camera gap — no SDK frame for {camera_age:.1f}s"
+        elif detection_age >= 0.6:
+            status = "stale"
+            note = f"Detections stale ({detection_age:.2f}s old)"
+        elif not boxes and not visible:
+            status = "empty_scene"
+            note = "Live camera — no faces detected (empty scene, not a failure)"
+        else:
+            status = "live"
+            note = "Live SDK camera with latest-frame detections"
+        obs.set_camera(
+            CameraHealth(
+                status=status,
+                frame_id=frame_id,
+                captured_at=captured_at,
+                camera_age_s=camera_age if self._last_capture_ok_at else 0.0,
+                detection_frame_id=frame_id,
+                detection_age_s=detection_age if captured_at else 0.0,
+                width=width,
+                height=height,
+                visible_faces=len(visible),
+                detector="yolo",
+                identity_error=identity_error,
+                note=note,
+            )
+        )
 
     def _camera_loop(self) -> None:
         """Lightweight acquisition: latest frame only; never runs YOLO."""
@@ -1052,30 +1269,194 @@ class PeopleGaze:
         except Exception:
             logger.warning("DeepFace models are not ready", exc_info=True)
 
+    def _accept_browser_frame(self, image: NDArray[np.uint8]) -> None:
+        """Ignored for tracking — head aim must use SDK get_frame(), not browser stills."""
+        return
+
+    @staticmethod
+    def _webrtc_signalling_host(media: Any) -> str:
+        host = os.environ.get("REACHY_MINI_CAMERA_HOST", "").strip()
+        if host:
+            return host
+        for raw in (
+            getattr(media, "_daemon_url", ""),
+            getattr(getattr(media, "camera", None), "daemon_url", ""),
+        ):
+            if not raw:
+                continue
+            parsed = urlparse(str(raw))
+            if parsed.hostname:
+                return parsed.hostname
+        return ""
+
+    def _shutdown_webrtc_client(self, camera: Any) -> None:
+        """Stop pipeline + GLib loop so hard reconnect does not leak peer sessions."""
+        if camera is None:
+            return
+        loop = getattr(camera, "_loop", None)
+        if loop is not None:
+            try:
+                loop.quit()
+            except Exception:
+                logger.debug("WebRTC GLib loop quit failed", exc_info=True)
+        close = getattr(camera, "close", None)
+        if callable(close):
+            close()
+
+    def _hard_reinit_webrtc_media(self, media: Any) -> bool:
+        host = self._webrtc_signalling_host(media)
+        camera = getattr(media, "camera", None)
+        if not host or not hasattr(media, "_init_webrtc"):
+            if camera is None or not hasattr(camera, "close") or not hasattr(camera, "open"):
+                return False
+            logger.warning("WebRTC camera fallback restart (pipeline NULL → PLAYING)")
+            camera.close()
+            camera.open()
+            return True
+        daemon_url = getattr(media, "_daemon_url", "") or f"http://{host}:8000"
+        logger.warning("WebRTC camera hard reconnect via signalling host %s", host)
+        try:
+            # MediaManager.close() drops refs but leaves the GLib MainLoop thread alive.
+            self._shutdown_webrtc_client(camera)
+            media.camera = None
+            media.audio = None
+        except Exception:
+            logger.warning("media shutdown during camera recover failed", exc_info=True)
+            try:
+                media.close()
+            except Exception:
+                logger.warning("media.close() during camera recover failed", exc_info=True)
+        media._init_webrtc("INFO", host, 8443, None, daemon_url)
+        # Conversation audio shares this WebRTC client — resume after renegotiation.
+        for method_name in ("start_recording", "start_playing"):
+            method = getattr(media, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception:
+                    logger.warning("%s after camera recover failed", method_name, exc_info=True)
+        return True
+
+    def _camera_recover_blocked(self, now: float) -> bool:
+        """True while a recent recover should be left alone."""
+        if self._camera_recover_at <= 0.0:
+            return False
+        elapsed = now - self._camera_recover_at
+        got_frame_since = self._last_capture_ok_at >= self._camera_recover_at
+        if got_frame_since:
+            return elapsed < _CAMERA_RECOVER_COOLDOWN_SECONDS
+        # Still dark after renegotiate — retry faster than the success cooldown.
+        return elapsed < _CAMERA_RECOVER_RETRY_SECONDS
+
+    def _maybe_recover_camera(self, gap: float) -> None:
+        """Renegotiate Wireless WebRTC when get_frame() stays empty too long."""
+        if gap < _CAMERA_GAP_RECOVER_SECONDS:
+            return
+        now = time.monotonic()
+        if self._camera_recover_blocked(now):
+            return
+        robot = self._robot
+        if robot is None:
+            return
+        media = getattr(robot, "media", None)
+        if media is None:
+            return
+        if not self._media_recover_lock.acquire(blocking=False):
+            return
+        try:
+            # Cooldown may have been set by a concurrent attempt that finished first.
+            now = time.monotonic()
+            if self._camera_recover_blocked(now):
+                return
+            self._camera_recover_at = now
+            self._camera_recover_attempts += 1
+            try:
+                enable_motors = getattr(robot, "enable_motors", None)
+                if callable(enable_motors):
+                    enable_motors()
+            except Exception:
+                logger.warning("enable_motors during camera recover failed", exc_info=True)
+            # Stop aiming on a dead stream so motor traffic does not fight Wi‑Fi recovery.
+            try:
+                if self._movement_manager is not None:
+                    self._movement_manager.update_tracking_faces([])
+            except Exception:
+                logger.warning("clear tracking faces during camera recover failed", exc_info=True)
+            try:
+                ok = self._hard_reinit_webrtc_media(media)
+            except Exception:
+                logger.warning("WebRTC camera recover failed", exc_info=True)
+                ok = False
+            get_observatory().set_camera(
+                CameraHealth(
+                    status="gap" if not ok else "stale",
+                    frame_id=self._frame_id,
+                    camera_age_s=gap,
+                    note=(
+                        f"WebRTC hard recover {'ok' if ok else 'failed'} after {gap:.1f}s gap"
+                    ),
+                )
+            )
+            self._publish_preview_from_latest(force=True)
+        finally:
+            self._media_recover_lock.release()
+
     def _capture_once(self) -> CapturedFrame | None:
         robot = self._robot
         if robot is None:
             return None
-        frame = robot.media.get_frame()
+        now = time.monotonic()
+        # Always aim from the SDK camera path. Preview MJPEG reuses these frames;
+        # browser stills must not drive tracking (Person ID thrash / head wander).
+        try:
+            frame = robot.media.get_frame()
+        except Exception:
+            logger.warning("robot.media.get_frame() raised", exc_info=True)
+            frame = None
         if frame is None:
+            gap = now - self._last_capture_ok_at if self._last_capture_ok_at else 0.0
+            if self._last_capture_ok_at and now - self._camera_gap_logged_at >= 2.0:
+                if gap >= 0.5:
+                    logger.info("Reachy Mini camera gap: no WebRTC frame for %.1fs", gap)
+                    self._camera_gap_logged_at = now
+                    get_observatory().set_camera(
+                        CameraHealth(
+                            status="gap",
+                            frame_id=self._frame_id,
+                            camera_age_s=gap,
+                            note=f"WebRTC camera gap — no SDK frame for {gap:.1f}s",
+                        )
+                    )
+                    self._publish_preview_from_latest(force=True)
+            if self._last_capture_ok_at:
+                self._maybe_recover_camera(gap)
             return None
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
             return None
+        # Stamp head pose at frame receipt — YOLO finishes later; moves.py
+        # re-anchors look_at_image() with this capture-time pose.
+        head_pose = None
+        try:
+            head = robot.get_current_head_pose()
+            head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
+        except Exception:
+            head_pose = None
         captured_at = time.monotonic()
+        self._last_capture_ok_at = captured_at
+        self._camera_recover_attempts = 0
         self._frame_id += 1
-        # Head pose is attached on the YOLO worker — keep this loop get_frame-only.
         captured = CapturedFrame(
             frame_id=self._frame_id,
             captured_at=captured_at,
             image=image.copy(),
-            head_pose=None,
+            head_pose=head_pose,
         )
         self._frame_slot.publish(captured)
         self._metrics.camera_frames += 1
         return captured
 
-    def _publish_preview_from_latest(self) -> None:
+    def _publish_preview_from_latest(self, *, force: bool = False) -> None:
         latest = self._frame_slot.latest()
         if latest is None:
             return
@@ -1083,14 +1464,17 @@ class PeopleGaze:
         with self._overlay_lock:
             overlay = self._overlay
         if (
-            latest.frame_id == self._last_preview_frame_id
+            not force
+            and latest.frame_id == self._last_preview_frame_id
             and overlay.frame_id == getattr(self, "_last_preview_overlay_id", -1)
         ):
             return
         self._last_preview_frame_id = latest.frame_id
         self._last_preview_overlay_id = overlay.frame_id
+        now = time.monotonic()
         stale = overlay.frame_id != 0 and overlay.frame_id != latest.frame_id
-        overlay_age = time.monotonic() - overlay.captured_at if overlay.frame_id != 0 else 0.0
+        overlay_age = now - overlay.captured_at if overlay.frame_id != 0 else 0.0
+        camera_age = now - self._last_capture_ok_at if self._last_capture_ok_at else 0.0
         if stale:
             self._metrics.stale_overlay_frames += 1
         # Hold the last box across slow YOLO frames (was 0.6s → flash on/off at ~2 Hz).
@@ -1106,28 +1490,31 @@ class PeopleGaze:
             tracks,
             detections_stale=bool(tracks) and (stale or overlay_age > 0.45),
             attention=hud,
+            camera_age=camera_age,
+            frame_id=latest.frame_id,
+            captured_at=latest.captured_at,
         )
         self._metrics.preview_publishes += 1
-        self._metrics.last_frame_age_preview = time.monotonic() - latest.captured_at
+        self._metrics.last_frame_age_preview = now - latest.captured_at
 
     def _infer_and_apply(self, captured: CapturedFrame) -> None:
         started = time.monotonic()
         boxes = tuple(_detect_faces(captured.image))
         inferred_at = time.monotonic()
         self._metrics.yolo_seconds += inferred_at - started
-        head_pose = captured.head_pose
-        if head_pose is None and self._robot is not None:
-            try:
-                head = self._robot.get_current_head_pose()
-                head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
-            except Exception:
-                head_pose = None
+        age = inferred_at - captured.captured_at
+        # Worker fell behind: do not refresh aims from an obsolete frame.
+        if age > _STALE_DETECT_SECONDS:
+            self._metrics.note_stale_target(True)
+            self._metrics.last_frame_age_tracking = age
+            return
+        # Never substitute a post-YOLO head pose — that breaks delay compensation.
         result = DetectionResult(
             frame_id=captured.frame_id,
             captured_at=captured.captured_at,
             inferred_at=inferred_at,
             boxes=boxes,
-            head_pose=head_pose,
+            head_pose=captured.head_pose,
         )
         if not self._detection_seq.accept(result):
             return
@@ -1213,9 +1600,20 @@ class PeopleGaze:
         )
         if self._movement_manager is not None and not skip_motor:
             height, width = frame.shape[:2]
+            min_area = float(width * height) * _MIN_FACE_AREA_FRAC
+            aimable = [
+                track
+                for track in visible
+                if track.bounding_box[2] * track.bounding_box[3] >= min_area
+            ]
+            if not aimable:
+                aimable = list(visible)
+            if preferred is not None and preferred not in {track.id for track in aimable}:
+                # Preferred face too small this frame — coast; do not steal gaze to largest.
+                aimable = [track for track in visible if track.id == preferred] or aimable
             faces = [
                 (track.id, min(width - 1, max(1, track.raw_center[0])), min(height - 1, max(1, track.raw_center[1])))
-                for track in sorted(visible, key=lambda track: -(track.bounding_box[2] * track.bounding_box[3]))
+                for track in sorted(aimable, key=lambda track: -(track.bounding_box[2] * track.bounding_box[3]))
             ]
             with self._tracking_publish_lock:
                 self._movement_manager.update_tracking_faces(
@@ -1230,6 +1628,16 @@ class PeopleGaze:
                 tracks_snapshot=tuple(replace(track) for track in tracks),
             )
             self._attention_hud = attention_hud
+        with self._lock:
+            identity_error = self._identity_error
+        self._publish_observability(
+            frame_id=result.frame_id,
+            captured_at=result.captured_at,
+            boxes=result.boxes,
+            frame_shape=frame.shape,
+            attention_hud=attention_hud,
+            identity_error=identity_error,
+        )
         face_crop: np.ndarray | None = None
         if len(visible) == 1:
             face_crop = _crop_face(frame, visible[0].bounding_box)
@@ -1252,9 +1660,17 @@ class PeopleGaze:
             crops = [
                 (track.id, track.appearance_generation, _crop_face(frame, track.bounding_box)) for track in visible
             ]
-            # Once every visible face is named, re-check slowly — ArcFace contends with WebRTC.
+            # ArcFace contends with WebRTC get_frame(); slow down when profiles are empty
+            # (anonymous re-ID only) or every face is already named.
             named = all(track.identity_name for track in visible)
-            self._face_check_at = now + (2.5 if named else FACE_RECOGNITION_INTERVAL)
+            has_profiles = bool(self._identity_store is not None and self._identity_store.has_face_profiles())
+            if named:
+                interval = 2.5
+            elif not has_profiles:
+                interval = max(FACE_RECOGNITION_INTERVAL, 1.2)
+            else:
+                interval = FACE_RECOGNITION_INTERVAL
+            self._face_check_at = now + interval
             self._face_future = self._face_executor.submit(self._recognize_faces, crops)
 
     def _step(self) -> None:
@@ -1324,9 +1740,27 @@ class PeopleGaze:
                     # Soft decay: one weak frame should not wipe naming progress.
                     count = max(0, count - 1) if previous is not None else 0
                     self._face_votes[person] = (previous, count) if count > 0 and previous else (None, 0)
+                    if named_profiles:
+                        get_observatory().emit(
+                            "identity_reject",
+                            "no_confident_match",
+                            track_id=person,
+                            votes=count,
+                            detail={"note": "unknown_or_below_threshold"},
+                        )
                 else:
                     count = count + 1 if name == previous else 1
                     self._face_votes[person] = (name, count)
+                    get_observatory().emit(
+                        "identity_candidate",
+                        "vote_progress",
+                        track_id=person,
+                        profile_id=match.profile_id,
+                        display_name=name,
+                        similarity=match.similarity,
+                        votes=count,
+                        detail={"required_votes": FACE_MATCH_VOTES, "score_type": "cosine_heuristic"},
+                    )
                 reinforce: tuple[str, NDArray[np.float32], float] | None = None
                 if match is None:
                     # Sticky ArcFace names must not survive on a *different* face.
@@ -1368,6 +1802,16 @@ class PeopleGaze:
                     and track.identity_name.casefold() != match.name.casefold()
                     and store.has_current_face_profile(track.identity_name)
                 ):
+                    get_observatory().emit(
+                        "identity_conflict",
+                        "sticky_name_blocks_reassign",
+                        track_id=person,
+                        profile_id=match.profile_id,
+                        display_name=match.name,
+                        similarity=match.similarity,
+                        votes=count,
+                        detail={"kept_name": track.identity_name},
+                    )
                     continue
                 if track.identity_name != match.name:
                     logger.info(
@@ -1376,11 +1820,24 @@ class PeopleGaze:
                         match.name,
                         match.similarity,
                     )
+                    get_observatory().emit(
+                        "identity_confirmed",
+                        "votes_met",
+                        track_id=person,
+                        profile_id=match.profile_id,
+                        display_name=match.name,
+                        similarity=match.similarity,
+                        votes=count,
+                        detail={"score_type": "cosine_heuristic"},
+                    )
                 track.identity_name = match.name
                 track.identity_id = match.profile_id
                 track.identity_similarity = match.similarity
-                # Continuous learning: keep high-confidence live crops as new templates.
-                if match.similarity >= FACE_REINFORCE_THRESHOLD:
+                # Continuous learning is opt-in (REACHY_MINI_FACE_REINFORCE=1); default off for latency.
+                if (
+                    self._face_reinforce
+                    and match.similarity >= FACE_REINFORCE_THRESHOLD
+                ):
                     due = self._reinforce_at.get(match.name.casefold(), 0.0)
                     if time.monotonic() >= due:
                         reinforce = (match.name, embedding.copy(), match.similarity)
@@ -1688,12 +2145,41 @@ def current_speaker_card() -> str:
 
 
 class _FacePreview:
-    """Serve the tracker's current camera view with boxes and names."""
+    """Split display vs CV: native H.264 preview + SDK get_frame inference.
 
-    def __init__(self) -> None:
-        self._jpeg = b""
+    - Display: browser WebRTC H.264 (same robot producer as the Control app).
+    - CV / head aim: robot.media.get_frame() latest-frame path only.
+    - Overlays: /overlay.json drawn in the browser (not burned into the video).
+    - /raw.mjpg and /annotated.mjpg remain diagnostics only.
+
+    Wireless may still gap when H.264 display and SDK get_frame run together;
+    that is a hardware/SDK consumer limit, not a second capture loop in this app.
+    """
+
+    def __init__(
+        self,
+        on_vision_frame: Callable[[NDArray[np.uint8]], None] | None = None,
+        dashboard: DashboardRouter | None = None,
+    ) -> None:
+        self._image: NDArray[np.uint8] | None = None
+        self._frame_id = 0
+        self._captured_at = 0.0
+        self._tracks: list[dict[str, object]] = []
+        self._hud: list[str] = []
+        self._detections_stale = False
+        self._camera_age = 0.0
+        self._overlay_json = b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"sdk_get_frame"}'
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
+        # Kept for API compatibility; browser vision push is disabled.
+        self._on_vision_frame = on_vision_frame
+        self._dashboard = dashboard or DashboardRouter()
+        import os
+
+        self._camera_host = os.environ.get("REACHY_MINI_CAMERA_HOST", "192.168.1.141").strip() or "192.168.1.141"
+        # h264 (default) = smooth native preview; mjpeg = SDK-frame diagnostic UI only.
+        mode = os.environ.get("REACHY_MINI_PREVIEW_MODE", "h264").strip().lower()
+        self._preview_mode = "mjpeg" if mode in {"mjpeg", "jpg", "jpeg", "sdk"} else "h264"
 
     def publish(
         self,
@@ -1702,30 +2188,22 @@ class _FacePreview:
         *,
         detections_stale: bool = False,
         attention: object | None = None,
+        camera_age: float = 0.0,
+        frame_id: int = 0,
+        captured_at: float = 0.0,
     ) -> None:
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3:
             return
-        # Downscale for the debug preview only — full-res JPEG was competing with WebRTC.
         height, width = image.shape[:2]
-        scale = 1.0 if width <= 960 else 960.0 / float(width)
-        if scale < 1.0:
-            view = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))))
-        else:
-            view = image.copy()
-            scale = 1.0
         gaze_id = getattr(attention, "gaze_target_id", None) if attention is not None else None
         addressee_id = getattr(attention, "addressee_id", None) if attention is not None else None
         speaker_id = getattr(attention, "speaker_id", None) if attention is not None else None
+        overlay_tracks: list[dict[str, object]] = []
         for track in tracks:
             if not track.visible:
                 continue
             x, y, box_w, box_h = track.bounding_box
-            x = round(x * scale)
-            y = round(y * scale)
-            box_w = round(box_w * scale)
-            box_h = round(box_h * scale)
-            name = track.identity_name or "Unknown"
             markers = []
             if track.id == gaze_id:
                 markers.append("G")
@@ -1733,58 +2211,403 @@ class _FacePreview:
                 markers.append("A")
             if track.id == speaker_id:
                 markers.append("S")
-            mark = f"[{''.join(markers)}] " if markers else ""
-            if detections_stale:
-                label = f"{mark}{name} #{track.id} (stale)"
-                color = (80, 80, 220)
-            else:
-                label = f"{mark}{name} #{track.id}"
-                if track.id == gaze_id:
-                    color = (0, 220, 255)
-                elif track.identity_name:
-                    color = (40, 200, 40)
-                else:
-                    color = (0, 180, 255)
-            thickness = 3 if track.id == gaze_id else 2
-            cv2.rectangle(view, (x, y), (x + box_w, y + box_h), color, thickness)
-            cv2.putText(view, label, (x, max(24, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2, cv2.LINE_AA)
-        hud_y = 28
-        if detections_stale:
-            cv2.putText(
-                view,
-                "STALE BOXES (last YOLO)",
-                (12, hud_y),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (80, 80, 220),
-                2,
-                cv2.LINE_AA,
+            overlay_tracks.append(
+                {
+                    "id": track.id,
+                    "name": track.identity_name or "Unknown",
+                    "box": [int(x), int(y), int(box_w), int(box_h)],
+                    "markers": "".join(markers),
+                    "stale": bool(detections_stale),
+                    "named": track.identity_name is not None,
+                    "gaze": track.id == gaze_id,
+                }
             )
-            hud_y += 26
+        hud = [
+            f"source=robot.media.get_frame()  frame={frame_id}  age={camera_age:.2f}s",
+            "BGR from Reachy Mini Wireless WebRTC (SDK appsink max-buffers=1)",
+        ]
+        if camera_age >= 0.5:
+            hud.append("CAMERA GAP — waiting for robot WebRTC frame")
+        if detections_stale:
+            hud.append("STALE BOXES (last YOLO)")
         if attention is not None:
             state = getattr(attention, "state", "?")
             reason = getattr(attention, "reason", "")
             switch_age = time.monotonic() - float(getattr(attention, "last_target_change", 0.0) or 0.0)
-            lines = [
-                f"state={state}  speaker={speaker_id or 'unknown'}  addressee={addressee_id or '-'}  gaze={gaze_id or '-'}",
-                f"why={reason}  switch={switch_age:.1f}s ago",
-            ]
-            for line in lines:
+            hud.append(
+                f"state={state}  speaker={speaker_id or 'unknown'}  "
+                f"addressee={addressee_id or '-'}  gaze={gaze_id or '-'}"
+            )
+            hud.append(f"why={reason}  switch={switch_age:.1f}s ago")
+        payload = {
+            "width": int(width),
+            "height": int(height),
+            "tracks": overlay_tracks,
+            "hud": hud,
+            "camera_age": float(camera_age),
+            "frame_id": int(frame_id),
+            "source": "sdk_get_frame",
+        }
+        with self._lock:
+            self._image = image
+            self._frame_id = int(frame_id)
+            self._captured_at = float(captured_at) if captured_at else time.monotonic()
+            self._tracks = overlay_tracks
+            self._hud = hud
+            self._detections_stale = bool(detections_stale)
+            self._camera_age = float(camera_age)
+            self._overlay_json = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    def jpeg_snapshot(self, *, annotated: bool = False) -> bytes:
+        """Encode the newest stored SDK frame (raw or with boxes)."""
+        return self._encode_latest(annotated=annotated)
+
+    def _encode_latest(self, *, annotated: bool) -> bytes:
+        """Encode one SDK frame. Raw path avoids box drawing and extra HUD copies."""
+        with self._lock:
+            image = self._image
+            tracks = list(self._tracks) if annotated else []
+            hud = list(self._hud) if annotated else []
+            frame_id = self._frame_id
+            captured_at = self._captured_at
+            stale = self._detections_stale
+        if image is None:
+            return b""
+        canvas = image
+        height, width = canvas.shape[:2]
+        scale = 1.0
+        if width > _PREVIEW_MAX_WIDTH:
+            scale = _PREVIEW_MAX_WIDTH / float(width)
+            new_w = _PREVIEW_MAX_WIDTH
+            new_h = max(1, int(round(height * scale)))
+            canvas = cv2.resize(canvas, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        if annotated:
+            canvas = canvas.copy()
+            for track in tracks:
+                box = track.get("box")
+                if not isinstance(box, list) or len(box) < 4:
+                    continue
+                x, y, box_w, box_h = (int(round(float(v) * scale)) for v in box[:4])
+                color = (85, 85, 255) if track.get("stale") or stale else (
+                    (255, 220, 0) if track.get("gaze") else ((40, 200, 40) if track.get("named") else (255, 180, 0))
+                )
+                cv2.rectangle(canvas, (x, y), (x + box_w, y + box_h), color, 2)
+                label = f"[{track.get('markers', '')}] {track.get('name', '?')} #{track.get('id', '?')}"
                 cv2.putText(
-                    view,
-                    line[:90],
-                    (12, hud_y),
+                    canvas,
+                    label.strip(),
+                    (x, max(16, y - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX,
-                    0.55,
-                    (240, 240, 240),
-                    2,
+                    0.5,
+                    color,
+                    1,
                     cv2.LINE_AA,
                 )
-                hud_y += 22
-        ok, encoded = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-        if ok:
+            age_ms = 1000.0 * max(0.0, time.monotonic() - captured_at) if captured_at else 0.0
+            cv2.putText(
+                canvas,
+                f"annotated  frame={frame_id}  age={age_ms:.0f}ms",
+                (10, 24),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (240, 240, 240),
+                1,
+                cv2.LINE_AA,
+            )
+            y_hud = 46
+            for line in hud[:4]:
+                cv2.putText(
+                    canvas,
+                    line[:90],
+                    (10, y_hud),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45,
+                    (200, 200, 200),
+                    1,
+                    cv2.LINE_AA,
+                )
+                y_hud += 18
+        ok, encoded = cv2.imencode(
+            ".jpg",
+            canvas,
+            [int(cv2.IMWRITE_JPEG_QUALITY), _PREVIEW_JPEG_QUALITY],
+        )
+        if not ok:
+            return b""
+        return encoded.tobytes()
+
+    def _page_html(self) -> bytes:
+        """Primary: native H.264 + overlay.json. Fallback: SDK MJPEG diagnostics."""
+        if self._preview_mode == "mjpeg":
+            return self._page_html_mjpeg()
+        return self._page_html_h264()
+
+    def _page_html_mjpeg(self) -> bytes:
+        """Diagnostic UI: SDK get_frame JPEG stream (not the smooth path)."""
+        return """<!doctype html>
+<html><head>
+<meta charset="utf-8"/>
+<title>Reachy Mini camera (MJPEG diag)</title>
+<style>
+  html,body{margin:0;background:#000;color:#eee;font:14px/1.4 system-ui,sans-serif;overflow:hidden}
+  #bar{padding:8px 12px;background:#111;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+  #bar a{color:#9cf}
+  #stage{position:relative;width:100vw;height:calc(100vh - 40px);background:#000}
+  #stage img,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  #boxes{pointer-events:none}
+  #status{color:#9f9}
+</style>
+</head><body>
+<div id="bar">
+  <strong>Reachy Mini camera</strong>
+  <span>MJPEG diagnostic mode - <span id="status">live</span></span>
+  <a href="/">H.264 preview</a>
+  <a href="/raw.mjpg">raw MJPEG</a>
+  <a href="/dashboard">Dashboard</a>
+</div>
+<div id="stage">
+  <img id="live" alt="Reachy camera" src="/raw.mjpg"/>
+  <canvas id="boxes"></canvas>
+</div>
+<script>
+const media = document.getElementById("live");
+const canvas = document.getElementById("boxes");
+const ctx = canvas.getContext("2d");
+const status = document.getElementById("status");
+function fitMetrics(srcW, srcH, viewW, viewH) {
+  const fit = Math.min(viewW / srcW, viewH / srcH);
+  const drawW = srcW * fit, drawH = srcH * fit;
+  return { ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH };
+}
+function resizeCanvas() {
+  const r = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+function drawOverlay(data) {
+  resizeCanvas();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const srcW = Number(data.width) || media.naturalWidth || 1280;
+  const srcH = Number(data.height) || media.naturalHeight || 720;
+  const { ox, oy, drawW, drawH } = fitMetrics(srcW, srcH, canvas.width, canvas.height);
+  const sx = drawW / srcW, sy = drawH / srcH;
+  ctx.font = "15px sans-serif";
+  for (const t of (data.tracks || [])) {
+    const box = t.box || [];
+    if (box.length < 4) continue;
+    const [x, yy, w, h] = box;
+    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#2c2" : "#0af"));
+    ctx.strokeStyle = color; ctx.lineWidth = t.gaze ? 3 : 2;
+    ctx.strokeRect(ox + x * sx, oy + yy * sy, w * sx, h * sy);
+    ctx.fillStyle = color;
+    ctx.fillText(((t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id),
+      ox + x * sx, Math.max(14, oy + yy * sy - 6));
+  }
+}
+async function pollOverlay() {
+  try {
+    const res = await fetch("/overlay.json", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      drawOverlay(data);
+      const age = Number(data.camera_age || 0);
+      status.textContent = (age >= 0.5 ? "CAMERA GAP " : "live ") + "frame=" + (data.frame_id || "?") + " age=" + age.toFixed(2) + "s";
+      status.style.color = age >= 0.5 ? "#f88" : "#9f9";
+    }
+  } catch (_) {}
+  setTimeout(pollOverlay, 120);
+}
+pollOverlay();
+</script>
+</body></html>
+""".encode("utf-8")
+
+    def _page_html_h264(self) -> bytes:
+        """Smooth native H.264 display; CV stays on SDK get_frame() + overlay.json."""
+        host = json.dumps(self._camera_host)
+        return f"""<!doctype html>
+<html><head>
+<meta charset="utf-8"/>
+<title>Reachy Mini camera</title>
+<style>
+  html,body{{margin:0;background:#000;color:#eee;font:14px/1.4 system-ui,sans-serif;overflow:hidden}}
+  #bar{{padding:8px 12px;background:#111;display:flex;gap:14px;flex-wrap:wrap;align-items:center;position:relative;z-index:2}}
+  #bar a{{color:#9cf}}
+  #stage{{position:relative;width:100vw;height:calc(100vh - 40px);background:#000}}
+  video,#boxes{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}}
+  #boxes{{pointer-events:none;background:transparent}}
+  #status{{color:#9f9}}
+  #status.bad{{color:#f88}}
+</style>
+</head><body>
+<div id="bar">
+  <strong>Reachy Mini camera</strong>
+  <span>native H.264 display + SDK CV overlays — <span id="status">connecting…</span></span>
+  <a href="/raw.mjpg">SDK MJPEG diag</a>
+  <a href="/overlay.json">overlay.json</a>
+  <a href="/dashboard">Person Intelligence Dashboard</a>
+</div>
+<div id="stage">
+  <video id="live" autoplay playsinline muted disablepictureinpicture></video>
+  <canvas id="boxes"></canvas>
+</div>
+<script type="module">
+import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
+const host = {host};
+const video = document.getElementById("live");
+const canvas = document.getElementById("boxes");
+const ctx = canvas.getContext("2d");
+const status = document.getElementById("status");
+let session = null;
+function setStatus(text, ok=true) {{
+  status.textContent = text;
+  status.className = ok ? "" : "bad";
+}}
+function tuneLowLatency(session) {{
+  const pc = session.rtcPeerConnection;
+  if (!pc) return;
+  for (const receiver of pc.getReceivers()) {{
+    if (receiver.track && receiver.track.kind === "video") {{
+      try {{ receiver.jitterBufferTarget = 0; }} catch (_) {{}}
+      try {{ receiver.track.contentHint = "motion"; }} catch (_) {{}}
+    }}
+  }}
+  try {{ video.latencyHint = "interactive"; }} catch (_) {{}}
+}}
+function attachProducer(api, producer) {{
+  if (session) return;
+  setStatus("negotiating " + (producer.meta?.name || producer.id) + "…");
+  session = api.createConsumerSessionWithOfferOptions(producer.id, {{
+    offerToReceiveAudio: false,
+    offerToReceiveVideo: true,
+  }});
+  session.addEventListener("error", (ev) => setStatus("WebRTC error: " + (ev.message || ev.type), false));
+  session.addEventListener("closed", () => {{
+    session = null;
+    video.srcObject = null;
+    setStatus("stream closed — reconnecting…", false);
+    setTimeout(() => {{ for (const p of api.getAvailableProducers()) attachProducer(api, p); }}, 500);
+  }});
+  session.addEventListener("streamsChanged", () => {{
+    const streams = session.streams;
+    if (!streams.length) return;
+    const vtracks = streams[0].getVideoTracks();
+    for (const t of vtracks) {{ try {{ t.contentHint = "motion"; }} catch (_) {{}} }}
+    video.srcObject = new MediaStream(vtracks);
+    tuneLowLatency(session);
+    video.play().catch(() => {{}});
+    setStatus("H.264 live (CV uses SDK get_frame independently)");
+  }});
+  session.connect();
+}}
+const api = new GstWebRTCAPI({{
+  signalingServerUrl: "ws://" + host + ":8443",
+  meta: {{ name: "reachy-face-preview" }},
+  webrtcConfig: {{ iceTransportPolicy: "all", bundlePolicy: "max-bundle" }},
+}});
+api.registerConnectionListener({{
+  connected(id) {{ setStatus("signaling ok — waiting for robot camera…"); }},
+  disconnected() {{ setStatus("signaling disconnected", false); session = null; }},
+}});
+api.registerPeerListener({{ producerAdded(producer) {{ attachProducer(api, producer); }} }});
+for (const producer of api.getAvailableProducers()) attachProducer(api, producer);
+
+function fitMetrics(srcW, srcH, viewW, viewH) {{
+  const fit = Math.min(viewW / srcW, viewH / srcH);
+  const drawW = srcW * fit, drawH = srcH * fit;
+  return {{ ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH }};
+}}
+function resizeCanvas() {{
+  const r = canvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
+  if (canvas.width !== w || canvas.height !== h) {{ canvas.width = w; canvas.height = h; }}
+}}
+function drawOverlay(data) {{
+  resizeCanvas();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  // Boxes are in SDK get_frame coordinates; map onto the H.264 video's object-fit box.
+  const srcW = Number(data.width) || video.videoWidth || 1280;
+  const srcH = Number(data.height) || video.videoHeight || 720;
+  const {{ ox, oy, drawW, drawH }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
+  const sx = drawW / srcW, sy = drawH / srcH;
+  ctx.font = "15px sans-serif";
+  let y = 20;
+  for (const line of (data.hud || []).slice(0, 4)) {{
+    if (String(line).includes("CAMERA GAP")) continue;
+    ctx.fillStyle = String(line).includes("STALE") ? "#f66" : "rgba(255,255,255,0.9)";
+    ctx.fillText(String(line), 10, y);
+    y += 18;
+  }}
+  for (const t of (data.tracks || [])) {{
+    const box = t.box || [];
+    if (box.length < 4) continue;
+    const [x, yy, w, h] = box;
+    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#2c2" : "#0af"));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = t.gaze ? 3 : 2;
+    ctx.strokeRect(ox + x * sx, oy + yy * sy, w * sx, h * sy);
+    ctx.fillStyle = color;
+    ctx.fillText(((t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id),
+      ox + x * sx, Math.max(14, oy + yy * sy - 6));
+  }}
+}}
+async function pollOverlay() {{
+  try {{
+    const res = await fetch("/overlay.json", {{ cache: "no-store" }});
+    if (res.ok) {{
+      const data = await res.json();
+      drawOverlay(data);
+      const age = Number(data.camera_age || 0);
+      if (age >= 0.5 && status.className !== "bad") {{
+        // Keep WebRTC status text; append CV gap hint without fighting reconnect messages.
+        if (!status.textContent.includes("WebRTC") && !status.textContent.includes("negotiating")) {{
+          setStatus("H.264 live · CV gap age=" + age.toFixed(2) + "s frame=" + (data.frame_id || "?"), true);
+        }}
+      }}
+    }}
+  }} catch (_) {{}}
+  setTimeout(pollOverlay, 120);
+}}
+window.addEventListener("resize", resizeCanvas);
+pollOverlay();
+</script>
+</body></html>
+""".encode("utf-8")
+
+    def _write_mjpeg(self, handler: BaseHTTPRequestHandler, *, annotated: bool) -> None:
+        boundary = b"reachyframe"
+        handler.send_response(200)
+        handler.send_header("Age", "0")
+        handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        handler.send_header("Pragma", "no-cache")
+        handler.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
+        handler.end_headers()
+        last_frame_id = -1
+        while True:
             with self._lock:
-                self._jpeg = encoded.tobytes()
+                frame_id = self._frame_id
+                has_image = self._image is not None
+            if not has_image:
+                time.sleep(0.05)
+                continue
+            if frame_id == last_frame_id:
+                time.sleep(0.01)
+                continue
+            jpeg = self._encode_latest(annotated=annotated)
+            if not jpeg:
+                time.sleep(0.05)
+                continue
+            last_frame_id = frame_id
+            try:
+                handler.wfile.write(b"--" + boundary + b"\r\n")
+                handler.wfile.write(b"Content-Type: image/jpeg\r\n")
+                handler.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii"))
+                handler.wfile.write(jpeg)
+                handler.wfile.write(b"\r\n")
+                handler.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
+            time.sleep(0.03)
 
     def start(self) -> None:
         if self._server is not None:
@@ -1792,41 +2615,95 @@ class _FacePreview:
         preview = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                try:
+                    path = self.path.split("?", 1)[0]
+                    if preview._dashboard.handles(path):
+                        preview._dashboard.handle(self)
+                        return
+                    if path != "/vision_frame":
+                        self.send_error(404)
+                        return
+                    length = int(self.headers.get("Content-Length", "0") or 0)
+                    if length > 0:
+                        self.rfile.read(min(length, 2_000_000))
+                    self.send_response(204)
+                    self.end_headers()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+                except Exception:
+                    try:
+                        self.send_error(500)
+                    except Exception:
+                        return
+
             def do_GET(self) -> None:
                 try:
-                    if self.path.startswith("/frame.jpg"):
+                    path = self.path.split("?", 1)[0]
+                    if preview._dashboard.handles(path):
+                        preview._dashboard.handle(self)
+                        return
+                    if path == "/overlay.json":
                         with preview._lock:
-                            payload = preview._jpeg
+                            payload = preview._overlay_json
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if path in ("/raw.jpg", "/raw.jpeg"):
+                        payload = preview._encode_latest(annotated=False)
                         if not payload:
                             self.send_error(503)
                             return
                         self.send_response(200)
                         self.send_header("Content-Type", "image/jpeg")
-                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
                         self.wfile.write(payload)
                         return
-                    page = (
-                        b"<!doctype html><title>Reachy faces</title>"
-                        b"<body style='margin:0;background:#111;color:#eee;font-family:sans-serif'>"
-                        b"<p style='padding:8px'>Reachy Mini camera via WebRTC (robot IP). "
-                        b"Boxes update with YOLO; names appear after recognition / "
-                        b"&quot;my name is&hellip;&quot;.</p>"
-                        b"<img id='view' style='max-width:100%'>"
-                        b"<script>const img=document.getElementById('view');"
-                        # Poll after each load finishes so the browser does not cancel in-flight JPEGs
-                        # (those cancellations were logged as BrokenPipeError, not a camera failure).
-                        b"function refresh(){img.onload=img.onerror=()=>setTimeout(refresh,150);"
-                        b"img.src='/frame.jpg?t='+Date.now()}refresh();</script></body>"
-                    )
+                    if path in ("/annotated.jpg", "/annotated.jpeg", "/frame.jpg"):
+                        payload = preview._encode_latest(annotated=True)
+                        if not payload:
+                            self.send_error(503)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    if path == "/raw.mjpg":
+                        preview._write_mjpeg(self, annotated=False)
+                        return
+                    if path in ("/annotated.mjpg", "/stream.mjpg"):
+                        preview._write_mjpeg(self, annotated=True)
+                        return
+                    if path == "/static/gstwebrtc-api.esm.js":
+                        script = _PREVIEW_STATIC / "gstwebrtc-api.esm.js"
+                        if not script.is_file():
+                            self.send_error(404)
+                            return
+                        payload = script.read_bytes()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                        self.send_header("Cache-Control", "public, max-age=86400")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    page = preview._page_html()
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(page)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    # Browser navigated away or replaced the <img> request — expected.
                     return
 
             def log_message(self, format: str, *args: object) -> None:
@@ -1847,7 +2724,13 @@ class _FacePreview:
 
         self._server = PreviewServer(("127.0.0.1", 8765), Handler)
         threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
-        logger.info("Face preview at http://127.0.0.1:8765")
+        logger.info(
+            "Face preview at http://127.0.0.1:8765 — %s display + SDK get_frame CV (%s); "
+            "dashboard at /dashboard",
+            "H.264" if self._preview_mode == "h264" else "MJPEG",
+            self._camera_host,
+        )
+
 
 
 def _crop_face(frame: _Frame, box: tuple[int, int, int, int]) -> np.ndarray | None:
