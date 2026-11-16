@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable
@@ -27,8 +28,8 @@ _JSON_HEADERS = {
 }
 
 
-def _dashboard_html() -> bytes:
-    return """<!doctype html>
+def _dashboard_html(*, camera_host: str) -> bytes:
+    html = """<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
@@ -52,8 +53,8 @@ def _dashboard_html() -> bytes:
   .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px; min-height:0; }
   .card h2 { margin:0 0 8px; font-size:13px; color:var(--muted); font-weight:600; letter-spacing:.02em; text-transform:uppercase; }
   .stage { position:relative; background:#000; border-radius:8px; overflow:hidden; aspect-ratio:16/9; }
-  .stage img, .stage canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; background:transparent; }
-  .stage img { background:#000; }
+  .stage video, .stage canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; background:transparent; }
+  .stage video { background:#000; }
   .stage canvas { pointer-events:none; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
@@ -86,27 +87,23 @@ def _dashboard_html() -> bytes:
   <button type="button" class="btn" id="logout" hidden>Log out</button>
 </header>
 
-<main id="login" class="active">
+<main id="login">
   <div class="card">
-    <h2>Local session</h2>
-    <p>Dashboard APIs are localhost-only and require the session token printed at app start
-      (<code>REACHY_MINI_DASHBOARD_TOKEN</code> or the generated token in logs).</p>
-    <form id="login-form">
-      <input type="password" id="token" placeholder="Dashboard token" autocomplete="current-password"/>
-      <button class="btn" type="submit">Unlock</button>
-    </form>
+    <h2>Opening local dashboard…</h2>
+    <p class="note">This page is localhost-only. No password — a session cookie is set automatically.</p>
     <p id="login-error" class="status bad"></p>
   </div>
 </main>
 
-<main id="live">
+<main id="live" class="active">
   <div class="card">
-    <h2>CV snapshot (SDK get_frame)</h2>
+    <h2>Live camera (native H.264)</h2>
     <div class="stage">
-      <img id="cam" alt="Reachy camera" src="/raw.jpg"/>
+      <video id="cam" autoplay playsinline muted disablepictureinpicture></video>
       <canvas id="cam-overlay"></canvas>
     </div>
-    <p class="note">Dashboard uses low-rate SDK stills + <code>/overlay.json</code> so it does not open a continuous MJPEG stream. Smooth live video is the H.264 preview at <a href="/" style="color:var(--accent)">/</a>. YOLO/identity still use the single <code>get_frame()</code> loop.</p>
+    <p class="note" id="stream-status">Connecting WebRTC…</p>
+    <p class="note">Smooth robot H.264 in the browser — YOLO/DeepFace boxes from <code>/overlay.json</code>. Keep only one H.264 tab open (close <a href="/" style="color:var(--accent)">/</a> if this page is live). No SDK <code>get_frame</code> stills.</p>
   </div>
   <div class="card">
     <h2>Tracks &amp; attention</h2>
@@ -167,9 +164,7 @@ document.querySelectorAll("nav button").forEach(btn => btn.addEventListener("cli
   if (btn.dataset.view === "profiles") loadProfiles();
 }));
 
-document.getElementById("login-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const token = document.getElementById("token").value;
+async function unlockWithToken(token) {
   const res = await fetch("/api/session/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -178,14 +173,34 @@ document.getElementById("login-form").addEventListener("submit", async (ev) => {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     document.getElementById("login-error").textContent = data.error || "Login failed";
-    return;
+    return false;
   }
   unlocked = true;
   document.getElementById("logout").hidden = false;
   document.getElementById("login-error").textContent = "";
   show("live");
   tick();
-});
+  return true;
+}
+
+// Localhost: open a session with no password (optional ?token= still works).
+(async () => {
+  const q = new URLSearchParams(location.search).get("token");
+  if (q) {
+    if (await unlockWithToken(q)) return;
+  }
+  const res = await fetch("/api/session/open", { method: "POST" });
+  if (res.ok) {
+    unlocked = true;
+    document.getElementById("logout").hidden = false;
+    show("live");
+    tick();
+    return;
+  }
+  const data = await res.json().catch(() => ({}));
+  document.getElementById("login-error").textContent = data.error || "Could not open local session";
+  show("login");
+})();
 
 document.getElementById("enroll-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
@@ -245,8 +260,8 @@ function drawCamOverlay(data) {
   const h = Math.max(1, Math.round(r.height));
   if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const srcW = Number(data.width) || img.naturalWidth || 1280;
-  const srcH = Number(data.height) || img.naturalHeight || 720;
+  const srcW = Number(data.width) || img.videoWidth || img.naturalWidth || 1280;
+  const srcH = Number(data.height) || img.videoHeight || img.naturalHeight || 720;
   const { ox, oy, drawW, drawH } = fitMetrics(srcW, srcH, canvas.width, canvas.height);
   const sx = drawW / srcW;
   const sy = drawH / srcH;
@@ -259,7 +274,9 @@ function drawCamOverlay(data) {
     ctx.strokeStyle = color;
     ctx.lineWidth = t.gaze ? 3 : 2;
     ctx.strokeRect(ox + x * sx, oy + yy * sy, bw * sx, bh * sy);
-    const label = (t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id;
+    const name = t.name || "?";
+    const mark = t.markers ? "[" + t.markers + "] " : "";
+    const label = mark + (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
     ctx.fillStyle = color;
     ctx.fillText(label, ox + x * sx, Math.max(14, oy + yy * sy - 6));
   }
@@ -285,8 +302,6 @@ async function tick() {
     renderTracks(tracks);
     renderEvents(events.events || []);
     if (overlayRes.ok) drawCamOverlay(await overlayRes.json());
-    const camImg = document.getElementById("cam");
-    if (camImg) camImg.src = "/raw.jpg?t=" + Date.now();
     const cam = (tracks.camera || diag.camera || {});
     const health = document.getElementById("health");
     health.textContent = `camera=${cam.status || "?"} faces=${cam.visible_faces ?? 0} frame=${cam.frame_id ?? 0}`;
@@ -385,8 +400,97 @@ fetch("/api/diagnostics", { cache: "no-store" }).then(async res => {
   if (res.ok) { unlocked = true; document.getElementById("logout").hidden = false; show("live"); tick(); }
 }).catch(() => {});
 </script>
+<script type="module">
+
+// Native H.264 — same path as / preview. No JPEG stills / get_frame conversion.
+import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
+const CAMERA_HOST = __REACHY_CAMERA_HOST__;
+(function startH264() {
+  const video = document.getElementById("cam");
+  const note = document.getElementById("stream-status");
+  if (!video) return;
+  const setNote = (t, ok=true) => { if (note) { note.textContent = t; note.className = "note" + (ok ? "" : " status bad"); } };
+  let session = null;
+  let visionBusy = false;
+  let lastVisionPost = 0;
+  let visionPumpStarted = false;
+  const grabCanvas = document.createElement("canvas");
+  function tuneLowLatency(sess) {
+    try {
+      const pc = sess?.peerConnection || sess?._peerConnection;
+      if (!pc) return;
+      for (const r of pc.getReceivers()) {
+        if (r.track?.kind === "video" && "jitterBufferTarget" in r) r.jitterBufferTarget = 0;
+      }
+    } catch (_) {}
+  }
+  async function postVisionFrame() {
+    if (visionBusy || !video.videoWidth || video.readyState < 2) return;
+    const now = performance.now();
+    if (now - lastVisionPost < 200) return;
+    visionBusy = true;
+    lastVisionPost = now;
+    try {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (grabCanvas.width !== w || grabCanvas.height !== h) { grabCanvas.width = w; grabCanvas.height = h; }
+      grabCanvas.getContext("2d", { willReadFrequently: true }).drawImage(video, 0, 0, w, h);
+      const blob = await new Promise((resolve) => grabCanvas.toBlob(resolve, "image/jpeg", 0.6));
+      if (!blob) return;
+      await fetch("/vision_frame", { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: blob, cache: "no-store" });
+    } catch (_) {
+    } finally { visionBusy = false; }
+  }
+  function startVisionPump() {
+    if (visionPumpStarted) return;
+    visionPumpStarted = true;
+    setInterval(() => { postVisionFrame(); }, 200);
+  }
+  function attachProducer(api, producer) {
+    if (session) return;
+    setNote("negotiating camera…");
+    session = api.createConsumerSessionWithOfferOptions(producer.id, {
+      offerToReceiveAudio: false,
+      offerToReceiveVideo: true,
+    });
+    session.addEventListener("error", (ev) => setNote("WebRTC error: " + (ev.message || ev.type), false));
+    session.addEventListener("closed", () => {
+      session = null; video.srcObject = null; setNote("stream closed — reconnecting…", false);
+      setTimeout(() => { for (const p of api.getAvailableProducers()) attachProducer(api, p); }, 500);
+    });
+    session.addEventListener("streamsChanged", () => {
+      const streams = session.streams;
+      if (!streams.length) return;
+      const vtracks = streams[0].getVideoTracks();
+      for (const t of vtracks) { try { t.contentHint = "motion"; } catch (_) {} }
+      video.srcObject = new MediaStream(vtracks);
+      tuneLowLatency(session);
+      video.play().catch(() => {});
+      setNote("H.264 live (" + (video.videoWidth || "?") + "x" + (video.videoHeight || "?") + ") · CV @5Hz — close other preview tabs");
+      startVisionPump();
+    });
+    session.connect();
+  }
+  const api = new GstWebRTCAPI({
+    signalingServerUrl: "ws://" + CAMERA_HOST + ":8443",
+    meta: { name: "reachy-dashboard" },
+    webrtcConfig: { iceTransportPolicy: "all", bundlePolicy: "max-bundle" },
+  });
+  api.registerConnectionListener({
+    connected(id) { setNote("signaling ok — waiting for robot camera…"); },
+    disconnected() { setNote("signaling disconnected", false); session = null; },
+  });
+  api.registerPeerListener({ producerAdded(producer) { attachProducer(api, producer); } });
+  for (const producer of api.getAvailableProducers()) attachProducer(api, producer);
+})();
+
+</script>
 </body></html>
-""".encode("utf-8")
+"""
+    return (
+        html.replace("__REACHY_CAMERA_HOST__", json.dumps(camera_host))
+        .encode("utf-8")
+    )
+
 
 
 class DashboardRouter:
@@ -397,9 +501,12 @@ class DashboardRouter:
         *,
         identity_store_provider: Callable[[], Any] | None = None,
         people_provider: Callable[[], Any] | None = None,
+        camera_host: str | None = None,
     ) -> None:
         self._identity_store_provider = identity_store_provider
         self._people_provider = people_provider
+        host = (camera_host or os.environ.get("REACHY_MINI_CAMERA_HOST", "") or "192.168.1.141").strip()
+        self._camera_host = host or "192.168.1.141"
 
     def handles(self, path: str) -> bool:
         return path == "/dashboard" or path.startswith("/api/")
@@ -417,6 +524,9 @@ class DashboardRouter:
         if method == "POST" and path == "/api/session/login":
             self._login(handler)
             return
+        if method == "POST" and path == "/api/session/open":
+            self._open_local_session(handler)
+            return
         if method == "POST" and path == "/api/session/logout":
             self._logout(handler)
             return
@@ -430,7 +540,17 @@ class DashboardRouter:
             handler.send_error(405)
             return
         if path == "/dashboard":
-            self._html(handler, _dashboard_html())
+            # Auto-issue a localhost session cookie so /dashboard needs no password.
+            session = self._session(handler)
+            obs = get_observatory()
+            set_cookie = None
+            if not obs.authorized(session):
+                set_cookie = obs.open_session()
+            self._html(
+                handler,
+                _dashboard_html(camera_host=self._camera_host),
+                session_cookie=set_cookie,
+            )
             return
         if path == "/api/session/status":
             obs = get_observatory()
@@ -533,6 +653,25 @@ class DashboardRouter:
         host = (handler.headers.get("Host") or "").split(":")[0].strip().lower()
         return host in {"127.0.0.1", "localhost"}
 
+    def _set_session_cookie(self, handler: BaseHTTPRequestHandler, session: str) -> None:
+        handler.send_header(
+            "Set-Cookie",
+            f"{_SESSION_COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
+        )
+
+    def _open_local_session(self, handler: BaseHTTPRequestHandler) -> None:
+        """Passwordless unlock for localhost (already gated by _localhost_ok / _host_ok)."""
+        session = get_observatory().open_session()
+        body = b'{"ok":true,"mode":"localhost_open"}'
+        handler.send_response(200)
+        handler.send_header("Content-Type", "application/json")
+        self._set_session_cookie(handler, session)
+        for key, value in _JSON_HEADERS.items():
+            handler.send_header(key, value)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
     def _login(self, handler: BaseHTTPRequestHandler) -> None:
         length = int(handler.headers.get("Content-Length", "0") or 0)
         raw = handler.rfile.read(min(length, 4096)) if length > 0 else b"{}"
@@ -549,10 +688,7 @@ class DashboardRouter:
         body = json.dumps({"ok": True}).encode("utf-8")
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
-        handler.send_header(
-            "Set-Cookie",
-            f"{_SESSION_COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
-        )
+        self._set_session_cookie(handler, session)
         for key, value in _JSON_HEADERS.items():
             handler.send_header(key, value)
         handler.send_header("Content-Length", str(len(body)))
@@ -584,9 +720,17 @@ class DashboardRouter:
         handler.end_headers()
         handler.wfile.write(body)
 
-    def _html(self, handler: BaseHTTPRequestHandler, body: bytes) -> None:
+    def _html(
+        self,
+        handler: BaseHTTPRequestHandler,
+        body: bytes,
+        *,
+        session_cookie: str | None = None,
+    ) -> None:
         handler.send_response(200)
         handler.send_header("Content-Type", "text/html; charset=utf-8")
+        if session_cookie:
+            self._set_session_cookie(handler, session_cookie)
         for key, value in _JSON_HEADERS.items():
             handler.send_header(key, value)
         handler.send_header("Content-Length", str(len(body)))

@@ -121,6 +121,10 @@ class IdentityObservatory:
         """Validate the bootstrap token; return a session id or None."""
         if not token or not secrets.compare_digest(token, self._session_token):
             return None
+        return self.open_session()
+
+    def open_session(self) -> str:
+        """Create a session cookie value (localhost dashboard uses this with no password)."""
         session = secrets.token_urlsafe(24)
         with self._lock:
             self._sessions.add(session)

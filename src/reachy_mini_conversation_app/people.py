@@ -26,7 +26,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.memory import MemoryFact, ForgetMemoryResult
-from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdentityStore
+from reachy_mini_conversation_app.identity import (
+    IdentityManager,
+    IdentityStoreError,
+    LocalIdentityStore,
+    RecognitionThresholds,
+)
+from reachy_mini_conversation_app.identity.confirmation import ConfirmationOutcome
+from reachy_mini_conversation_app.identity.learning import ContinualLearningGate
 from reachy_mini_conversation_app.face_embeddings import (
     FACE_FAIL_VOTES,
     FACE_KEEP_LABEL_FLOOR,
@@ -36,6 +43,8 @@ from reachy_mini_conversation_app.face_embeddings import (
     FACE_REINFORCE_INTERVAL,
     FACE_REINFORCE_THRESHOLD,
     FACE_SIMILARITY_THRESHOLD,
+    FACE_STRONG_THRESHOLD,
+    face_auto_confirm_enabled,
     face_identity_enabled,
     face_reinforce_enabled,
     warm_face_models,
@@ -76,8 +85,12 @@ _CENTER_FILTER_TAU = 0.08
 _COAST_MISS_SECONDS = 1.4
 # Preview keeps the last box this long so slow YOLO does not flash on/off.
 _PREVIEW_BOX_HOLD_SECONDS = 2.5
-# SDK get_frame rate for CV / head aim. Primary UI preview uses native H.264 separately.
+# SDK get_frame fallback rate. When the H.264 page POSTs /vision_frame, CV uses those
+# frames instead and this loop mostly idles (avoids a second competing get_frame poller).
 _CAMERA_PERIOD = 1.0 / 20.0
+_CAMERA_PERIOD_BROWSER_FED = 1.0 / 4.0
+# Prefer browser-fed frames this fresh before falling back to SDK get_frame().
+_BROWSER_VISION_FRESH_S = 0.45
 _YOLO_IDLE_WAIT = 0.005
 # Wireless WebRTC appsink often goes quiet for many seconds; renegotiate before the UI freezes.
 # Soft NULL→PLAYING does not revive a dead ICE session — go straight to hard reconnect.
@@ -176,7 +189,7 @@ class _TrackingSink(Protocol):
 
 @dataclass
 class PersonTrack:
-    """One anonymous face track."""
+    """One anonymous face track (physical continuity only — names live in IdentityManager)."""
 
     id: int
     bounding_box: tuple[int, int, int, int]
@@ -194,6 +207,8 @@ class PersonTrack:
     identity_similarity: float | None = None
     identity_seen_at: float = 0.0
     appearance_generation: int = 0
+    # Constant-velocity estimate (px/s) for association prediction.
+    velocity: tuple[float, float] = (0.0, 0.0)
 
 
 class PeopleGaze:
@@ -236,6 +251,27 @@ class PeopleGaze:
         self._identity_store = LocalIdentityStore(instance_path) if instance_path is not None else None
         self._face_identity = face_identity_enabled()
         self._face_reinforce = face_reinforce_enabled()
+        self._face_auto_confirm = face_auto_confirm_enabled()
+        # Central identity authority — workers emit evidence; manager assigns.
+        self._identity = IdentityManager(
+            thresholds=RecognitionThresholds(
+                candidate=FACE_SIMILARITY_THRESHOLD,
+                strong=FACE_STRONG_THRESHOLD,
+                learning=FACE_REINFORCE_THRESHOLD,
+                margin=FACE_MATCH_MARGIN,
+                required_votes=FACE_MATCH_VOTES,
+                keep_alive=FACE_KEEP_LABEL_FLOOR,
+            )
+        )
+        self._learning_gate = (
+            ContinualLearningGate(
+                self._identity_store.database_path,
+                enabled=self._face_reinforce,
+                thresholds=self._identity.thresholds,
+            )
+            if self._identity_store is not None
+            else None
+        )
         if self._identity_store is not None:
             if self._face_identity:
                 logger.info(
@@ -389,22 +425,6 @@ class PeopleGaze:
             return next((track for track in visible if (track.id, track.appearance_generation) == scene), None)
         if len(visible) == 1:
             return visible[0]
-        return None
-
-    @staticmethod
-    def _dominant_face(visible: list[PersonTrack]) -> PersonTrack | None:
-        """Return the clear primary face when sound direction is unavailable (wireless)."""
-        if not visible:
-            return None
-        if len(visible) == 1:
-            return visible[0]
-        ranked = sorted(visible, key=lambda track: track.bounding_box[2] * track.bounding_box[3], reverse=True)
-        largest, second = ranked[0], ranked[1]
-        largest_area = max(1, largest.bounding_box[2] * largest.bounding_box[3])
-        second_area = max(0, second.bounding_box[2] * second.bounding_box[3])
-        # Ignore small false-positive boxes so a real speaker can still self-introduce.
-        if second_area * 2.5 <= largest_area:
-            return largest
         return None
 
     def memory_owner(self) -> str | None:
@@ -623,12 +643,13 @@ class PeopleGaze:
                         if track.visible and time.monotonic() - track.last_seen < 0.5
                     ]
                     track = self._speaker_track_locked(time.monotonic())
-                    if track is None:
-                        # Wireless builds often lack ReSpeaker DoA; still allow intro on one dominant face.
-                        track = self._dominant_face(visible)
+                    if track is None and len(visible) == 1:
+                        # Sole visible face is acceptable; multi-face without attribution is not.
+                        track = visible[0]
                     if track is None:
                         logger.warning(
-                            "Self-introduction %r ignored: need one clear face (visible=%s, directions=%s)",
+                            "Self-introduction %r ignored: need reliable speaker attribution "
+                            "(visible=%s, directions=%s). Dominant-face enrollment fallback removed.",
                             name,
                             len(visible),
                             len(self._speech_directions),
@@ -649,26 +670,48 @@ class PeopleGaze:
                                 crop = candidate_crop.copy()
                                 self._identity_error = "Face profile save is pending; do not claim it is saved yet."
                                 provisional = track.identity_name is None
+                                blocked = False
                                 if provisional:
-                                    track.identity_name = name
-                                    track.identity_seen_at = time.monotonic()
-                                logger.info(
-                                    "[Vision] Person %s introducing as %s (provisional=%s)",
-                                    track.id,
-                                    name,
-                                    provisional,
-                                )
-                                self._enrollment_future = self._face_executor.submit(
-                                    self._enroll_introduction,
-                                    self._introduction,
-                                    crop,
-                                    text,
-                                    # Same-scene crop from speech start: reject if another face replaced them.
-                                    self._speech_face_crop
-                                    if self._speech_scene_captured and self._speech_person == scene
-                                    else None,
-                                    provisional,
-                                )
+                                    owner = self._identity_owner_locked(name=name)
+                                    if owner is not None and owner.id != track.id:
+                                        blocked = True
+                                        logger.info(
+                                            "[Vision] Person %s intro as %s blocked — held by Person %s",
+                                            track.id,
+                                            name,
+                                            owner.id,
+                                        )
+                                        get_observatory().emit(
+                                            "identity_conflict",
+                                            "intro_exclusivity_reject",
+                                            track_id=track.id,
+                                            display_name=name,
+                                            detail={"held_by_track": owner.id},
+                                        )
+                                        self._identity_error = (
+                                            f"{name!r} is already confirmed on another visible person."
+                                        )
+                                    else:
+                                        track.identity_name = name
+                                        track.identity_seen_at = time.monotonic()
+                                if not blocked:
+                                    logger.info(
+                                        "[Vision] Person %s introducing as %s (provisional=%s)",
+                                        track.id,
+                                        name,
+                                        provisional,
+                                    )
+                                    self._enrollment_future = self._face_executor.submit(
+                                        self._enroll_introduction,
+                                        self._introduction,
+                                        crop,
+                                        text,
+                                        # Same-scene crop from speech start: reject if another face replaced them.
+                                        self._speech_face_crop
+                                        if self._speech_scene_captured and self._speech_person == scene
+                                        else None,
+                                        provisional,
+                                    )
                             else:
                                 logger.warning(
                                     "Self-introduction %r ignored: no face crop for person %s",
@@ -847,15 +890,23 @@ class PeopleGaze:
         if len(visible) != 1 or face_crop is None or face_age > 2.0:
             raise IdentityStoreError("Enrollment requires exactly one clearly visible face in front of the camera.")
 
-        self._identity_store.enroll(name, face_crop, voice_embedding)
+        clean = name.strip()
+        self._identity_store.enroll(clean, face_crop, voice_embedding)
+        profile_id = self._identity_store.profile_id(clean)
         with self._lock:
-            for track in self._tracks:
-                if track.id == visible[0].id:
-                    track.identity_name = name.strip()
-                    track.identity_seen_at = time.monotonic()
-            self._voice_name = name.strip()
-        logger.info("Saved local face and voice profile for %s", name.strip())
-        return name.strip()
+            target = next((track for track in self._tracks if track.id == visible[0].id), None)
+            if target is not None:
+                self._claim_identity_locked(
+                    target,
+                    name=clean,
+                    profile_id=profile_id,
+                    similarity=None,
+                    votes=FACE_MATCH_VOTES,
+                    reason="consent_enroll",
+                )
+            self._voice_name = clean
+        logger.info("Saved local face and voice profile for %s", clean)
+        return clean
 
     def name_track(self, track_id: int, name: str) -> dict[str, Any]:
         """Explicitly enroll one visible track from the localhost dashboard."""
@@ -888,15 +939,28 @@ class PeopleGaze:
             crop = crop.copy()
             person = track.id
             generation = track.appearance_generation
+        with self._lock:
+            owner = self._identity_owner_locked(name=clean)
+            if owner is not None and owner.id != person:
+                raise IdentityStoreError(
+                    f"{clean!r} is already confirmed on visible track {owner.id}; "
+                    "release or correct that track before assigning another."
+                )
         self._identity_store.enroll(clean, crop)
         profile_id = self._identity_store.profile_id(clean)
         with self._lock:
             named = next((item for item in self._tracks if item.id == person), None)
             if named is not None:
-                named.identity_name = clean
-                named.identity_id = profile_id
+                self._claim_identity_locked(
+                    named,
+                    name=clean,
+                    profile_id=profile_id,
+                    similarity=None,
+                    votes=FACE_MATCH_VOTES,
+                    reason="dashboard_explicit_name",
+                )
                 named.identity_seen_at = time.monotonic()
-            self._face_votes[person] = (clean, 2)
+            self._face_votes[person] = (clean, FACE_MATCH_VOTES)
             self._speech_attendees[(person, generation)] = clean
             self._identity_error = None
         get_observatory().emit(
@@ -905,7 +969,7 @@ class PeopleGaze:
             track_id=person,
             profile_id=profile_id,
             display_name=clean,
-            detail={"source": "dashboard", "track_id": person},
+            detail={"source": "dashboard", "track_id": person, "exclusive": True},
         )
         logger.info("Dashboard enrolled track %s as %s (profile_id=%s)", person, clean, profile_id)
         return {"track_id": person, "display_name": clean, "profile_id": profile_id}
@@ -928,12 +992,134 @@ class PeopleGaze:
                     self._turn_owner = None
                 for track in self._tracks:
                     if track.identity_name and track.identity_name.casefold() == name.strip().casefold():
+                        self._identity.invalidate_track(track.id, reason="forget_guest", bump_generation=False)
                         track.identity_name = None
                         track.identity_id = None
                         track.identity_similarity = None
                 if self._voice_name and self._voice_name.casefold() == name.strip().casefold():
                     self._voice_name = None
         return removed
+
+    def identity_snapshots(self) -> list[dict[str, Any]]:
+        """Immutable identity views for dashboard consumers (no assignment side effects)."""
+        return [
+            {
+                "track_id": s.track_id,
+                "appearance_generation": s.appearance_generation,
+                "state": s.state.value,
+                "candidate_name": s.candidate_name,
+                "candidate_profile_id": s.candidate_profile_id,
+                "confirmed_name": s.confirmed_name,
+                "confirmed_profile_id": s.confirmed_profile_id,
+                "best_similarity": s.best_similarity,
+                "second_similarity": s.second_similarity,
+                "margin": s.margin,
+                "votes": s.votes,
+                "confirmation_source": s.confirmation_source,
+                "reserved_by_track": s.reserved_by_track,
+                "continuity_ok": s.continuity_ok,
+            }
+            for s in self._identity.snapshots()
+        ]
+
+    def poll_identity_prompt(self) -> dict[str, Any] | None:
+        """Next conversational confirmation / name-ask prompt (one person at a time)."""
+        req = self._identity.confirmations.poll_active()
+        if req is None:
+            return None
+        return {
+            "track_id": req.track_id,
+            "appearance_generation": req.appearance_generation,
+            "candidate_name": req.candidate_name or None,
+            "candidate_profile_id": req.candidate_profile_id
+            if req.candidate_profile_id >= 0
+            else None,
+            "similarity": req.similarity,
+            "prompt": req.prompt,
+        }
+
+    def answer_identity_prompt(
+        self,
+        *,
+        yes: bool | None = None,
+        clarify: bool = False,
+        spoken_name: str | None = None,
+        speaker_attribution_reliable: bool = False,
+    ) -> dict[str, Any] | None:
+        """Apply yes/no/clarify to the active confirmation prompt."""
+        if clarify:
+            outcome = ConfirmationOutcome.CLARIFY
+        elif yes is True:
+            outcome = ConfirmationOutcome.YES
+        elif yes is False:
+            outcome = ConfirmationOutcome.NO
+        else:
+            return None
+        result = self._identity.confirmations.complete_active(outcome)
+        if result is None:
+            return None
+        # Attach spoken name for unknown-name asks when attribution is reliable.
+        from dataclasses import replace as _dc_replace
+
+        if spoken_name:
+            result = _dc_replace(
+                result,
+                spoken_name=spoken_name,
+                speaker_attribution_reliable=speaker_attribution_reliable,
+            )
+        with self._lock:
+            snap = self._identity.confirm(
+                result,
+                speaker_attribution_reliable=speaker_attribution_reliable,
+            )
+            if snap is not None and snap.confirmed_name is not None:
+                track = next((t for t in self._tracks if t.id == snap.track_id), None)
+                if track is not None:
+                    track.identity_name = snap.confirmed_name
+                    track.identity_id = snap.confirmed_profile_id
+                    track.identity_similarity = snap.best_similarity
+                    track.identity_seen_at = time.monotonic()
+            return None if snap is None else {
+                "track_id": snap.track_id,
+                "state": snap.state.value,
+                "confirmed_name": snap.confirmed_name,
+            }
+
+    def audit_face_gallery(self, *, quarantine_suspicious: bool = False) -> dict[str, Any]:
+        """Read-only gallery audit; optionally quarantine outliers (never deletes)."""
+        if self._identity_store is None:
+            raise IdentityStoreError("No identity store configured.")
+        from reachy_mini_conversation_app.identity.gallery import FaceGallery
+
+        gallery = FaceGallery(self._identity_store.database_path)
+        report = gallery.audit()
+        quarantined: list[int] = []
+        if quarantine_suspicious:
+            quarantined = gallery.quarantine_suspicious(dry_run=False)
+        return {
+            "database_path": report.database_path,
+            "profiles": report.profiles,
+            "suspicious_vector_ids": report.suspicious_vector_ids,
+            "quarantined_now": quarantined,
+            "cross_profile_max": report.cross_profile_max,
+            "provenance_note": report.provenance_note,
+            "templates": [
+                {
+                    "vector_id": t.vector_id,
+                    "profile_id": t.profile_id,
+                    "profile_name": t.profile_name,
+                    "trusted": t.trusted,
+                    "quarantined": t.quarantined,
+                    "source": t.source,
+                    "mean_sib": t.mean_similarity_to_siblings,
+                    "min_sib": t.min_similarity_to_siblings,
+                    "suspicious": t.suspicious,
+                    "note": t.note,
+                }
+                for t in report.templates
+            ],
+            "generated_at_ms": report.generated_at_ms,
+        }
 
     def set_responding(self, responding: bool) -> None:
         """Enable slow group gaze while speaking, yielding to incoming speech."""
@@ -1000,10 +1186,13 @@ class PeopleGaze:
                 if now - track.last_seen >= _COAST_MISS_SECONDS:
                     self._mark_missed(track, now)
             return
+        # Global greedy assignment on a scored bipartite graph (Hungarian-equivalent
+        # for unique 1:1 matching when sorted by score). Motion-predicted centers
+        # reduce gradual swap errors vs pure IoU on current box.
         pairs: list[tuple[float, int, int]] = []
         for track_index, track in enumerate(active):
             for detection_index, (box, _confidence) in enumerate(detections):
-                score = _match_score(track, box, loose=track.state != "visible")
+                score = _match_score(track, box, now=now, loose=track.state != "visible")
                 if score is None:
                     continue
                 # Prefer still-active tracks over recently-left ones when scores are close.
@@ -1072,6 +1261,35 @@ class PeopleGaze:
     ) -> None:
         was_lost = track.state in {"lost", "left"} or now - track.last_seen >= 1.0
         center = _center(box)
+        # Large center jumps while "visible" usually mean a track swap (people crossed).
+        # Compare against the previous center before overwriting it.
+        if not was_lost and track.visible:
+            dx = float(center[0] - track.raw_center[0])
+            dy = float(center[1] - track.raw_center[1])
+            jump = (dx * dx + dy * dy) ** 0.5
+            box_diag = max(1.0, float((box[2] ** 2 + box[3] ** 2) ** 0.5))
+            if jump > 0.55 * box_diag:
+                track.identity_name = None
+                track.identity_id = None
+                track.identity_similarity = None
+                track.appearance_generation += 1
+                self._face_votes.pop(track.id, None)
+                self._face_fail_votes.pop(track.id, None)
+                self._identity.invalidate_track(
+                    track.id, reason="track_jump", bump_generation=False
+                )
+                self._identity.ensure_track(track.id, track.appearance_generation)
+                get_observatory().emit(
+                    "identity_conflict",
+                    "track_jump_cleared_identity",
+                    track_id=track.id,
+                    detail={"jump_px": round(jump, 1), "box_diag": round(box_diag, 1)},
+                )
+        dt = max(1e-3, now - track.last_seen)
+        vx = (center[0] - track.raw_center[0]) / dt
+        vy = (center[1] - track.raw_center[1]) / dt
+        # EMA velocity for motion prediction during association.
+        track.velocity = (0.7 * track.velocity[0] + 0.3 * vx, 0.7 * track.velocity[1] + 0.3 * vy)
         track.bounding_box = box
         track.raw_center = center
         alpha = 1.0 - np.exp(-max(0.0, now - track.last_seen) / _CENTER_FILTER_TAU)
@@ -1089,9 +1307,19 @@ class PeopleGaze:
                 track.identity_similarity = None
                 track.appearance_generation += 1
                 self._face_votes.pop(track.id, None)
+                self._identity.invalidate_track(track.id, reason="long_gap", bump_generation=False)
+                self._identity.ensure_track(track.id, track.appearance_generation)
             elif returned_from_left:
-                # Same anonymous Person id, but a new visit: break in-flight enrollments.
+                # New visit: clear sticky names and require confirmation again.
+                track.identity_name = None
+                track.identity_id = None
+                track.identity_similarity = None
                 track.appearance_generation += 1
+                self._face_votes.pop(track.id, None)
+                self._identity.invalidate_track(
+                    track.id, reason="returned_from_left", bump_generation=False
+                )
+                self._identity.ensure_track(track.id, track.appearance_generation)
         track.confidence = confidence
         track.last_seen = now
         track.missed_frames = 0
@@ -1107,6 +1335,7 @@ class PeopleGaze:
             if track.state != "left":
                 logger.info("[Vision] Person %s left", track.id)
                 get_observatory().emit("track_left", "left_after_timeout", track_id=track.id)
+                self._identity.mark_temporarily_lost(track.id)
             track.state = "left"
             return
         if track.state != "lost":
@@ -1235,7 +1464,12 @@ class PeopleGaze:
             except Exception:
                 logger.warning("Camera acquisition step failed", exc_info=True)
                 self._stop.wait(0.2)
-            self._stop.wait(max(0.0, _CAMERA_PERIOD - (time.monotonic() - started)))
+            period = (
+                _CAMERA_PERIOD_BROWSER_FED
+                if self._browser_vision_enabled() and self._browser_vision_fresh()
+                else _CAMERA_PERIOD
+            )
+            self._stop.wait(max(0.0, period - (time.monotonic() - started)))
 
     def _yolo_loop(self) -> None:
         """Single YOLO worker: claim latest pending frame, drop backlog while busy."""
@@ -1269,9 +1503,47 @@ class PeopleGaze:
         except Exception:
             logger.warning("DeepFace models are not ready", exc_info=True)
 
+    def _browser_vision_enabled(self) -> bool:
+        """H.264 preview feeds CV via /vision_frame (single smooth display path)."""
+        mode = os.environ.get("REACHY_MINI_VISION_SOURCE", "browser").strip().lower()
+        if mode in {"sdk", "get_frame", "webrtc_sdk"}:
+            return False
+        return getattr(self._preview, "_preview_mode", "h264") == "h264"
+
+    def _browser_vision_fresh(self, now: float | None = None) -> bool:
+        t = self._browser_vision_at
+        if t <= 0.0:
+            return False
+        return ((now if now is not None else time.monotonic()) - t) < _BROWSER_VISION_FRESH_S
+
     def _accept_browser_frame(self, image: NDArray[np.uint8]) -> None:
-        """Ignored for tracking — head aim must use SDK get_frame(), not browser stills."""
-        return
+        """Ingest a frame grabbed from the native H.264 preview for YOLO / head aim."""
+        if image is None or image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+            return
+        robot = self._robot
+        head_pose = None
+        if robot is not None:
+            try:
+                head = robot.get_current_head_pose()
+                head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
+            except Exception:
+                head_pose = None
+        captured_at = time.monotonic()
+        self._frame_id += 1
+        captured = CapturedFrame(
+            frame_id=self._frame_id,
+            captured_at=captured_at,
+            image=np.ascontiguousarray(image),
+            head_pose=head_pose,
+        )
+        with self._browser_frame_lock:
+            self._browser_frame = captured
+            self._browser_vision_at = captured_at
+        self._last_capture_ok_at = captured_at
+        self._camera_recover_attempts = 0
+        self._preview.set_vision_source("browser_h264")
+        self._frame_slot.publish(captured)
+        self._metrics.camera_frames += 1
 
     @staticmethod
     def _webrtc_signalling_host(media: Any) -> str:
@@ -1353,6 +1625,9 @@ class PeopleGaze:
         if gap < _CAMERA_GAP_RECOVER_SECONDS:
             return
         now = time.monotonic()
+        # Browser H.264 path is feeding CV — do not flap the SDK peer over get_frame gaps.
+        if self._browser_vision_enabled() and self._browser_vision_fresh(now):
+            return
         if self._camera_recover_blocked(now):
             return
         robot = self._robot
@@ -1406,8 +1681,18 @@ class PeopleGaze:
         if robot is None:
             return None
         now = time.monotonic()
-        # Always aim from the SDK camera path. Preview MJPEG reuses these frames;
-        # browser stills must not drive tracking (Person ID thrash / head wander).
+        # Prefer frames grabbed from the native H.264 page (same pixels the user sees).
+        if self._browser_vision_enabled() and self._browser_vision_fresh(now):
+            return None
+        # Browser H.264 path: do not call SDK get_frame while waiting for /vision_frame
+        # (calibration-only stub has no live frames and used to spam tracebacks).
+        media = getattr(robot, "media", None)
+        camera = getattr(media, "camera", None) if media is not None else None
+        if camera is None or getattr(camera, "calibration_only", False):
+            return None
+        if self._browser_vision_enabled():
+            # Vision source is browser; SDK fallback stays off unless explicitly configured.
+            return None
         try:
             frame = robot.media.get_frame()
         except Exception:
@@ -1452,6 +1737,7 @@ class PeopleGaze:
             image=image.copy(),
             head_pose=head_pose,
         )
+        self._preview.set_vision_source("sdk_get_frame")
         self._frame_slot.publish(captured)
         self._metrics.camera_frames += 1
         return captured
@@ -1539,13 +1825,25 @@ class PeopleGaze:
         arrivals = [track.id for track in visible if track.id not in previous_visible]
         if arrivals:
             self._attention.note_arrivals(arrivals, now)
-        if self._face_bearing is not None:
-            bearings = [
-                (track.id, self._face_bearing(round(track.raw_center[0]), round(track.raw_center[1])))
-                for track in visible
-            ]
-            with self._lock:
-                self._bearings, self._bearings_at = bearings, observed_at
+        if self._face_bearing is not None and visible:
+            bearings: list[tuple[int, float]] = []
+            for track in visible:
+                try:
+                    bearings.append(
+                        (
+                            track.id,
+                            self._face_bearing(
+                                round(track.raw_center[0]), round(track.raw_center[1])
+                            ),
+                        )
+                    )
+                except Exception:
+                    # Browser-only / no_media: look_at_image may lack a live camera peer.
+                    # Still publish overlays + motor aims; skip this track's bearing.
+                    logger.debug("face bearing unavailable for track %s", track.id, exc_info=True)
+            if bearings:
+                with self._lock:
+                    self._bearings, self._bearings_at = bearings, observed_at
         with self._lock:
             sound_speaker = self._attention.speaker if now - self._attention.speaker_at < 0.7 else None
             voice_speaker = (
@@ -1661,10 +1959,15 @@ class PeopleGaze:
                 (track.id, track.appearance_generation, _crop_face(frame, track.bounding_box)) for track in visible
             ]
             # ArcFace contends with WebRTC get_frame(); slow down when profiles are empty
-            # (anonymous re-ID only) or every face is already named.
-            named = all(track.identity_name for track in visible)
+            # (anonymous re-ID only) or every face is already *confirmed* in the manager.
+            confirmed = all(
+                (snap := self._identity.snapshot(track.id)) is not None
+                and snap.state.value == "CONFIRMED"
+                and snap.confirmed_name is not None
+                for track in visible
+            )
             has_profiles = bool(self._identity_store is not None and self._identity_store.has_face_profiles())
-            if named:
+            if confirmed:
                 interval = 2.5
             elif not has_profiles:
                 interval = max(FACE_RECOGNITION_INTERVAL, 1.2)
@@ -1687,6 +1990,136 @@ class PeopleGaze:
             self._frame_slot.release_yolo()
         self._publish_preview_from_latest()
 
+    def _identity_owner_locked(
+        self,
+        *,
+        name: str | None = None,
+        profile_id: int | None = None,
+    ) -> PersonTrack | None:
+        """Return the visible track that currently holds this confirmed identity, if any."""
+        if profile_id is not None:
+            owner_tid = self._identity.registry.owner(profile_id)
+            if owner_tid is not None:
+                for track in self._tracks:
+                    if track.visible and track.id == owner_tid:
+                        return track
+        name_key = name.casefold() if name else None
+        for track in self._tracks:
+            if not track.visible:
+                continue
+            if profile_id is not None and track.identity_id == profile_id:
+                return track
+            if (
+                name_key is not None
+                and track.identity_name is not None
+                and track.identity_name.casefold() == name_key
+            ):
+                return track
+        return None
+
+    def _apply_identity_snapshot_locked(self, track: PersonTrack) -> None:
+        """Mirror immutable manager snapshot onto the physical track (dashboard / overlay)."""
+        snap = self._identity.snapshot(track.id)
+        if snap is None:
+            return
+        track.identity_name = snap.confirmed_name
+        track.identity_id = snap.confirmed_profile_id
+        track.identity_similarity = snap.best_similarity
+        if snap.confirmed_name is not None:
+            track.identity_seen_at = time.monotonic()
+            self._face_votes[track.id] = (snap.confirmed_name, snap.votes)
+
+    def _claim_identity_locked(
+        self,
+        track: PersonTrack,
+        *,
+        name: str,
+        profile_id: int | None,
+        similarity: float | None,
+        votes: int,
+        reason: str,
+    ) -> bool:
+        """Assign a confirmed name via IdentityManager (sole authority)."""
+        self._identity.ensure_track(track.id, track.appearance_generation)
+        if profile_id is None:
+            return False
+        # Visible-track exclusivity (covers names set before registry sync).
+        owner = self._identity_owner_locked(name=name, profile_id=profile_id)
+        if owner is not None and owner.id != track.id:
+            get_observatory().emit(
+                "identity_conflict",
+                "exclusivity_reject",
+                track_id=track.id,
+                profile_id=profile_id,
+                display_name=name,
+                similarity=similarity,
+                votes=votes,
+                detail={"held_by_track": owner.id, "reason": reason},
+            )
+            logger.info(
+                "[Vision] Person %s blocked from %s — already held by Person %s",
+                track.id,
+                name,
+                owner.id,
+            )
+            previous, count = self._face_votes.get(track.id, (None, 0))
+            if previous is not None and previous.casefold() == name.casefold():
+                self._face_votes[track.id] = (None, 0)
+            return False
+        # Keep registry coherent with any track that already displays this profile.
+        if owner is not None and owner.identity_id is not None:
+            self._identity.registry.claim(owner.identity_id, owner.id)
+        snap = self._identity.assign_confirmed(
+            track.id,
+            appearance_generation=track.appearance_generation,
+            profile_id=profile_id,
+            name=name,
+            source=reason,
+        )
+        if snap is None or snap.confirmed_name is None:
+            owner_tid = self._identity.registry.owner(profile_id)
+            get_observatory().emit(
+                "identity_conflict",
+                "exclusivity_reject",
+                track_id=track.id,
+                profile_id=profile_id,
+                display_name=name,
+                similarity=similarity,
+                votes=votes,
+                detail={"held_by_track": owner_tid, "reason": reason},
+            )
+            logger.info(
+                "[Vision] Person %s blocked from %s — registry exclusive (owner=%s)",
+                track.id,
+                name,
+                owner_tid,
+            )
+            previous, count = self._face_votes.get(track.id, (None, 0))
+            if previous is not None and previous.casefold() == name.casefold():
+                self._face_votes[track.id] = (None, 0)
+            return False
+        if track.identity_name != name:
+            logger.info(
+                "[Vision] Person %s recognized as %s (sim=%s)",
+                track.id,
+                name,
+                f"{similarity:.2f}" if similarity is not None else "?",
+            )
+            get_observatory().emit(
+                "identity_confirmed",
+                reason,
+                track_id=track.id,
+                profile_id=profile_id,
+                display_name=name,
+                similarity=similarity,
+                votes=votes,
+                detail={"score_type": "cosine_heuristic", "exclusive": True, "via": "IdentityManager"},
+            )
+        track.identity_name = name
+        track.identity_id = profile_id
+        track.identity_similarity = similarity
+        return True
+
     def _recognize_faces(self, crops: list[tuple[int, int, NDArray[np.uint8] | None]]) -> None:
         store = self._identity_store
         if store is None or self._stop.is_set():
@@ -1698,7 +2131,9 @@ class PeopleGaze:
                 continue
             try:
                 embedding = store.embed_face(crop)
-                match = store.match_face(crop, embedding=embedding) if named_profiles else None
+                scores = (
+                    store.score_face_profiles(embedding=embedding) if named_profiles else []
+                )
             except IdentityStoreError as exc:
                 with self._lock:
                     self._identity_error = str(exc)
@@ -1708,6 +2143,7 @@ class PeopleGaze:
                     logger.warning("Face recognition unavailable: %s", exc)
                     self._last_face_error_log = now
                 return
+            ranked = self._identity.rank_scores(scores) if scores else None
             with self._lock:
                 track = next(
                     (
@@ -1720,9 +2156,11 @@ class PeopleGaze:
                 if track is None or self._stop.is_set() or self._identity_revision != revision:
                     continue
                 self._identity_error = None
-                # Reclaim an earlier anonymous Person id when this is the same face.
-                reclaimed = self._reclaim_anonymous_locked(track, embedding)
+                # Physical Person-id reclaim only — never restores a confirmed name.
+                # Still run named recognition after reclaim (do not skip evidence).
+                self._reclaim_anonymous_locked(track, embedding)
                 person = track.id
+                generation = track.appearance_generation
                 previous_embedding = self._appearance.get(person)
                 if previous_embedding is None:
                     self._appearance[person] = embedding
@@ -1730,135 +2168,121 @@ class PeopleGaze:
                     merged = previous_embedding * 0.7 + embedding * 0.3
                     norm = float(np.linalg.norm(merged))
                     self._appearance[person] = merged / norm if norm > 0 else embedding
-                if reclaimed:
+                if not named_profiles or ranked is None:
                     continue
-                if not named_profiles:
-                    continue
-                name = None if match is None else match.name
-                previous, count = self._face_votes.get(person, (None, 0))
-                if name is None:
-                    # Soft decay: one weak frame should not wipe naming progress.
-                    count = max(0, count - 1) if previous is not None else 0
-                    self._face_votes[person] = (previous, count) if count > 0 and previous else (None, 0)
-                    if named_profiles:
-                        get_observatory().emit(
-                            "identity_reject",
-                            "no_confident_match",
-                            track_id=person,
-                            votes=count,
-                            detail={"note": "unknown_or_below_threshold"},
-                        )
-                else:
-                    count = count + 1 if name == previous else 1
-                    self._face_votes[person] = (name, count)
+                self._identity.ensure_track(person, generation)
+                evidence = self._identity.build_evidence(
+                    track_id=person,
+                    appearance_generation=generation,
+                    ranked=ranked,
+                    frame_id=self._frame_id,
+                )
+                result = self._identity.observe(evidence)
+                snap = result.snapshot
+                # Temporary: confirm strong InsightFace (or other) matches without speech.
+                if (
+                    self._face_auto_confirm
+                    and snap.confirmed_name is None
+                    and snap.state.value == "AWAITING_CONFIRMATION"
+                    and snap.candidate_name is not None
+                    and snap.candidate_profile_id is not None
+                ):
+                    if self._claim_identity_locked(
+                        track,
+                        name=snap.candidate_name,
+                        profile_id=snap.candidate_profile_id,
+                        similarity=snap.best_similarity,
+                        votes=snap.votes,
+                        reason="auto_confirm_strong",
+                    ):
+                        snap = self._identity.snapshot(person) or snap
+                self._face_votes[person] = (
+                    (snap.candidate_name, snap.votes)
+                    if snap.candidate_name is not None
+                    else (None, 0)
+                )
+                if snap.confirmed_name is not None:
+                    track.identity_name = snap.confirmed_name
+                    track.identity_id = snap.confirmed_profile_id
+                    track.identity_similarity = snap.best_similarity
+                    track.identity_seen_at = time.monotonic()
+                elif snap.state.value in {"UNKNOWN", "CONFLICTED"}:
+                    if track.identity_name is not None and snap.confirmed_name is None:
+                        # Keep-alive: weak views of the confirmed person may still clear.
+                        labeled = track.identity_name
+                        if labeled and store.has_current_face_profile(labeled):
+                            sim = store.similarity_to_name(labeled, embedding)
+                            if sim is not None and sim >= FACE_KEEP_LABEL_FLOOR:
+                                self._face_fail_votes[person] = 0
+                                track.identity_similarity = sim
+                            else:
+                                fails = self._face_fail_votes.get(person, 0) + 1
+                                self._face_fail_votes[person] = fails
+                                if fails >= FACE_FAIL_VOTES:
+                                    track.identity_name = None
+                                    track.identity_id = None
+                                    track.identity_similarity = None
+                                    self._face_fail_votes.pop(person, None)
+                                    self._face_votes.pop(person, None)
+                                    self._identity.invalidate_track(
+                                        person, reason="fail_votes", bump_generation=False
+                                    )
+                    else:
+                        track.identity_similarity = snap.best_similarity
+                if snap.candidate_name is not None:
                     get_observatory().emit(
                         "identity_candidate",
                         "vote_progress",
                         track_id=person,
-                        profile_id=match.profile_id,
-                        display_name=name,
-                        similarity=match.similarity,
-                        votes=count,
-                        detail={"required_votes": FACE_MATCH_VOTES, "score_type": "cosine_heuristic"},
+                        profile_id=snap.candidate_profile_id,
+                        display_name=snap.candidate_name,
+                        similarity=snap.best_similarity,
+                        votes=snap.votes,
+                        detail={
+                            "required_votes": FACE_MATCH_VOTES,
+                            "state": snap.state.value,
+                            "above_strong": evidence.above_strong,
+                            "queued_confirmation": result.queued_confirmation,
+                        },
                     )
-                reinforce: tuple[str, NDArray[np.float32], float] | None = None
-                if match is None:
-                    # Sticky ArcFace names must not survive on a *different* face.
-                    # Weak views of the same enrolled person (looking down) keep the label.
-                    labeled = track.identity_name
-                    if labeled and store.has_current_face_profile(labeled):
-                        sim = store.similarity_to_name(labeled, embedding)
-                        if sim is not None and sim >= FACE_KEEP_LABEL_FLOOR:
-                            self._face_fail_votes[person] = 0
-                            if sim >= FACE_SIMILARITY_THRESHOLD:
-                                track.identity_seen_at = time.monotonic()
-                                track.identity_similarity = sim
-                        else:
-                            fails = self._face_fail_votes.get(person, 0) + 1
-                            self._face_fail_votes[person] = fails
-                            if fails >= FACE_FAIL_VOTES:
-                                logger.info(
-                                    "[Vision] Person %s cleared sticky name %s after failed re-ID",
-                                    person,
-                                    labeled,
-                                )
-                                track.identity_name = None
-                                track.identity_id = None
-                                track.identity_similarity = None
-                                self._face_fail_votes.pop(person, None)
-                                self._face_votes.pop(person, None)
-                    elif track.identity_name is None:
-                        track.identity_id = None
-                        track.identity_similarity = None
-                    continue
-                if count < FACE_MATCH_VOTES:
-                    continue
-                self._face_fail_votes.pop(person, None)
-                track.identity_seen_at = time.monotonic()
-                # Do not steal a still-enrolled person's label. Deleted / merged ASR
-                # aliases (e.g. "alone" → Sraghvi) may be updated by a confident match.
-                if (
-                    track.identity_name is not None
-                    and track.identity_name.casefold() != match.name.casefold()
-                    and store.has_current_face_profile(track.identity_name)
-                ):
+                elif result.rejected_reason:
                     get_observatory().emit(
-                        "identity_conflict",
-                        "sticky_name_blocks_reassign",
+                        "identity_reject",
+                        result.rejected_reason,
                         track_id=person,
-                        profile_id=match.profile_id,
-                        display_name=match.name,
-                        similarity=match.similarity,
-                        votes=count,
-                        detail={"kept_name": track.identity_name},
+                        votes=snap.votes,
                     )
-                    continue
-                if track.identity_name != match.name:
-                    logger.info(
-                        "[Vision] Person %s recognized as %s (sim=%.2f)",
-                        person,
-                        match.name,
-                        match.similarity,
-                    )
-                    get_observatory().emit(
-                        "identity_confirmed",
-                        "votes_met",
-                        track_id=person,
-                        profile_id=match.profile_id,
-                        display_name=match.name,
-                        similarity=match.similarity,
-                        votes=count,
-                        detail={"score_type": "cosine_heuristic"},
-                    )
-                track.identity_name = match.name
-                track.identity_id = match.profile_id
-                track.identity_similarity = match.similarity
-                # Continuous learning is opt-in (REACHY_MINI_FACE_REINFORCE=1); default off for latency.
+                # Learning: stage only via consent-gated gate; never auto-promote.
                 if (
-                    self._face_reinforce
-                    and match.similarity >= FACE_REINFORCE_THRESHOLD
+                    self._learning_gate is not None
+                    and snap.confirmed_name is not None
+                    and snap.confirmed_profile_id is not None
+                    and evidence.above_learning
                 ):
-                    due = self._reinforce_at.get(match.name.casefold(), 0.0)
+                    due = self._reinforce_at.get(snap.confirmed_name.casefold(), 0.0)
                     if time.monotonic() >= due:
-                        reinforce = (match.name, embedding.copy(), match.similarity)
-                        self._reinforce_at[match.name.casefold()] = (
+                        decision = self._learning_gate.evaluate(
+                            profile_id=snap.confirmed_profile_id,
+                            embedding=embedding,
+                            similarity=evidence.best_similarity or 0.0,
+                            confirmed=True,
+                            consent=False,  # requires explicit biometric consent
+                            continuity_ok=snap.continuity_ok,
+                            conflict_free=snap.state.value == "CONFIRMED",
+                            quality_ok=True,
+                            diversity_ok=False,
+                            track_id=person,
+                            appearance_generation=generation,
+                        )
+                        self._reinforce_at[snap.confirmed_name.casefold()] = (
                             time.monotonic() + FACE_REINFORCE_INTERVAL
                         )
-            if reinforce is not None:
-                reinforce_name, reinforce_embedding, reinforce_sim = reinforce
-                try:
-                    if store.reinforce_face(
-                        reinforce_name,
-                        reinforce_embedding,
-                        min_similarity=FACE_REINFORCE_THRESHOLD,
-                    ):
-                        logger.info(
-                            "[Vision] Learned new %s face sample (sim=%.2f)",
-                            reinforce_name,
-                            reinforce_sim,
-                        )
-                except IdentityStoreError as exc:
-                    logger.debug("Face reinforce skipped: %s", exc)
+                        if not decision.accepted:
+                            logger.debug(
+                                "Learning rejected for %s: %s",
+                                snap.confirmed_name,
+                                decision.reason,
+                            )
 
     def _reclaim_anonymous_locked(
         self, track: PersonTrack, embedding: NDArray[np.float32]
@@ -1891,33 +2315,29 @@ class PeopleGaze:
             return False
         if any(item.id == best_id and item.visible for item in self._tracks):
             return False
-        prior_name = self._presence_seen.get(best_id)
-        if (
-            track.identity_name is not None
-            and prior_name is not None
-            and track.identity_name.casefold() != prior_name.casefold()
-        ):
-            return False
         old_id = track.id
         if old_id == best_id:
             return False
         # Drop any leftover non-visible shell for the remembered id, then adopt it.
+        # Do NOT restore confirmed names via anonymous re-ID — that bypasses the
+        # IdentityManager confirmation path and exclusivity registry.
         self._tracks = [item for item in self._tracks if item.id != best_id]
         track.id = best_id
-        # Only restore a prior name when re-ID clears the same ~90% bar.
-        if track.identity_name is None and prior_name and best_similarity >= FACE_SIMILARITY_THRESHOLD:
-            track.identity_name = prior_name
-            track.identity_seen_at = time.monotonic()
+        track.identity_name = None
+        track.identity_id = None
+        track.identity_similarity = None
+        track.appearance_generation += 1
+        self._identity.release_track(old_id)
+        self._identity.ensure_track(best_id, track.appearance_generation)
         self._appearance[best_id] = embedding
         self._appearance.pop(old_id, None)
-        vote = self._face_votes.pop(old_id, None)
-        if vote is not None:
-            self._face_votes[best_id] = vote
+        self._face_votes.pop(old_id, None)
         crop = self._face_crops.pop(old_id, None)
         if crop is not None:
             self._face_crops[best_id] = crop
         logger.info(
-            "[Vision] Person %s re-identified as Person %s (anonymous visual match, sim=%.2f)",
+            "[Vision] Person %s re-identified as Person %s (anonymous visual match, sim=%.2f; "
+            "name not restored — requires confirmation)",
             old_id,
             best_id,
             best_similarity,
@@ -1978,10 +2398,21 @@ class PeopleGaze:
                         "The voice and face introduction disagree. Please introduce one person at a time."
                     )
                 store.enroll(name, crop, face_embedding=embedding)
-                track.identity_name = name
-                track.identity_id = store.profile_id(name)
+                profile_id = store.profile_id(name)
+                if not self._claim_identity_locked(
+                    track,
+                    name=name,
+                    profile_id=profile_id,
+                    similarity=None,
+                    votes=FACE_MATCH_VOTES,
+                    reason="self_introduction",
+                ):
+                    raise IdentityStoreError(
+                        f"{name!r} is already assigned to another visible person. "
+                        "Introduce one person at a time."
+                    )
                 track.identity_seen_at = time.monotonic()
-                self._face_votes[person] = (name, 2)
+                self._face_votes[person] = (name, FACE_MATCH_VOTES)
                 self._speech_attendees[(person, generation)] = name
                 self._turn_owner = name
                 self._turn_names[self._voice_generation] = name
@@ -2145,15 +2576,13 @@ def current_speaker_card() -> str:
 
 
 class _FacePreview:
-    """Split display vs CV: native H.264 preview + SDK get_frame inference.
+    """Native H.264 display; CV prefers frames grabbed from that same video.
 
     - Display: browser WebRTC H.264 (same robot producer as the Control app).
-    - CV / head aim: robot.media.get_frame() latest-frame path only.
-    - Overlays: /overlay.json drawn in the browser (not burned into the video).
-    - /raw.mjpg and /annotated.mjpg remain diagnostics only.
-
-    Wireless may still gap when H.264 display and SDK get_frame run together;
-    that is a hardware/SDK consumer limit, not a second capture loop in this app.
+    - CV / head aim: POST /vision_frame from the preview tab (default), with
+      SDK get_frame() only as fallback when the tab stops posting.
+    - Overlays: /overlay.json drawn on the H.264 <video>.
+    - /raw.mjpg remains an SDK diagnostic only.
     """
 
     def __init__(
@@ -2168,18 +2597,21 @@ class _FacePreview:
         self._hud: list[str] = []
         self._detections_stale = False
         self._camera_age = 0.0
-        self._overlay_json = b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"sdk_get_frame"}'
+        self._overlay_json = b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"browser_h264"}'
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
-        # Kept for API compatibility; browser vision push is disabled.
         self._on_vision_frame = on_vision_frame
         self._dashboard = dashboard or DashboardRouter()
+        self._vision_source = "browser_h264"
         import os
 
         self._camera_host = os.environ.get("REACHY_MINI_CAMERA_HOST", "192.168.1.141").strip() or "192.168.1.141"
         # h264 (default) = smooth native preview; mjpeg = SDK-frame diagnostic UI only.
         mode = os.environ.get("REACHY_MINI_PREVIEW_MODE", "h264").strip().lower()
         self._preview_mode = "mjpeg" if mode in {"mjpeg", "jpg", "jpeg", "sdk"} else "h264"
+
+    def set_vision_source(self, source: str) -> None:
+        self._vision_source = source
 
     def publish(
         self,
@@ -2222,12 +2654,17 @@ class _FacePreview:
                     "gaze": track.id == gaze_id,
                 }
             )
+        source = self._vision_source
         hud = [
-            f"source=robot.media.get_frame()  frame={frame_id}  age={camera_age:.2f}s",
-            "BGR from Reachy Mini Wireless WebRTC (SDK appsink max-buffers=1)",
+            f"source={source}  frame={frame_id}  age={camera_age:.2f}s",
+            (
+                "BGR grabbed from native H.264 preview (same pixels as video)"
+                if source == "browser_h264"
+                else "BGR from Reachy Mini Wireless WebRTC (SDK appsink)"
+            ),
         ]
         if camera_age >= 0.5:
-            hud.append("CAMERA GAP — waiting for robot WebRTC frame")
+            hud.append("CAMERA GAP — waiting for vision frame")
         if detections_stale:
             hud.append("STALE BOXES (last YOLO)")
         if attention is not None:
@@ -2239,6 +2676,12 @@ class _FacePreview:
                 f"addressee={addressee_id or '-'}  gaze={gaze_id or '-'}"
             )
             hud.append(f"why={reason}  switch={switch_age:.1f}s ago")
+        try:
+            from .face_embeddings import face_backend as _face_backend
+
+            backend_name = _face_backend()
+        except Exception:
+            backend_name = "unknown"
         payload = {
             "width": int(width),
             "height": int(height),
@@ -2246,7 +2689,8 @@ class _FacePreview:
             "hud": hud,
             "camera_age": float(camera_age),
             "frame_id": int(frame_id),
-            "source": "sdk_get_frame",
+            "source": source,
+            "face_backend": backend_name,
         }
         with self._lock:
             self._image = image
@@ -2292,7 +2736,12 @@ class _FacePreview:
                     (255, 220, 0) if track.get("gaze") else ((40, 200, 40) if track.get("named") else (255, 180, 0))
                 )
                 cv2.rectangle(canvas, (x, y), (x + box_w, y + box_h), color, 2)
-                label = f"[{track.get('markers', '')}] {track.get('name', '?')} #{track.get('id', '?')}"
+                # Session track ids climb as faces leave/re-enter; don't show them on named people.
+                name = track.get("name") or "?"
+                tid = track.get("id", "?")
+                mark = track.get("markers") or ""
+                prefix = f"[{mark}] " if mark else ""
+                label = f"{prefix}{name}" if name not in {"?", "Unknown", None} else f"{prefix}Person {tid}"
                 cv2.putText(
                     canvas,
                     label.strip(),
@@ -2400,8 +2849,10 @@ function drawOverlay(data) {
     ctx.strokeStyle = color; ctx.lineWidth = t.gaze ? 3 : 2;
     ctx.strokeRect(ox + x * sx, oy + yy * sy, w * sx, h * sy);
     ctx.fillStyle = color;
-    ctx.fillText(((t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id),
-      ox + x * sx, Math.max(14, oy + yy * sy - 6));
+    const name = t.name || "?";
+    const mark = t.markers ? "[" + t.markers + "] " : "";
+    const label = mark + (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
+    ctx.fillText(label, ox + x * sx, Math.max(14, oy + yy * sy - 6));
   }
 }
 async function pollOverlay() {
@@ -2423,33 +2874,59 @@ pollOverlay();
 """.encode("utf-8")
 
     def _page_html_h264(self) -> bytes:
-        """Smooth native H.264 display; CV stays on SDK get_frame() + overlay.json."""
+        """InsightFace-style H.264 tester: mirrored video, side panel enroll, CV @5Hz."""
         host = json.dumps(self._camera_host)
         return f"""<!doctype html>
 <html><head>
 <meta charset="utf-8"/>
-<title>Reachy Mini camera</title>
+<title>Reachy Mini · face insight</title>
 <style>
-  html,body{{margin:0;background:#000;color:#eee;font:14px/1.4 system-ui,sans-serif;overflow:hidden}}
-  #bar{{padding:8px 12px;background:#111;display:flex;gap:14px;flex-wrap:wrap;align-items:center;position:relative;z-index:2}}
-  #bar a{{color:#9cf}}
-  #stage{{position:relative;width:100vw;height:calc(100vh - 40px);background:#000}}
-  video,#boxes{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}}
-  #boxes{{pointer-events:none;background:transparent}}
-  #status{{color:#9f9}}
+  :root {{ --bg:#0b0d10; --panel:#151a21; --text:#e8eef7; --muted:#9aa7b8; --accent:#3dd6c6; --warn:#f0a060; }}
+  html,body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "IBM Plex Sans",system-ui,sans-serif;height:100%}}
+  #layout{{display:grid;grid-template-columns:1fr 320px;height:100vh}}
+  #stage{{position:relative;background:#000;min-width:0}}
+  video,#boxes{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}}
+  video{{transform:scaleX(-1)}}
+  #boxes{{pointer-events:auto;background:transparent}}
+  #side{{background:var(--panel);padding:16px;overflow:auto;border-left:1px solid #243041}}
+  h1{{font:600 16px/1.2 "IBM Plex Sans",system-ui,sans-serif;margin:0 0 8px}}
+  .muted{{color:var(--muted)}}
+  .stat{{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #243041}}
+  .stat b{{font-variant-numeric:tabular-nums}}
+  label{{display:block;margin:12px 0 4px;color:var(--muted);font-size:12px}}
+  input,button{{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #334155;background:#0f141b;color:var(--text)}}
+  button{{background:#1d4f4a;border-color:#2a7a70;cursor:pointer;margin-top:8px}}
+  button.secondary{{background:#1a2330}}
+  #status{{margin:8px 0;color:var(--accent)}}
   #status.bad{{color:#f88}}
+  #tracks{{margin-top:12px}}
+  .track{{padding:8px;border:1px solid #334155;border-radius:6px;margin-bottom:8px;cursor:pointer}}
+  .track.selected{{border-color:var(--accent)}}
+  a{{color:var(--accent)}}
+  .warn{{color:var(--warn);font-size:12px;margin-top:12px}}
 </style>
 </head><body>
-<div id="bar">
-  <strong>Reachy Mini camera</strong>
-  <span>native H.264 display + SDK CV overlays — <span id="status">connecting…</span></span>
-  <a href="/raw.mjpg">SDK MJPEG diag</a>
-  <a href="/overlay.json">overlay.json</a>
-  <a href="/dashboard">Person Intelligence Dashboard</a>
-</div>
-<div id="stage">
-  <video id="live" autoplay playsinline muted disablepictureinpicture></video>
-  <canvas id="boxes"></canvas>
+<div id="layout">
+  <div id="stage">
+    <video id="live" autoplay playsinline muted disablepictureinpicture></video>
+    <canvas id="boxes"></canvas>
+  </div>
+  <aside id="side">
+    <h1>Face insight</h1>
+    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace (or DeepFace). Keep only this tab open for the camera.</p>
+    <div id="status">connecting…</div>
+    <div class="stat"><span>Backend</span><b id="backend">—</b></div>
+    <div class="stat"><span>Source</span><b id="source">—</b></div>
+    <div class="stat"><span>Frame age</span><b id="age">—</b></div>
+    <div class="stat"><span>Frame id</span><b id="fid">—</b></div>
+    <div class="stat"><span>Gallery</span><b id="gallery">∅</b></div>
+    <label>Name for selected track</label>
+    <input id="name" placeholder="e.g. Sraghvi" value="Sraghvi"/>
+    <button id="enroll">Enroll selected track</button>
+    <button id="refreshPeople" class="secondary">Refresh gallery</button>
+    <div id="tracks"></div>
+    <p class="warn">Open via <code>http://127.0.0.1:8765/</code> for enroll. Full log: <a href="/dashboard">/dashboard</a></p>
+  </aside>
 </div>
 <script type="module">
 import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
@@ -2458,11 +2935,43 @@ const video = document.getElementById("live");
 const canvas = document.getElementById("boxes");
 const ctx = canvas.getContext("2d");
 const status = document.getElementById("status");
+const grabCanvas = document.createElement("canvas");
 let session = null;
+let visionBusy = false;
+let lastVisionPost = 0;
+let visionOk = 0;
+let selectedTrack = null;
+let lastOverlay = null;
+let sessionReady = false;
+
 function setStatus(text, ok=true) {{
   status.textContent = text;
   status.className = ok ? "" : "bad";
 }}
+async function ensureSession() {{
+  if (sessionReady) return true;
+  try {{
+    const res = await fetch("/api/session/open", {{ method: "POST", credentials: "same-origin" }});
+    sessionReady = res.ok;
+    return sessionReady;
+  }} catch (_) {{
+    return false;
+  }}
+}}
+ensureSession();
+async function refreshGallery() {{
+  try {{
+    await ensureSession();
+    const res = await fetch("/api/people", {{ cache: "no-store", credentials: "same-origin" }});
+    if (!res.ok) return;
+    const data = await res.json();
+    const names = (data.profiles || []).map(p => p.name || p.display_name || p.id).filter(Boolean);
+    document.getElementById("gallery").textContent = names.length ? names.join(", ") : "∅";
+  }} catch (_) {{}}
+}}
+refreshGallery();
+document.getElementById("refreshPeople").onclick = () => refreshGallery();
+
 function tuneLowLatency(session) {{
   const pc = session.rtcPeerConnection;
   if (!pc) return;
@@ -2496,7 +3005,8 @@ function attachProducer(api, producer) {{
     video.srcObject = new MediaStream(vtracks);
     tuneLowLatency(session);
     video.play().catch(() => {{}});
-    setStatus("H.264 live (CV uses SDK get_frame independently)");
+    setStatus("H.264 live — feeding CV @ ~5 Hz");
+    startVisionPump();
   }});
   session.connect();
 }}
@@ -2512,10 +3022,46 @@ api.registerConnectionListener({{
 api.registerPeerListener({{ producerAdded(producer) {{ attachProducer(api, producer); }} }});
 for (const producer of api.getAvailableProducers()) attachProducer(api, producer);
 
+async function postVisionFrame() {{
+  if (visionBusy || !video.videoWidth || video.readyState < 2) return;
+  const now = performance.now();
+  if (now - lastVisionPost < 200) return;
+  visionBusy = true;
+  lastVisionPost = now;
+  try {{
+    const w = video.videoWidth, h = video.videoHeight;
+    if (grabCanvas.width !== w || grabCanvas.height !== h) {{
+      grabCanvas.width = w; grabCanvas.height = h;
+    }}
+    grabCanvas.getContext("2d", {{ willReadFrequently: true }}).drawImage(video, 0, 0, w, h);
+    const blob = await new Promise((resolve) => grabCanvas.toBlob(resolve, "image/jpeg", 0.6));
+    if (!blob) return;
+    const res = await fetch("/vision_frame", {{
+      method: "POST",
+      headers: {{ "Content-Type": "image/jpeg" }},
+      body: blob,
+      cache: "no-store",
+    }});
+    if (res.ok || res.status === 204) {{
+      visionOk += 1;
+      if (visionOk % 15 === 1) setStatus("H.264 live (" + w + "x" + h + ") · CV @5Hz");
+    }}
+  }} catch (_) {{
+  }} finally {{
+    visionBusy = false;
+  }}
+}}
+let visionPumpStarted = false;
+function startVisionPump() {{
+  if (visionPumpStarted) return;
+  visionPumpStarted = true;
+  setInterval(() => {{ postVisionFrame(); }}, 200);
+}}
+
 function fitMetrics(srcW, srcH, viewW, viewH) {{
   const fit = Math.min(viewW / srcW, viewH / srcH);
   const drawW = srcW * fit, drawH = srcH * fit;
-  return {{ ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH }};
+  return {{ ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH, fit }};
 }}
 function resizeCanvas() {{
   const r = canvas.getBoundingClientRect();
@@ -2523,53 +3069,89 @@ function resizeCanvas() {{
   if (canvas.width !== w || canvas.height !== h) {{ canvas.width = w; canvas.height = h; }}
 }}
 function drawOverlay(data) {{
+  lastOverlay = data;
   resizeCanvas();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  // Boxes are in SDK get_frame coordinates; map onto the H.264 video's object-fit box.
   const srcW = Number(data.width) || video.videoWidth || 1280;
   const srcH = Number(data.height) || video.videoHeight || 720;
-  const {{ ox, oy, drawW, drawH }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
-  const sx = drawW / srcW, sy = drawH / srcH;
-  ctx.font = "15px sans-serif";
-  let y = 20;
-  for (const line of (data.hud || []).slice(0, 4)) {{
-    if (String(line).includes("CAMERA GAP")) continue;
-    ctx.fillStyle = String(line).includes("STALE") ? "#f66" : "rgba(255,255,255,0.9)";
-    ctx.fillText(String(line), 10, y);
-    y += 18;
-  }}
+  const {{ ox, oy, fit }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
+  // Video is CSS-mirrored; canvas is not — flip X so boxes stay on the face.
+  const mxBox = (x, w) => srcW - x - w;
   for (const t of (data.tracks || [])) {{
     const box = t.box || [];
     if (box.length < 4) continue;
     const [x, yy, w, h] = box;
-    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#2c2" : "#0af"));
+    const dx = mxBox(x, w);
+    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#3dd6c6" : "#6ea8fe"));
     ctx.strokeStyle = color;
-    ctx.lineWidth = t.gaze ? 3 : 2;
-    ctx.strokeRect(ox + x * sx, oy + yy * sy, w * sx, h * sy);
+    ctx.lineWidth = (t.gaze || t.id === selectedTrack) ? 3 : 2;
+    ctx.strokeRect(ox + dx * fit, oy + yy * fit, w * fit, h * fit);
     ctx.fillStyle = color;
-    ctx.fillText(((t.markers ? "[" + t.markers + "] " : "") + (t.name || "?") + " #" + t.id),
-      ox + x * sx, Math.max(14, oy + yy * sy - 6));
+    ctx.font = "13px IBM Plex Sans, system-ui, sans-serif";
+    const name = t.name || "?";
+    const mark = t.markers ? "[" + t.markers + "] " : "";
+    const label = mark + (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
+    ctx.fillText(label, ox + dx * fit, Math.max(14, oy + yy * fit - 6));
+  }}
+  document.getElementById("backend").textContent = data.face_backend || "—";
+  document.getElementById("source").textContent = data.source || "—";
+  document.getElementById("age").textContent = (data.camera_age != null ? Number(data.camera_age).toFixed(2) + " s" : "—");
+  document.getElementById("fid").textContent = String(data.frame_id ?? "—");
+  const box = document.getElementById("tracks");
+  box.innerHTML = "";
+  for (const t of data.tracks || []) {{
+    const el = document.createElement("div");
+    el.className = "track" + (t.id === selectedTrack ? " selected" : "");
+    el.textContent = "#" + t.id + " " + (t.name || "Unknown") + (t.markers ? " [" + t.markers + "]" : "");
+    el.onclick = () => {{ selectedTrack = t.id; drawOverlay(lastOverlay || data); }};
+    box.appendChild(el);
   }}
 }}
+canvas.addEventListener("click", (ev) => {{
+  if (!lastOverlay) return;
+  const srcW = Number(lastOverlay.width) || video.videoWidth || 1280;
+  const srcH = Number(lastOverlay.height) || video.videoHeight || 720;
+  const {{ ox, oy, fit }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
+  const mx = srcW - (ev.offsetX - ox) / fit;
+  const my = (ev.offsetY - oy) / fit;
+  let hit = null;
+  for (const t of lastOverlay.tracks || []) {{
+    const box = t.box || [];
+    if (box.length < 4) continue;
+    const [x,y,w,h] = box;
+    if (mx >= x && mx <= x+w && my >= y && my <= y+h) hit = t.id;
+  }}
+  if (hit != null) {{ selectedTrack = hit; drawOverlay(lastOverlay); }}
+}});
 async function pollOverlay() {{
   try {{
     const res = await fetch("/overlay.json", {{ cache: "no-store" }});
-    if (res.ok) {{
-      const data = await res.json();
-      drawOverlay(data);
-      const age = Number(data.camera_age || 0);
-      if (age >= 0.5 && status.className !== "bad") {{
-        // Keep WebRTC status text; append CV gap hint without fighting reconnect messages.
-        if (!status.textContent.includes("WebRTC") && !status.textContent.includes("negotiating")) {{
-          setStatus("H.264 live · CV gap age=" + age.toFixed(2) + "s frame=" + (data.frame_id || "?"), true);
-        }}
-      }}
-    }}
+    if (res.ok) drawOverlay(await res.json());
   }} catch (_) {{}}
-  setTimeout(pollOverlay, 120);
+  setTimeout(pollOverlay, 100);
 }}
 window.addEventListener("resize", resizeCanvas);
 pollOverlay();
+
+document.getElementById("enroll").onclick = async () => {{
+  if (selectedTrack == null) {{ alert("Click a face/track first"); return; }}
+  const name = document.getElementById("name").value.trim();
+  if (!name) {{ alert("Enter a name"); return; }}
+  if (!(await ensureSession())) {{
+    alert("Open this page as http://127.0.0.1:8765/ to enroll");
+    return;
+  }}
+  const res = await fetch("/api/enroll", {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json" }},
+    credentials: "same-origin",
+    body: JSON.stringify({{ track_id: selectedTrack, name }}),
+  }});
+  const body = await res.json().catch(() => ({{}}));
+  if (!res.ok) {{ alert(body.error || "enroll failed"); return; }}
+  setStatus("Enrolled " + name + " from track #" + selectedTrack);
+  refreshGallery();
+}};
 </script>
 </body></html>
 """.encode("utf-8")
@@ -2625,8 +3207,12 @@ pollOverlay();
                         self.send_error(404)
                         return
                     length = int(self.headers.get("Content-Length", "0") or 0)
-                    if length > 0:
-                        self.rfile.read(min(length, 2_000_000))
+                    raw = self.rfile.read(min(max(length, 0), 2_500_000)) if length > 0 else b""
+                    if raw and preview._on_vision_frame is not None:
+                        arr = np.frombuffer(raw, dtype=np.uint8)
+                        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        if image is not None:
+                            preview._on_vision_frame(image)
                     self.send_response(204)
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -2725,9 +3311,14 @@ pollOverlay();
         self._server = PreviewServer(("127.0.0.1", 8765), Handler)
         threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
         logger.info(
-            "Face preview at http://127.0.0.1:8765 — %s display + SDK get_frame CV (%s); "
+            "Face preview at http://127.0.0.1:8765 — %s display; CV from %s (%s); "
             "dashboard at /dashboard",
             "H.264" if self._preview_mode == "h264" else "MJPEG",
+            (
+                "browser-grabbed H.264 frames"
+                if self._preview_mode == "h264"
+                else "SDK get_frame"
+            ),
             self._camera_host,
         )
 
@@ -2786,12 +3377,20 @@ def _iou(first: tuple[int, int, int, int], second: tuple[int, int, int, int]) ->
 
 
 def _match_score(
-    track: PersonTrack, box: tuple[int, int, int, int], *, loose: bool = False
+    track: PersonTrack,
+    box: tuple[int, int, int, int],
+    *,
+    now: float | None = None,
+    loose: bool = False,
 ) -> float | None:
-    """Prefer overlap, and allow a nearby center while the track is only lost."""
+    """IoU + motion-predicted center distance (global greedy assignment upstream)."""
     overlap = _iou(track.bounding_box, box)
     cx, cy = _center(box)
     sx, sy = track.smoothed_center
+    if now is not None:
+        dt = max(0.0, now - track.last_seen)
+        sx = sx + track.velocity[0] * dt
+        sy = sy + track.velocity[1] * dt
     distance = ((float(cx) - float(sx)) ** 2 + (float(cy) - float(sy)) ** 2) ** 0.5
     gate = float(track.bounding_box[2])
     for side in (track.bounding_box[3], box[2], box[3]):

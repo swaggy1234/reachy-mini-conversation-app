@@ -1,0 +1,33 @@
+<!doctype html>
+<html><body>
+<pre id="out">probing…</pre>
+<script>
+const out = document.getElementById("out");
+const host = new URLSearchParams(location.search).get("host") || "192.168.1.141";
+const lines = [];
+function log(m) { lines.push(m); out.textContent = lines.join("\n"); }
+log("connecting ws://" + host + ":8443");
+const ws = new WebSocket("ws://" + host + ":8443");
+const timer = setTimeout(() => {
+  log("TIMEOUT");
+  fetch("/upload-results", {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({name: "ws-probe", host, seconds: 8, samples: [{ok:false, reason:"timeout", lines}]})
+  });
+}, 8000);
+ws.onopen = () => { log("OPEN"); };
+ws.onerror = (e) => { log("ERROR"); };
+ws.onmessage = async (ev) => {
+  log("MSG " + String(ev.data).slice(0, 180));
+  clearTimeout(timer);
+  await fetch("/upload-results", {
+    method: "POST",
+    headers: {"Content-Type":"application/json"},
+    body: JSON.stringify({name: "ws-probe", host, seconds: 8, samples: [{ok:true, lines}]})
+  });
+  ws.close();
+  log("uploaded");
+};
+</script>
+</body></html>

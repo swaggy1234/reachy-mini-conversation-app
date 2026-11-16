@@ -779,9 +779,17 @@ class LocalStream:
                 return
             self._set_backend_connection_state("not_started")
 
-        # Start media after key is set/available
-        self._robot.media.start_recording()
-        self._robot.media.start_playing()
+        # Start media after key is set/available (no-op / skip when browser-only video)
+        media = self._robot.media
+        has_audio = getattr(media, "audio", None) is not None
+        if has_audio:
+            try:
+                media.start_recording()
+                media.start_playing()
+            except Exception as exc:
+                logger.warning("media start failed (continuing without robot audio): %s", exc)
+        else:
+            logger.info("no_media backend — skipping start_recording/start_playing")
 
         async def runner() -> None:
             # Capture loop for cross-thread personality actions
@@ -874,6 +882,14 @@ class LocalStream:
     async def record_loop(self) -> None:
         """Read mic frames from the recorder and forward them to the handler."""
         input_sample_rate = self._robot.media.get_input_audio_samplerate()
+        if input_sample_rate is None or input_sample_rate <= 0:
+            logger.warning(
+                "Robot mic unavailable (browser-only video / no_media) — "
+                "skipping local audio capture loop"
+            )
+            while not self._stop_event.is_set():
+                await asyncio.sleep(0.5)
+            return
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")
 
         while not self._stop_event.is_set():
@@ -921,8 +937,10 @@ class LocalStream:
                 # Cast if needed
                 audio_frame = audio_to_float32(audio_data)
 
-                self._robot.media.push_audio_sample(audio_frame)
-                self._emit_level("assistant", audio_frame)
+                # no_media / browser-only video: no WebRTC speaker path
+                if getattr(self._robot.media, "audio", None) is not None:
+                    self._robot.media.push_audio_sample(audio_frame)
+                    self._emit_level("assistant", audio_frame)
 
             else:
                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)

@@ -56,38 +56,75 @@ def _configure_tf_threads() -> None:
         pass
 
 
-FACE_MODEL = "ArcFace"
 LEGACY_FACE_MODEL = "sface-2021dec"
+
+
+def face_backend() -> str:
+    """Recognition backend: ``deepface`` (ArcFace) or ``insightface`` (buffalo_l)."""
+    raw = os.environ.get("REACHY_MINI_FACE_BACKEND", "deepface").strip().lower()
+    if raw in {"insightface", "buffalo", "buffalo_l", "insight"}:
+        return "insightface"
+    return "deepface"
+
+
+def _active_face_model() -> str:
+    if face_backend() == "insightface":
+        from reachy_mini_conversation_app.insightface_encoder import INSIGHTFACE_MODEL_TAG
+
+        return INSIGHTFACE_MODEL_TAG
+    return "ArcFace"
+
+
+# Model tag stored in SQLite face_vectors.model (must match the encoder space).
+FACE_MODEL = _active_face_model()
 # Live name / re-ID match on L2-normalized ArcFace vectors (cosine similarity).
 # DeepFace's published ArcFace cosine-distance threshold is 0.68 → similarity 0.32.
-# Cosine 0.90 is unrealistically high for webcam pose/lighting (same person often 0.4–0.6).
-# Default 0.45 is stricter than DeepFace while still matching live returns; override with
-# REACHY_MINI_FACE_SIMILARITY (0–1). Re-enroll "same face" uses the same floor.
+# Default 0.55 is the candidate floor (was 0.45 — too permissive; impostors could match).
+# Strong confirm / learning should sit higher (see FACE_CONFIRM / FACE_REINFORCE). Override with
+# REACHY_MINI_FACE_SIMILARITY (0–1).
 def _similarity_threshold() -> float:
     raw = os.environ.get("REACHY_MINI_FACE_SIMILARITY", "").strip()
     if not raw:
-        return 0.45
+        return 0.55
     try:
         value = float(raw)
     except ValueError:
-        logger.warning("Ignoring invalid REACHY_MINI_FACE_SIMILARITY=%r; using 0.45", raw)
-        return 0.45
+        logger.warning("Ignoring invalid REACHY_MINI_FACE_SIMILARITY=%r; using 0.55", raw)
+        return 0.55
     return min(0.95, max(0.20, value))
 
 
 FACE_SIMILARITY_THRESHOLD = _similarity_threshold()
-FACE_MATCH_MARGIN = 0.05
+# Strong recognition floor for conversational confirmation (never auto-confirm at candidate).
+# Override with REACHY_MINI_FACE_STRONG (must be > candidate). Calibrate before claiming accuracy.
+def _strong_threshold() -> float:
+    raw = os.environ.get("REACHY_MINI_FACE_STRONG", "").strip()
+    default = 0.70
+    if not raw:
+        return max(FACE_SIMILARITY_THRESHOLD, default)
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid REACHY_MINI_FACE_STRONG=%r; using %.2f", raw, default)
+        return max(FACE_SIMILARITY_THRESHOLD, default)
+    return max(FACE_SIMILARITY_THRESHOLD, min(0.95, value))
+
+
+FACE_STRONG_THRESHOLD = _strong_threshold()
+# Best-vs-second-best margin (was 0.05 — ambiguous pairs still confirmed).
+FACE_MATCH_MARGIN = float(os.environ.get("REACHY_MINI_FACE_MARGIN", "0.08") or 0.08)
 FACE_RECOGNITION_INTERVAL = 0.4
-# Two agreeing hits is enough; three consecutive was too strict when pose/lighting wobbles.
-FACE_MATCH_VOTES = 2
-# Online learning: only add a new template when the live crop is clearly the same person.
-FACE_REINFORCE_THRESHOLD = max(FACE_SIMILARITY_THRESHOLD, 0.50)
+# Independent agreeing observations before awaiting confirmation (was 2; never auto-confirm).
+FACE_MATCH_VOTES = int(os.environ.get("REACHY_MINI_FACE_MATCH_VOTES", "3") or 3)
+# Online learning: only stage a candidate when clearly the same person (consent still required).
+FACE_REINFORCE_THRESHOLD = max(FACE_STRONG_THRESHOLD, 0.80)
 FACE_REINFORCE_INTERVAL = 2.0
 FACE_TEMPLATE_LIMIT = 12
 # Strip a sticky name after this many *strong* mismatches (not weak same-person views).
 FACE_FAIL_VOTES = 4
 # Below-threshold but still "most like labeled person" — keep the name (looking down, etc.).
-FACE_KEEP_LABEL_FLOOR = 0.15
+# Was 0.15 — kept wrong names on swapped tracks far too long.
+FACE_KEEP_LABEL_FLOOR = float(os.environ.get("REACHY_MINI_FACE_KEEP_FLOOR", "0.40") or 0.40)
 _DEFAULT_DETECTOR = "yolo"
 _YOLO_DETECTOR = "yolo"
 _DEEPFACE_SSD_ROLLBACK = "deepface_ssd"
@@ -131,6 +168,16 @@ def face_reinforce_enabled() -> bool:
     if raw in {"1", "true", "yes", "on", "enable", "enabled"}:
         return True
     return False
+
+
+def face_auto_confirm_enabled() -> bool:
+    """Skip conversational confirmation and confirm on strong votes (default off).
+
+    Useful while validating a new recognition backend (e.g. InsightFace) before
+    the spoken confirmation loop is wired. Opt in with REACHY_MINI_FACE_AUTO_CONFIRM=1.
+    """
+    raw = os.environ.get("REACHY_MINI_FACE_AUTO_CONFIRM", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on", "enable", "enabled"}
 
 
 def active_face_detector() -> str:
@@ -263,7 +310,7 @@ def _shutdown_arcface_pool() -> None:
 
 
 def warm_face_models() -> None:
-    """Load YOLO in-process; warm ArcFace in a worker process (keeps camera live)."""
+    """Load YOLO in-process; warm the configured recognition backend."""
     _configure_tf_threads()
     if active_face_detector() == _YOLO_DETECTOR:
         face_yolo.warm_yolo_face_model()
@@ -271,6 +318,12 @@ def warm_face_models() -> None:
         from deepface import DeepFace
 
         DeepFace.build_model(model_name=detector_backend(), task="face_detector")
+    if face_backend() == "insightface":
+        from reachy_mini_conversation_app.insightface_encoder import warm_insightface
+
+        warm_insightface()
+        logger.info("InsightFace recognition backend is ready (model=%s)", FACE_MODEL)
+        return
     dummy = np.zeros((112, 112, 3), dtype=np.uint8)
     pool = _get_arcface_pool()
     pool.submit(_arcface_encode_bytes, dummy.shape, dummy.tobytes()).result(timeout=300)
@@ -278,16 +331,21 @@ def warm_face_models() -> None:
 
 
 class FaceEncoder:
-    """Embed an already cropped face with ArcFace, without detecting it again."""
+    """Embed an already cropped face (DeepFace ArcFace or InsightFace buffalo_l)."""
 
     def __init__(self, model_directory: Path) -> None:
         """Keep the on-device directory used for other local models."""
         self.model_directory = model_directory
+        self.backend = face_backend()
 
     def encode(self, image: NDArray[np.uint8]) -> NDArray[np.float32]:
-        """Return one L2-normalized ArcFace vector for a color face crop."""
+        """Return one L2-normalized recognition vector for a color face crop."""
         if image.size == 0 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("A color face image is required")
+        if self.backend == "insightface":
+            from reachy_mini_conversation_app.insightface_encoder import encode_face_crop
+
+            return encode_face_crop(image)
         arr = np.ascontiguousarray(image, dtype=np.uint8)
         try:
             raw = _get_arcface_pool().submit(

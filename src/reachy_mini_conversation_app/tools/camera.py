@@ -54,9 +54,18 @@ class Camera(Tool):
             logger.error("Camera is disabled")
             return {"error": "Camera is disabled"}
 
-        jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+        # Browser-only mode: SDK has no live camera; use the latest H.264 /vision_frame JPEG.
+        jpeg_bytes = _browser_preview_jpeg(deps.people)
         if not jpeg_bytes:
-            jpeg_bytes = _encode_jpeg(deps.reachy_mini.media.get_frame())
+            try:
+                jpeg_bytes = deps.reachy_mini.media.get_frame_jpeg()
+            except Exception:
+                jpeg_bytes = None
+        if not jpeg_bytes:
+            try:
+                jpeg_bytes = _encode_jpeg(deps.reachy_mini.media.get_frame())
+            except Exception:
+                jpeg_bytes = None
         if not jpeg_bytes:
             if people_visible:
                 logger.info("Camera still unavailable; reporting people_visible=%s", people_visible)
@@ -79,6 +88,20 @@ def _people_visible(people: Any) -> int | None:
     except AttributeError:
         return None
     return sum(1 for track in tracks if bool(track.visible))
+
+
+def _browser_preview_jpeg(people: Any) -> bytes | None:
+    """Latest JPEG from the H.264 preview buffer (browser /vision_frame path)."""
+    if people is None:
+        return None
+    preview = getattr(people, "_preview", None)
+    if preview is None or not hasattr(preview, "jpeg_snapshot"):
+        return None
+    try:
+        data = preview.jpeg_snapshot(annotated=False)
+    except Exception:
+        return None
+    return data or None
 
 
 def _encode_jpeg(frame: object) -> bytes | None:

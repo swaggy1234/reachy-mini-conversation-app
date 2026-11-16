@@ -346,7 +346,10 @@ def run(
     from reachy_mini_conversation_app.group_attention import SoundDirectionReader
 
     def face_bearing(u: int, v: int) -> float:
-        pose = robot.look_at_image(u, v, perform_movement=False)
+        try:
+            pose = robot.look_at_image(u, v, perform_movement=False)
+        except Exception as exc:
+            raise RuntimeError(f"look_at_image failed for bearing ({u},{v}): {exc}") from exc
         return math.atan2(float(pose[1, 0]), float(pose[0, 0]))
 
     people = PeopleGaze(

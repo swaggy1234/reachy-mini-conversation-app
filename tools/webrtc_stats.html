@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Reachy WebRTC getStats diagnostic</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font:13px/1.45 ui-sans-serif, system-ui, sans-serif; background:#0e1116; color:#e8ecf1; }
+  header { padding:10px 14px; border-bottom:1px solid #2a3140; background:#0a0d12; display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  input, button { background:#171b22; color:#e8ecf1; border:1px solid #2a3140; border-radius:6px; padding:6px 10px; }
+  button { cursor:pointer; }
+  main { display:grid; grid-template-columns: 1.2fr 1fr; gap:12px; padding:12px; }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .card { background:#171b22; border:1px solid #2a3140; border-radius:10px; padding:10px; }
+  video { width:100%; background:#000; border-radius:8px; aspect-ratio:16/9; object-fit:contain; }
+  table { width:100%; border-collapse:collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid #2a3140; }
+  th { color:#9aa7b8; font-weight:600; }
+  .muted { color:#9aa7b8; }
+  .bad { color:#e35d6a; }
+  .ok { color:#3ecf8e; }
+  pre { white-space:pre-wrap; font:12px ui-monospace, Menlo, monospace; max-height:40vh; overflow:auto; }
+</style>
+</head>
+<body>
+<header>
+  <strong>WebRTC getStats diagnostic</strong>
+  <label>Signalling host <input id="host" value="192.168.1.141" size="16"/></label>
+  <button id="start" type="button">Connect</button>
+  <button id="stop" type="button">Stop</button>
+  <button id="download" type="button">Download JSONL</button>
+  <span id="status" class="muted">idle — opens one browser consumer (do not overlap with unintended sessions)</span>
+</header>
+<main>
+  <div class="card">
+    <video id="live" autoplay playsinline muted></video>
+    <p class="muted">Presented FPS is counted from <code>requestVideoFrameCallback</code> over each 1s poll window (0 during freezes). Animation timers are not used as camera FPS.</p>
+  </div>
+  <div class="card">
+    <table>
+      <tbody id="stats-body"></tbody>
+    </table>
+    <h3 class="muted">Unsupported / missing</h3>
+    <ul id="missing"></ul>
+    <h3 class="muted">Notes</h3>
+    <pre id="notes"></pre>
+  </div>
+</main>
+<script type="module">
+/**
+ * Standalone browser consumer for Reachy daemon webrtcsink signalling (:8443).
+ * Collects inbound-rtp / candidate-pair stats once per second as rate deltas.
+ *
+ * This page is itself a WebRTC consumer. Use alone for browser-path baseline,
+ * or intentionally with SDK get_frame for dual-consumer tests.
+ */
+import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
+
+const video = document.getElementById("live");
+const statusEl = document.getElementById("status");
+const body = document.getElementById("stats-body");
+const missingEl = document.getElementById("missing");
+const notesEl = document.getElementById("notes");
+
+let api = null;
+let connectionListener = null;
+let peerListener = null;
+let session = null;
+let pollTimer = null;
+let prevInbound = null;
+let prevPair = null;
+let prevPollAt = null;
+let samples = [];
+let rvfcSupported = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
+let rvfcHandle = null;
+let presentedSincePoll = 0;
+let presentedWindowStart = 0;
+
+function setStatus(text, ok = true) {
+  statusEl.textContent = text;
+  statusEl.className = ok ? "ok" : "bad";
+  window.__REACHY_WEBRTC_STATUS__ = text;
+}
+
+function publishDebug() {
+  window.__REACHY_WEBRTC_DEBUG__ = {
+    status: statusEl.textContent,
+    sampleCount: samples.length,
+    hasApi: !!api,
+    hasSession: !!session,
+    producers: api ? api.getAvailableProducers().map((p) => ({ id: p.id, meta: p.meta })) : [],
+  };
+}
+
+function fmt(v, digits = 2) {
+  if (v == null || Number.isNaN(v)) return null;
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : v.toFixed(digits);
+  return String(v);
+}
+
+function rate(curr, previous, key, dt) {
+  if (curr == null || previous == null || !(dt > 0)) return null;
+  if (curr[key] == null || previous[key] == null) return null;
+  return (Number(curr[key]) - Number(previous[key])) / dt;
+}
+
+function delta(curr, previous, key) {
+  if (curr == null || previous == null) return null;
+  if (curr[key] == null || previous[key] == null) return null;
+  return Number(curr[key]) - Number(previous[key]);
+}
+
+function findInboundVideo(stats) {
+  for (const s of stats.values()) {
+    if (s.type === "inbound-rtp" && (s.kind === "video" || s.mediaType === "video")) return s;
+  }
+  return null;
+}
+
+function findCandidatePair(stats) {
+  for (const s of stats.values()) {
+    if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") return s;
+  }
+  for (const s of stats.values()) {
+    if (s.type === "candidate-pair" && s.nominated) return s;
+  }
+  return null;
+}
+
+function stopPresentedFrames() {
+  if (rvfcHandle != null && typeof video.cancelVideoFrameCallback === "function") {
+    try { video.cancelVideoFrameCallback(rvfcHandle); } catch (_) {}
+  }
+  rvfcHandle = null;
+  presentedSincePoll = 0;
+  presentedWindowStart = 0;
+}
+
+function hookPresentedFrames() {
+  stopPresentedFrames();
+  if (!rvfcSupported) return;
+  presentedSincePoll = 0;
+  presentedWindowStart = performance.now() / 1000;
+  const tick = () => {
+    presentedSincePoll += 1;
+    rvfcHandle = video.requestVideoFrameCallback(tick);
+  };
+  rvfcHandle = video.requestVideoFrameCallback(tick);
+}
+
+function takePresentedFps(now) {
+  if (!rvfcSupported) return null;
+  const start = presentedWindowStart || now;
+  const dt = now - start;
+  const fps = dt > 0 ? presentedSincePoll / dt : 0;
+  // Reset window every poll so a freeze reports 0 on the next tick, not a stale value.
+  presentedSincePoll = 0;
+  presentedWindowStart = now;
+  return fps;
+}
+
+function render(sample) {
+  const rows = [
+    ["framesReceived/s", fmt(sample.framesReceivedPerSec)],
+    ["framesDecoded/s", fmt(sample.framesDecodedPerSec)],
+    ["framesDropped Δ/s", fmt(sample.framesDroppedPerSec)],
+    ["framesPerSecond (stat)", fmt(sample.framesPerSecond)],
+    ["presented FPS (rvfc)", sample.presentedFps == null ? null : fmt(sample.presentedFps)],
+    ["freezeCount", sample.freezeCount],
+    ["totalFreezesDuration (s)", fmt(sample.totalFreezesDuration)],
+    ["packetsReceived/s", fmt(sample.packetsReceivedPerSec)],
+    ["packetsLost Δ/s", fmt(sample.packetsLostPerSec)],
+    ["jitter (s)", fmt(sample.jitter, 4)],
+    ["jitterBuffer avg delay (s/frame)", fmt(sample.jitterBufferAvgDelaySec, 4)],
+    ["jitterBufferEmitted Δ", sample.jitterBufferEmittedDelta],
+    ["totalDecodeTime Δ (s)", fmt(sample.totalDecodeTimeDelta, 4)],
+    ["incoming bitrate (bits/s)", fmt(sample.incomingBitrateBps, 0)],
+    ["bytesReceived/s", fmt(sample.bytesReceivedPerSec, 0)],
+    ["currentRoundTripTime (s)", fmt(sample.currentRoundTripTime, 4)],
+    ["candidate pair", sample.candidatePairSummary],
+  ];
+  body.innerHTML = rows.map(([k, v]) => {
+    const shown = v == null || v === "" ? "<span class='muted'>unsupported / n/a</span>" : String(v);
+    return `<tr><th>${k}</th><td>${shown}</td></tr>`;
+  }).join("");
+  missingEl.innerHTML = (sample.unsupported || []).map((x) => `<li>${x}</li>`).join("")
+    || "<li class='muted'>none this tick</li>";
+}
+
+async function pollStats() {
+  const pc = session?.rtcPeerConnection;
+  if (!pc) return;
+  const report = await pc.getStats();
+  const inbound = findInboundVideo(report);
+  const pair = findCandidatePair(report);
+  const now = performance.now() / 1000;
+  const unsupported = [];
+  if (!inbound) unsupported.push("inbound-rtp video");
+  const fields = [
+    "framesReceived", "framesDecoded", "framesDropped", "framesPerSecond",
+    "freezeCount", "totalFreezesDuration", "packetsReceived", "packetsLost",
+    "jitter", "jitterBufferDelay", "jitterBufferEmittedCount", "totalDecodeTime",
+    "bytesReceived",
+  ];
+  for (const f of fields) {
+    if (inbound && inbound[f] == null) unsupported.push(`inbound-rtp.${f}`);
+  }
+  if (!pair) unsupported.push("nominated candidate-pair");
+  if (pair && pair.currentRoundTripTime == null) unsupported.push("candidate-pair.currentRoundTripTime");
+  if (!rvfcSupported) unsupported.push("requestVideoFrameCallback");
+
+  const sample = {
+    t: now,
+    unsupported,
+    framesPerSecond: inbound?.framesPerSecond ?? null,
+    freezeCount: inbound?.freezeCount ?? null,
+    totalFreezesDuration: inbound?.totalFreezesDuration ?? null,
+    jitter: inbound?.jitter ?? null,
+    currentRoundTripTime: pair?.currentRoundTripTime ?? null,
+    candidatePairSummary: pair
+      ? `${pair.localCandidateId || "?"} → ${pair.remoteCandidateId || "?"} state=${pair.state}`
+      : null,
+    presentedFps: takePresentedFps(now),
+  };
+
+  if (prevInbound && inbound && prevPollAt != null) {
+    const dt = now - prevPollAt;
+    sample.framesReceivedPerSec = rate(inbound, prevInbound, "framesReceived", dt);
+    sample.framesDecodedPerSec = rate(inbound, prevInbound, "framesDecoded", dt);
+    sample.framesDroppedPerSec = rate(inbound, prevInbound, "framesDropped", dt);
+    sample.packetsReceivedPerSec = rate(inbound, prevInbound, "packetsReceived", dt);
+    sample.packetsLostPerSec = rate(inbound, prevInbound, "packetsLost", dt);
+    sample.bytesReceivedPerSec = rate(inbound, prevInbound, "bytesReceived", dt);
+    // Incoming video bandwidth from bytesReceived (not availableOutgoingBitrate).
+    sample.incomingBitrateBps = sample.bytesReceivedPerSec == null
+      ? null
+      : sample.bytesReceivedPerSec * 8;
+    sample.totalDecodeTimeDelta = delta(inbound, prevInbound, "totalDecodeTime");
+
+    // jitterBufferDelay is cumulative seconds; convert to average delay per emitted frame.
+    const delayDelta = delta(inbound, prevInbound, "jitterBufferDelay");
+    const emittedDelta = delta(inbound, prevInbound, "jitterBufferEmittedCount");
+    sample.jitterBufferEmittedDelta = emittedDelta;
+    if (delayDelta != null && emittedDelta != null && emittedDelta > 0) {
+      sample.jitterBufferAvgDelaySec = delayDelta / emittedDelta;
+    } else if (delayDelta != null && emittedDelta === 0) {
+      sample.jitterBufferAvgDelaySec = null;
+      unsupported.push("jitterBuffer avg delay (no frames emitted in window)");
+    } else {
+      sample.jitterBufferAvgDelaySec = null;
+    }
+  }
+
+  samples.push(sample);
+  render(sample);
+  prevInbound = inbound;
+  prevPair = pair;
+  prevPollAt = now;
+  publishDebug();
+}
+
+function attachProducer(producer) {
+  if (session || !api) return;
+  setStatus("negotiating " + (producer.meta?.name || producer.id) + "…");
+  publishDebug();
+  session = api.createConsumerSessionWithOfferOptions(producer.id, {
+    offerToReceiveAudio: false,
+    offerToReceiveVideo: true,
+  });
+  session.addEventListener("error", (ev) => {
+    setStatus("error: " + (ev.message || ev.type), false);
+    window.__REACHY_WEBRTC_LAST_ERROR__ = ev.message || String(ev.type);
+    publishDebug();
+  });
+  session.addEventListener("closed", () => {
+    if (session) setStatus("stream closed", false);
+    session = null;
+    publishDebug();
+  });
+  session.addEventListener("streamsChanged", () => {
+    const streams = session.streams;
+    if (!streams.length) return;
+    video.srcObject = new MediaStream(streams[0].getVideoTracks());
+    video.play().catch(() => {});
+    setStatus("live — sampling getStats @ 1 Hz");
+    hookPresentedFrames();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollStats, 1000);
+    // Prime first sample quickly so short runs are not empty.
+    pollStats().catch(() => {});
+    publishDebug();
+  });
+  session.connect();
+}
+
+/**
+ * Fully tear down consumer + signalling.
+ * GstWebRTCAPI has no public disconnect(); disable auto-reconnect then close the channel.
+ */
+function fullShutdown() {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = null;
+  stopPresentedFrames();
+
+  try { session?.close?.(); } catch (_) {}
+  session = null;
+
+  if (api) {
+    // Prevent connectChannel auto-retry after ws close (default reconnectionTimeout=2500).
+    try {
+      if (api._config) api._config.reconnectionTimeout = 0;
+    } catch (_) {}
+    try { api._channel?.closeAllConsumerSessions?.(); } catch (_) {}
+    try {
+      const channel = api._channel;
+      if (channel) {
+        api._channel = null;
+        channel.close();
+      }
+    } catch (_) {}
+    try {
+      if (connectionListener) api.unregisterConnectionListener(connectionListener);
+      api.unregisterAllConnectionListeners();
+    } catch (_) {}
+    try {
+      if (peerListener) api.unregisterPeerListener(peerListener);
+      api.unregisterAllPeerListeners();
+    } catch (_) {}
+  }
+  api = null;
+  connectionListener = null;
+  peerListener = null;
+  prevInbound = null;
+  prevPair = null;
+  prevPollAt = null;
+  video.srcObject = null;
+}
+
+let autoStopTimer = null;
+let uploadPromise = null;
+
+async function uploadResults(name, host, seconds) {
+  const res = await fetch("/upload-results", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, host, seconds, samples }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || ("upload HTTP " + res.status));
+  return body;
+}
+
+function startConnection(host) {
+  fullShutdown();
+  samples = [];
+  notesEl.textContent =
+    "Connecting to ws://" + host + ":8443 — this is a real media consumer.\n" +
+    "Incoming bitrate = 8 * ΔbytesReceived / Δt.\n" +
+    "jitterBuffer avg delay = ΔjitterBufferDelay / ΔjitterBufferEmittedCount.\n" +
+    "Presented FPS is per-poll-window; freezes report 0.\n" +
+    "Conversation app people-camera polls ~20 Hz, so even a perfect 30 FPS producer " +
+    "is observed at most ~20 unique get_frame() deliveries unless poll rate changes.";
+  connectionListener = {
+    connected() { setStatus("signalling connected — waiting for producer…"); },
+    disconnected() { setStatus("signalling disconnected", false); },
+  };
+  peerListener = {
+    producerAdded(p) { attachProducer(p); },
+    producerRemoved() {},
+  };
+  api = new GstWebRTCAPI({
+    signalingServerUrl: "ws://" + host + ":8443",
+    meta: { name: "reachy-webrtc-stats" },
+    webrtcConfig: { iceTransportPolicy: "all", bundlePolicy: "max-bundle" },
+    // Keep reconnect off unless the user clicks Connect again.
+    reconnectionTimeout: 0,
+  });
+  api.registerConnectionListener(connectionListener);
+  api.registerPeerListener(peerListener);
+  publishDebug();
+  // Producers may already be present, or arrive via peerListener.
+  const existing = api.getAvailableProducers();
+  if (existing.length) {
+    for (const p of existing) attachProducer(p);
+  } else {
+    setStatus("signalling starting — waiting for producer list…");
+  }
+}
+
+document.getElementById("start").onclick = () => {
+  startConnection(document.getElementById("host").value.trim());
+};
+
+document.getElementById("stop").onclick = async () => {
+  if (autoStopTimer) { clearTimeout(autoStopTimer); autoStopTimer = null; }
+  fullShutdown();
+  setStatus("stopped — signalling closed, listeners cleared");
+};
+
+document.getElementById("download").onclick = () => {
+  const blob = new Blob(samples.map((s) => JSON.stringify(s) + "\n"), { type: "application/x-ndjson" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "reachy-webrtc-stats.jsonl";
+  a.click();
+};
+
+notesEl.textContent =
+  "Rates are counter deltas / Δt.\n" +
+  "Incoming bitrate uses bytesReceived (not availableOutgoingBitrate).\n" +
+  "jitterBuffer delay is reported as average seconds/frame over the poll window.\n" +
+  "Presented FPS uses rvfc counts in the current poll window (0 if no frames).\n" +
+  "App get_frame poll is ~20 Hz in production — that caps observed SDK FPS below a 30 FPS producer.";
+
+// Autostart for headless/automated collection:
+//   ?autostart=1&host=192.168.1.141&seconds=120&out=testA
+(async () => {
+  const params = new URLSearchParams(location.search);
+  if (params.get("autostart") !== "1") return;
+  const host = params.get("host") || document.getElementById("host").value.trim();
+  const seconds = Math.max(5, Number(params.get("seconds") || 120));
+  const out = params.get("out") || "webrtc-stats";
+  document.getElementById("host").value = host;
+  window.__REACHY_WEBRTC_DONE__ = false;
+  window.__REACHY_WEBRTC_META__ = { host, seconds, out };
+  startConnection(host);
+  setStatus(`autostart — collecting ${seconds}s as ${out}`);
+  autoStopTimer = setTimeout(async () => {
+    try {
+      const result = await uploadResults(out, host, seconds);
+      window.__REACHY_WEBRTC_UPLOAD__ = result;
+      setStatus(`uploaded ${result.count || 0} samples → ${result.path || out}`);
+    } catch (err) {
+      window.__REACHY_WEBRTC_UPLOAD_ERROR__ = String(err);
+      setStatus("upload failed: " + err, false);
+    } finally {
+      fullShutdown();
+      window.__REACHY_WEBRTC_DONE__ = true;
+    }
+  }, seconds * 1000);
+})();
+</script>
+</body>
+</html>
+

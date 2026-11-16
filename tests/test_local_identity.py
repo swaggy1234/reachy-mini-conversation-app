@@ -175,13 +175,17 @@ def test_introduction_departure_and_return_restore_personal_context(
         assert tracker.memory_owner() is None
         assert "soccer" not in tracker.speaker_card()
         boxes.append((50, 50, 80, 80))
-        for _ in range(2):
+        # Strong recognition accumulates votes then awaits conversational confirmation.
+        for _ in range(people.FACE_MATCH_VOTES + 1):
             clock[0] += 0.45
             tracker._step()
             assert tracker._face_future is not None
             tracker._face_future.result(timeout=2)
-        # Session tracking keeps Person 1; named recognition restores Sraghvi.
         assert tracker.tracks()[0].id == 1
+        prompt = tracker.poll_identity_prompt()
+        assert prompt is not None
+        assert prompt.get("candidate_name") == "Sraghvi"
+        tracker.answer_identity_prompt(yes=True)
         assert tracker.memory_owner() == "Sraghvi"
         assert "Likes soccer" in tracker.speaker_card()
         assert "12:00" in tracker.speaker_card()
@@ -229,12 +233,12 @@ def test_slow_recognition_does_not_block_face_observations(
     tracker._identity_store.enroll("Sraghvi", _face())
     entered, release = Event(), Event()
 
-    def slow_match(image: np.ndarray, *args: object, **kwargs: object) -> FaceMatch:
+    def slow_score(*, embedding: object) -> list[tuple[int, str, float]]:
         entered.set()
         assert release.wait(timeout=2)
-        return FaceMatch(1, "Sraghvi", 0.9)
+        return [(1, "Sraghvi", 0.9)]
 
-    monkeypatch.setattr(tracker._identity_store, "match_face", slow_match)
+    monkeypatch.setattr(tracker._identity_store, "score_face_profiles", slow_score)
     monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
     try:
         tracker._step()
@@ -352,12 +356,15 @@ def test_camera_gap_during_introduction_and_restart_restore_memory(
         tracker.stop()
     restarted = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
-        # Need FACE_MATCH_VOTES consecutive matches before the name sticks.
-        for _ in range(people.FACE_MATCH_VOTES):
+        # Strong votes queue confirmation; confirmed only after conversational yes.
+        for _ in range(people.FACE_MATCH_VOTES + 1):
             clock[0] += 0.45
             restarted._step()
             assert restarted._face_future is not None
             restarted._face_future.result(timeout=2)
+        prompt = restarted.poll_identity_prompt()
+        assert prompt is not None
+        restarted.answer_identity_prompt(yes=True)
         assert restarted.memory_owner() == "Sraghvi"
         assert "Likes soccer" in restarted.speaker_card()
     finally:

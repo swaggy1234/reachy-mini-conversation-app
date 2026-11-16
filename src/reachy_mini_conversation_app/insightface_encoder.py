@@ -1,0 +1,107 @@
+"""Optional InsightFace buffalo_l encoder for production recognition.
+
+Detection/tracking stay on YOLO. This module only embeds already-cropped faces.
+Enabled with REACHY_MINI_FACE_BACKEND=insightface.
+
+Embeddings are a different space from DeepFace ArcFace — store under model tag
+``insightface-buffalo_l`` and re-enroll guests (or import experiment templates).
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Any
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+logger = logging.getLogger(__name__)
+
+INSIGHTFACE_MODEL_TAG = "insightface-buffalo_l"
+_PACK = "buffalo_l"
+
+_lock = threading.Lock()
+_app: Any = None
+_provider: str = "uninitialized"
+
+
+def provider_name() -> str:
+    return _provider
+
+
+def _ensure_app() -> Any:
+    global _app, _provider
+    with _lock:
+        if _app is not None:
+            return _app
+        from insightface.app import FaceAnalysis
+
+        app = FaceAnalysis(
+            name=_PACK,
+            allowed_modules=["detection", "recognition"],
+        )
+        # ctx_id=0 → ORT auto (CoreML on this Mac when available).
+        app.prepare(ctx_id=0, det_size=(640, 640))
+        _app = app
+        try:
+            import onnxruntime as ort
+
+            available = ort.get_available_providers()
+            for preferred in (
+                "CoreMLExecutionProvider",
+                "CUDAExecutionProvider",
+                "CPUExecutionProvider",
+            ):
+                if preferred in available:
+                    _provider = preferred
+                    break
+            else:
+                _provider = str(available)
+        except Exception:
+            _provider = "unknown"
+        logger.info("InsightFace FaceAnalysis ready (%s) provider=%s", _PACK, _provider)
+        return _app
+
+
+def warm_insightface() -> None:
+    """Load models once; safe to call from a background thread."""
+    app = _ensure_app()
+    dummy = np.zeros((160, 160, 3), dtype=np.uint8)
+    _ = app.get(dummy)
+
+
+def encode_face_crop(image: NDArray[np.uint8]) -> NDArray[np.float32]:
+    """Return one L2-normalized InsightFace embedding for a BGR/RGB face crop.
+
+    Crops from YOLO are often tight; pad and run detector+recognition on the
+    padded crop. Falls back to a full get() on the pad when needed.
+    """
+    if image.size == 0 or image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("A color face image is required")
+    app = _ensure_app()
+    arr = np.ascontiguousarray(image, dtype=np.uint8)
+    # Pad so SCRFD still sees context (tight YOLO crops often fail bare).
+    h, w = arr.shape[:2]
+    pad = max(16, int(0.35 * max(h, w)))
+    padded = cv2.copyMakeBorder(arr, pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+    with _lock:
+        faces = app.get(padded)
+    if not faces:
+        # Last resort: try the raw crop.
+        with _lock:
+            faces = app.get(arr)
+    if not faces:
+        raise ValueError("InsightFace found no face in the crop")
+    face = max(faces, key=lambda f: float(getattr(f, "det_score", 0.0) or 0.0))
+    emb = getattr(face, "normed_embedding", None)
+    if emb is None:
+        emb = getattr(face, "embedding", None)
+    if emb is None:
+        raise ValueError("InsightFace returned no embedding")
+    vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vec))
+    if vec.size == 0 or not np.isfinite(norm) or norm <= 0:
+        raise ValueError("InsightFace returned an invalid embedding")
+    return (vec / norm).astype(np.float32, copy=False)

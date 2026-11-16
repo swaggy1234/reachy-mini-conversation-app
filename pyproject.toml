@@ -27,6 +27,8 @@ dependencies = [
     #Local face recognition. DeepFace supplies detection and ArcFace; YuNet is not used.
     "opencv-contrib-python-headless>=4.10,<5",
     "deepface>=0.0.102",
+    # onnxruntime>=1.20 ships only macosx_14 wheels; this laptop is macOS 13.
+    "onnxruntime>=1.16,<1.20",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +50,8 @@ reachy-mini-conversation-app = "reachy_mini_conversation_app.main:main"
 
 [tool.uv]
 exclude-newer = "7 days"
+# DeepFace pulls newest onnxruntime; pin below macOS 14-only wheels.
+override-dependencies = ["onnxruntime>=1.16,<1.20"]
 
 [tool.uv.exclude-newer-package]
 "reachy-mini" = false

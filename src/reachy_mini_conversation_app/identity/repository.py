@@ -92,6 +92,10 @@ class LocalIdentityStore:
                     "profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, "
                     "text TEXT NOT NULL, created_at INTEGER NOT NULL)"
                 )
+            # Quarantine / learning tables (additive; never deletes existing vectors).
+            from reachy_mini_conversation_app.identity.gallery import FaceGallery
+
+            FaceGallery.ensure_schema(connection)
         self.database_path.chmod(0o600)
 
     def has_voice_profiles(self) -> bool:
@@ -193,8 +197,9 @@ class LocalIdentityStore:
                     (seen, seen, profile_id),
                 )
             connection.execute(
-                "INSERT INTO face_vectors(profile_id, embedding, model) VALUES (?, ?, ?)",
-                (profile_id, face.tobytes(), FACE_MODEL),
+                "INSERT INTO face_vectors(profile_id, embedding, model, trusted, quarantined, source, created_at) "
+                "VALUES (?, ?, ?, 1, 0, 'enrollment', ?)",
+                (profile_id, face.tobytes(), FACE_MODEL, seen),
             )
             connection.execute(
                 "DELETE FROM face_vectors WHERE profile_id = ? AND model = ? AND id NOT IN "
@@ -212,7 +217,8 @@ class LocalIdentityStore:
             rows = connection.execute(
                 "SELECT face_vectors.embedding FROM profiles "
                 "JOIN face_vectors ON profiles.id = face_vectors.profile_id "
-                "WHERE profiles.name = ? AND face_vectors.model = ?",
+                "WHERE profiles.name = ? AND face_vectors.model = ? "
+                "AND COALESCE(face_vectors.quarantined, 0) = 0",
                 (clean, FACE_MODEL),
             ).fetchall()
         best = None
@@ -262,8 +268,9 @@ class LocalIdentityStore:
             if best < floor:
                 return False
             connection.execute(
-                "INSERT INTO face_vectors(profile_id, embedding, model) VALUES (?, ?, ?)",
-                (profile_id, face.tobytes(), FACE_MODEL),
+                "INSERT INTO face_vectors(profile_id, embedding, model, trusted, quarantined, source, created_at) "
+                "VALUES (?, ?, ?, 0, 0, 'automatic_reinforce', ?)",
+                (profile_id, face.tobytes(), FACE_MODEL, int(time.time() * 1000)),
             )
             connection.execute(
                 "DELETE FROM face_vectors WHERE profile_id = ? AND model = ? AND id NOT IN "
@@ -357,26 +364,20 @@ class LocalIdentityStore:
             for row in rows
         ]
 
-    def match_face(
+    def score_face_profiles(
         self,
-        face_crop: NDArray[np.uint8],
         *,
-        embedding: NDArray[np.float32] | None = None,
-    ) -> FaceMatch | None:
-        """Match one face against the current model, rejecting weak or ambiguous scores.
-
-        Pass a precomputed ``embedding`` to avoid a second ArcFace forward (recognition
-        path already embeds for anonymous re-ID).
-        """
+        embedding: NDArray[np.float32],
+    ) -> list[tuple[int, str, float]]:
+        """Best non-quarantined template similarity per profile (no thresholding)."""
+        candidate = _normalise_embedding(embedding)
         with self._connect() as connection:
             rows = connection.execute(
                 "SELECT profiles.id, profiles.name, face_vectors.embedding FROM profiles "
-                "JOIN face_vectors ON profiles.id = face_vectors.profile_id WHERE face_vectors.model = ?",
+                "JOIN face_vectors ON profiles.id = face_vectors.profile_id "
+                "WHERE face_vectors.model = ? AND COALESCE(face_vectors.quarantined, 0) = 0",
                 (FACE_MODEL,),
             ).fetchall()
-        if not rows:
-            return None
-        candidate = embedding if embedding is not None else self.embed_face(face_crop)
         scores: dict[int, tuple[str, float]] = {}
         for profile_id, name, stored in rows:
             vector = np.frombuffer(stored, dtype=np.float32)
@@ -386,11 +387,26 @@ class LocalIdentityStore:
             previous = scores.get(int(profile_id))
             if previous is None or similarity > previous[1]:
                 scores[int(profile_id)] = (str(name), similarity)
-        ranked = sorted(scores.items(), key=lambda item: item[1][1], reverse=True)
+        return [(pid, name, sim) for pid, (name, sim) in scores.items()]
+
+    def match_face(
+        self,
+        face_crop: NDArray[np.uint8],
+        *,
+        embedding: NDArray[np.float32] | None = None,
+    ) -> FaceMatch | None:
+        """Match one face against the current model, rejecting weak or ambiguous scores.
+
+        Pass a precomputed ``embedding`` to avoid a second ArcFace forward (recognition
+        path already embeds for anonymous re-ID). Prefer IdentityManager for assignment.
+        """
+        candidate = embedding if embedding is not None else self.embed_face(face_crop)
+        score_list = self.score_face_profiles(embedding=candidate)
+        ranked = sorted(score_list, key=lambda item: item[2], reverse=True)
         if not ranked:
             return None
-        best_id, (best_name, best_similarity) = ranked[0]
-        second_similarity = ranked[1][1][1] if len(ranked) > 1 else None
+        best_id, best_name, best_similarity = ranked[0]
+        second_similarity = ranked[1][2] if len(ranked) > 1 else None
         if best_similarity < FACE_SIMILARITY_THRESHOLD:
             logger.info(
                 "Face near-miss: best=%s sim=%.3f (need >= %.2f)",
@@ -408,10 +424,12 @@ class LocalIdentityStore:
                 FACE_MATCH_MARGIN,
             )
             return None
-        profile_id, (name, similarity) = best_id, (best_name, best_similarity)
         with self._lock, self._connect() as connection:
-            connection.execute("UPDATE profiles SET last_seen = ? WHERE id = ?", (int(time.time() * 1000), profile_id))
-        return FaceMatch(profile_id, name, similarity)
+            connection.execute(
+                "UPDATE profiles SET last_seen = ? WHERE id = ?",
+                (int(time.time() * 1000), best_id),
+            )
+        return FaceMatch(best_id, best_name, best_similarity)
 
     def recognize_face(self, face_crop: NDArray[np.uint8]) -> str | None:
         """Return the matched name, or None when the face is unknown."""
