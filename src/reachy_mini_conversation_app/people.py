@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import json
+import math
 import time
 import asyncio
 import logging
@@ -69,6 +70,10 @@ from reachy_mini_conversation_app.identity_observability import (
     TrackSnapshot,
     get_observatory,
     label_from_evidence,
+)
+from reachy_mini_conversation_app.active_speaker_doa import (
+    ActiveSpeakerFuser,
+    DoAHintPoller,
 )
 
 
@@ -1878,6 +1883,38 @@ class PeopleGaze:
             if bearings:
                 with self._lock:
                     self._bearings, self._bearings_at = bearings, observed_at
+        # DoA↔face active speaker (by track id — works for Unknown / Person N).
+        doa_speaker: int | None = None
+        try:
+            hint = self._preview._doa_hint.snapshot()
+            fuse_tracks = [
+                {
+                    "id": track.id,
+                    "name": track.identity_name or f"Person {track.id}",
+                    "box": list(track.bounding_box),
+                }
+                for track in visible
+            ]
+            height_i, width_i = int(frame.shape[0]), int(frame.shape[1])
+            speech_gate = bool(hint.speech_detected) if hint.ok else False
+            if self._speech_active:
+                speech_gate = True
+            self._preview._vad_speech = bool(self._speech_active)
+            fused = self._preview._asd_fuser.fuse(
+                tracks=fuse_tracks,
+                width=width_i,
+                height=height_i,
+                doa_angle=hint.angle_rad if hint.ok else None,
+                speech_detected=speech_gate,
+                asd_scores=None,
+                asd_backend="doa_only",
+                camera_mirrored=False,
+            )
+            if fused.active_ids:
+                doa_speaker = int(fused.active_ids[0])
+        except Exception:
+            logger.debug("DoA speaker fuse skipped", exc_info=True)
+
         with self._lock:
             sound_speaker = self._attention.speaker if now - self._attention.speaker_at < 0.7 else None
             voice_speaker = (
@@ -1885,15 +1922,12 @@ class PeopleGaze:
                 if self._voice_name
                 else None
             )
-            # Reliable speaker only — never invent from largest face for gaze.
-            reliable = voice_speaker or sound_speaker
+            # Track-id speakers (DoA / voice) — identity name is optional.
+            reliable = voice_speaker or doa_speaker or sound_speaker
             if social_attention_enabled():
                 if reliable is not None:
-                    self._attention.set_reliable_speaker(
-                        reliable,
-                        confidence=0.9 if voice_speaker is not None else 0.85,
-                        now=now,
-                    )
+                    conf = 0.9 if voice_speaker is not None else (0.88 if doa_speaker is not None else 0.85)
+                    self._attention.set_reliable_speaker(reliable, confidence=conf, now=now)
                 elif self._speech_active and len(visible) != 1:
                     # Multi-person + no DoA/voice: keep addressee; clear speaker claim.
                     self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
@@ -2707,7 +2741,11 @@ class _FacePreview:
         self._hud: list[str] = []
         self._detections_stale = False
         self._camera_age = 0.0
-        self._overlay_json = b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"browser_h264"}'
+        self._overlay_json = (
+            b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"browser_h264",'
+            b'"asd":{"state":"silence","speech_detected_raw":false,"speech_detected_held":false,'
+            b'"active_ids":[],"active_names":[],"asd_backend":"doa_only","reason":"waiting"}}'
+        )
         self._lock = threading.Lock()
         self._server: ThreadingHTTPServer | None = None
         self._on_vision_frame = on_vision_frame
@@ -2719,6 +2757,23 @@ class _FacePreview:
         # h264 (default) = smooth native preview; mjpeg = SDK-frame diagnostic UI only.
         mode = os.environ.get("REACHY_MINI_PREVIEW_MODE", "h264").strip().lower()
         self._preview_mode = "mjpeg" if mode in {"mjpeg", "jpg", "jpeg", "sdk"} else "h264"
+        # Lightweight DoA→face speaking hint (no LR-ASD / no second WebRTC).
+        doa_url = f"http://{self._camera_host}:8000/api/state/doa"
+        self._asd_fuser = ActiveSpeakerFuser()
+        self._doa_hint = DoAHintPoller(doa_url, interval_s=0.2, timeout_s=0.25)
+        self._asd_overlay: dict[str, object] = {
+            "state": "silence",
+            "speech_detected_raw": False,
+            "speech_detected_held": False,
+            "doa_angle_rad": None,
+            "doa_calibrated_rad": None,
+            "doa_offset_rad": -0.40,
+            "active_ids": [],
+            "active_names": [],
+            "reason": "",
+            "asd_backend": "doa_only",
+        }
+        self._vad_speech = False
 
     def set_vision_source(self, source: str) -> None:
         self._vision_source = source
@@ -2753,18 +2808,83 @@ class _FacePreview:
                 markers.append("A")
             if track.id == speaker_id:
                 markers.append("S")
+            display_name = track.identity_name or f"Person {track.id}"
             overlay_tracks.append(
                 {
                     "id": track.id,
-                    "name": track.identity_name or "Unknown",
+                    "name": display_name,
                     "box": [int(x), int(y), int(box_w), int(box_h)],
                     "markers": "".join(markers),
                     "stale": bool(detections_stale),
                     "named": track.identity_name is not None,
                     "gaze": track.id == gaze_id,
                     "landmarks": track.landmarks,
+                    "speaking": False,
                 }
             )
+        # Cheap DoA↔face fusion for overlay only (no AV / no torch).
+        hint = self._doa_hint.snapshot()
+        try:
+            speech_gate = bool(hint.speech_detected) if hint.ok else False
+            if getattr(self, "_vad_speech", False):
+                speech_gate = True
+            fused = self._asd_fuser.fuse(
+                tracks=overlay_tracks,
+                width=int(width),
+                height=int(height),
+                doa_angle=hint.angle_rad if hint.ok else None,
+                speech_detected=speech_gate,
+                asd_scores=None,
+                asd_backend="doa_only",
+                camera_mirrored=False,
+            )
+            # Trust fuser: multi-face DoA is allowed only when angular margin is clear.
+            active = set(fused.active_ids)
+            score_by_id = {s.track_id: s for s in fused.tracks}
+            for tr in overlay_tracks:
+                tid = int(tr["id"])
+                speaking = tid in active
+                tr["speaking"] = speaking
+                scored = score_by_id.get(tid)
+                if scored is not None:
+                    tr["face_bearing_deg"] = round(math.degrees(scored.face_bearing_rad), 1)
+                    tr["angular_error_deg"] = (
+                        None
+                        if scored.angular_error_rad is None
+                        else round(math.degrees(scored.angular_error_rad), 1)
+                    )
+                    tr["decide_note"] = scored.decide_note
+            active_names = [
+                str(tr.get("name") or f"Person {tr['id']}")
+                for tr in overlay_tracks
+                if tr.get("speaking")
+            ]
+            state = fused.state.value if hasattr(fused.state, "value") else str(fused.state)
+            reason = fused.reason
+            asd_overlay: dict[str, object] = {
+                "state": state,
+                "speech_detected_raw": fused.speech_detected_raw,
+                "speech_detected_held": fused.speech_detected_held,
+                "doa_angle_rad": fused.doa_angle,
+                "doa_calibrated_rad": fused.doa_calibrated,
+                "doa_offset_rad": fused.doa_offset_rad,
+                "active_ids": list(active),
+                "active_names": active_names,
+                "reason": reason,
+                "asd_backend": "doa_only",
+                "neural_asd_available": False,
+                "neural_asd_reason": (
+                    "LR-ASD not wired on :8765; multi-face uses calibrated DoA with "
+                    "angular-margin gate (ambiguous bearings stay unknown)"
+                ),
+                "doa_ok": hint.ok,
+                "doa_error": hint.error,
+                "doa_latency_ms": round(hint.latency_ms, 1),
+            }
+        except Exception as exc:  # noqa: BLE001 — never break overlay publish
+            logger.debug("ASD overlay fuse skipped: %s", exc)
+            asd_overlay = dict(self._asd_overlay)
+            asd_overlay["reason"] = f"fuse_error:{exc}"
         source = self._vision_source
         hud = [
             f"source={source}  frame={frame_id}  age={camera_age:.2f}s",
@@ -2787,6 +2907,11 @@ class _FacePreview:
                 f"addressee={addressee_id or '-'}  gaze={gaze_id or '-'}"
             )
             hud.append(f"why={reason}  switch={switch_age:.1f}s ago")
+        speaking_names = asd_overlay.get("active_names") or []
+        if speaking_names:
+            hud.append("speaking: " + ", ".join(str(n) for n in speaking_names))
+        else:
+            hud.append(f"speaking: — ({asd_overlay.get('state', 'silence')})")
         try:
             from .face_embeddings import face_backend as _face_backend
 
@@ -2802,6 +2927,7 @@ class _FacePreview:
             "frame_id": int(frame_id),
             "source": source,
             "face_backend": backend_name,
+            "asd": asd_overlay,
         }
         with self._lock:
             self._image = image
@@ -2811,6 +2937,7 @@ class _FacePreview:
             self._hud = hud
             self._detections_stale = bool(detections_stale)
             self._camera_age = float(camera_age)
+            self._asd_overlay = asd_overlay
             self._overlay_json = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
     def jpeg_snapshot(self, *, annotated: bool = False) -> bytes:
@@ -2843,16 +2970,25 @@ class _FacePreview:
                 if not isinstance(box, list) or len(box) < 4:
                     continue
                 x, y, box_w, box_h = (int(round(float(v) * scale)) for v in box[:4])
-                color = (85, 85, 255) if track.get("stale") or stale else (
-                    (255, 220, 0) if track.get("gaze") else ((40, 200, 40) if track.get("named") else (255, 180, 0))
-                )
+                speaking = bool(track.get("speaking"))
+                if speaking:
+                    color = (80, 210, 80)
+                elif track.get("stale") or stale:
+                    color = (85, 85, 255)
+                elif track.get("gaze"):
+                    color = (255, 220, 0)
+                elif track.get("named"):
+                    color = (40, 200, 40)
+                else:
+                    color = (255, 180, 0)
                 cv2.rectangle(canvas, (x, y), (x + box_w, y + box_h), color, 2)
                 # Session track ids climb as faces leave/re-enter; don't show them on named people.
                 name = track.get("name") or "?"
                 tid = track.get("id", "?")
                 mark = track.get("markers") or ""
                 prefix = f"[{mark}] " if mark else ""
-                label = f"{prefix}{name}" if name not in {"?", "Unknown", None} else f"{prefix}Person {tid}"
+                base = f"{prefix}{name}" if name not in {"?", "Unknown", None} else f"{prefix}Person {tid}"
+                label = f"{base} speaking" if speaking else base
                 cv2.putText(
                     canvas,
                     label.strip(),
@@ -3013,6 +3149,8 @@ pollOverlay();
   #tracks{{margin-top:12px}}
   .track{{padding:8px;border:1px solid #334155;border-radius:6px;margin-bottom:8px;cursor:pointer}}
   .track.selected{{border-color:var(--accent)}}
+  .track.speaking{{border-color:#3dd68c;color:#3dd68c;font-weight:600}}
+  #asdState{{font:600 15px/1.2 "IBM Plex Sans",system-ui,sans-serif;color:#3dd68c;margin:8px 0 4px}}
   a{{color:var(--accent)}}
   .warn{{color:var(--warn);font-size:12px;margin-top:12px}}
 </style>
@@ -3024,8 +3162,13 @@ pollOverlay();
   </div>
   <aside id="side">
     <h1>Face insight</h1>
-    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace (buffalo_l). Yellow dots = landmarks (eyes / nose / mouth). Keep only this tab open for the camera.</p>
+    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace. Yellow dots = landmarks. Neural ASD needs synced robot mic + ~25 Hz crops (not available on this video-only tab). Keep only this tab open for the camera.</p>
     <div id="status">connecting…</div>
+    <div id="asdState">speaking: —</div>
+    <div class="stat"><span>Neural ASD</span><b id="neural">unavailable</b></div>
+    <div class="stat"><span>Speech raw / held</span><b id="speech">—</b></div>
+    <div class="stat"><span>DoA cal</span><b id="doacal">—</b></div>
+    <div class="stat"><span>ASD state</span><b id="asd">—</b></div>
     <div class="stat"><span>Backend</span><b id="backend">—</b></div>
     <div class="stat"><span>Source</span><b id="source">—</b></div>
     <div class="stat"><span>Frame age</span><b id="age">—</b></div>
@@ -3194,9 +3337,11 @@ function drawOverlay(data) {{
     if (box.length < 4) continue;
     const [x, yy, w, h] = box;
     const dx = mxBox(x, w);
-    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#3dd6c6" : "#6ea8fe"));
+    const speaking = !!t.speaking;
+    const color = speaking ? "#3dd68c"
+      : (t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#3dd6c6" : "#6ea8fe")));
     ctx.strokeStyle = color;
-    ctx.lineWidth = (t.gaze || t.id === selectedTrack) ? 3 : 2;
+    ctx.lineWidth = (speaking || t.gaze || t.id === selectedTrack) ? 3 : 2;
     ctx.strokeRect(ox + dx * fit, oy + yy * fit, w * fit, h * fit);
     // InsightFace 5-point landmarks (eyes, nose tip, mouth corners) — same as the tester.
     if (t.landmarks && t.landmarks.length) {{
@@ -3212,9 +3357,33 @@ function drawOverlay(data) {{
     ctx.font = "13px IBM Plex Sans, system-ui, sans-serif";
     const name = t.name || "?";
     const mark = t.markers ? "[" + t.markers + "] " : "";
-    const label = mark + (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
+    const who = (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
+    const label = mark + who + (speaking ? " · speaking" : "");
     ctx.fillText(label, ox + dx * fit, Math.max(14, oy + yy * fit - 6));
   }}
+  const asd = data.asd || {{}};
+  const names = (asd.active_names && asd.active_names.length)
+    ? asd.active_names.join(", ")
+    : "—";
+  const neuralOk = !!asd.neural_asd_available;
+  const backend = asd.asd_backend || (neuralOk ? "lrasd" : "doa_only");
+  document.getElementById("asdState").textContent = "speaking: " + names
+    + (names !== "—" ? "" : (" (" + (asd.state || "silence") + ")"));
+  const neuralEl = document.getElementById("neural");
+  if (neuralEl) {{
+    neuralEl.textContent = neuralOk ? ("available · " + backend) : ("DoA margin · " + backend);
+    neuralEl.style.color = names !== "—" ? "#3dd68c" : (neuralOk ? "#3dd68c" : "#f0a060");
+  }}
+  const speechRaw = asd.speech_detected_raw;
+  const speechHeld = asd.speech_detected_held;
+  document.getElementById("speech").textContent =
+    (speechRaw == null ? "—" : String(speechRaw)) + " / " +
+    (speechHeld == null ? "—" : String(speechHeld));
+  const cal = asd.doa_calibrated_rad;
+  document.getElementById("doacal").textContent = cal == null
+    ? "—"
+    : (Number(cal).toFixed(3) + " rad (" + (Number(cal) * 180 / Math.PI).toFixed(1) + "°)");
+  document.getElementById("asd").textContent = asd.state || "—";
   document.getElementById("backend").textContent = data.face_backend || "—";
   document.getElementById("source").textContent = data.source || "—";
   document.getElementById("age").textContent = (data.camera_age != null ? Number(data.camera_age).toFixed(2) + " s" : "—");
@@ -3223,8 +3392,13 @@ function drawOverlay(data) {{
   box.innerHTML = "";
   for (const t of data.tracks || []) {{
     const el = document.createElement("div");
-    el.className = "track" + (t.id === selectedTrack ? " selected" : "");
-    el.textContent = "#" + t.id + " " + (t.name || "Unknown") + (t.markers ? " [" + t.markers + "]" : "");
+    el.className = "track"
+      + (t.id === selectedTrack ? " selected" : "")
+      + (t.speaking ? " speaking" : "");
+    const who = t.name || "Unknown";
+    el.textContent = "#" + t.id + " " + who
+      + (t.markers ? " [" + t.markers + "]" : "")
+      + (t.speaking ? " · speaking" : "");
     el.onclick = () => {{ selectedTrack = t.id; drawOverlay(lastOverlay || data); }};
     box.appendChild(el);
   }}
@@ -3432,9 +3606,10 @@ document.getElementById("enroll").onclick = async () => {{
 
         self._server = PreviewServer(("127.0.0.1", 8765), Handler)
         threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
+        self._doa_hint.start()
         logger.info(
             "Face preview at http://127.0.0.1:8765 — %s display; CV from %s (%s); "
-            "dashboard at /dashboard",
+            "dashboard at /dashboard; DoA speaking overlay on",
             "H.264" if self._preview_mode == "h264" else "MJPEG",
             (
                 "browser-grabbed H.264 frames"
