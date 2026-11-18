@@ -8,19 +8,21 @@ from dataclasses import dataclass
 class TrackingSettings:
     """Tracking gains and limits in radians and seconds."""
 
-    kp: float = 2.0
+    # Smooth but assertive: top-clipped faces need ~25° look-up; a 0.35 rad
+    # pitch cap left them glued to y=0. Keep search mild to avoid thrash.
+    kp: float = 1.8
     ki: float = 0.0
-    filter_tau: float = 0.12
-    max_speed: float = 0.6
-    max_acceleration: float = 1.2
-    deadzone: float = 0.01
-    integral_limit: float = 0.15
+    filter_tau: float = 0.16
+    max_speed: float = 0.55
+    max_acceleration: float = 1.1
+    deadzone: float = 0.02
+    integral_limit: float = 0.1
     stale_after: float = 0.6
-    yaw_limit: float = 0.9
-    pitch_limit: float = 0.45
-    settle_time: float = 0.8
-    search_angle: float = 0.45
-    search_timeout: float = 18.0
+    yaw_limit: float = 0.85
+    pitch_limit: float = 0.55
+    settle_time: float = 0.35
+    search_angle: float = 0.18
+    search_timeout: float = 6.0
 
     def __post_init__(self) -> None:
         """Reject settings that cannot produce a finite bounded trajectory."""

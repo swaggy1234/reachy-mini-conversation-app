@@ -1,4 +1,8 @@
-"""Face detection (YOLO by default) and DeepFace ArcFace embeddings."""
+"""Face detection (YOLO) and recognition (InsightFace by default).
+
+Optional DeepFace ArcFace remains available via REACHY_MINI_FACE_BACKEND=deepface
+for gallery rollback only — production uses InsightFace buffalo_l.
+"""
 
 from __future__ import annotations
 
@@ -60,11 +64,11 @@ LEGACY_FACE_MODEL = "sface-2021dec"
 
 
 def face_backend() -> str:
-    """Recognition backend: ``deepface`` (ArcFace) or ``insightface`` (buffalo_l)."""
-    raw = os.environ.get("REACHY_MINI_FACE_BACKEND", "deepface").strip().lower()
-    if raw in {"insightface", "buffalo", "buffalo_l", "insight"}:
-        return "insightface"
-    return "deepface"
+    """Recognition backend: ``insightface`` (default) or ``deepface`` (optional rollback)."""
+    raw = os.environ.get("REACHY_MINI_FACE_BACKEND", "insightface").strip().lower()
+    if raw in {"deepface", "arcface", "tf", "tensorflow"}:
+        return "deepface"
+    return "insightface"
 
 
 def _active_face_model() -> str:

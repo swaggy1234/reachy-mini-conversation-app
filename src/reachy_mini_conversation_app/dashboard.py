@@ -103,7 +103,7 @@ def _dashboard_html(*, camera_host: str) -> bytes:
       <canvas id="cam-overlay"></canvas>
     </div>
     <p class="note" id="stream-status">Connecting WebRTC…</p>
-    <p class="note">Smooth robot H.264 in the browser — YOLO/DeepFace boxes from <code>/overlay.json</code>. Keep only one H.264 tab open (close <a href="/" style="color:var(--accent)">/</a> if this page is live). No SDK <code>get_frame</code> stills.</p>
+    <p class="note">Smooth robot H.264 in the browser — YOLO/InsightFace boxes from <code>/overlay.json</code>. Keep only one H.264 tab open (close <a href="/" style="color:var(--accent)">/</a> if this page is live). No SDK <code>get_frame</code> stills.</p>
   </div>
   <div class="card">
     <h2>Tracks &amp; attention</h2>

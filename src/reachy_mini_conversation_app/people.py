@@ -78,13 +78,18 @@ logger = logging.getLogger(__name__)
 # head or a brief exit does not mint a new id. At the tracker's frame rate
 # this is a couple of seconds, not a face-recognition memory.
 _LEFT_AFTER_SECONDS = 3.0
+# Flicker / false-positive tracks die quickly instead of lingering as ghost boxes.
+_PROVISIONAL_LEFT_SECONDS = 0.45
+_PROVISIONAL_HITS = 2
+_MIN_DET_CONFIDENCE = 0.50
+_MIN_BOX_SIDE_PX = 48
 # Keep departed tracks for the whole session; anonymous visual re-ID reclaims Person N.
 _FORGET_AFTER_SECONDS = 60.0 * 60.0
 _CENTER_FILTER_TAU = 0.08
 # Brief empty YOLO results should not wipe the box — coast until this gap.
-_COAST_MISS_SECONDS = 1.4
+_COAST_MISS_SECONDS = 1.0
 # Preview keeps the last box this long so slow YOLO does not flash on/off.
-_PREVIEW_BOX_HOLD_SECONDS = 2.5
+_PREVIEW_BOX_HOLD_SECONDS = 1.2
 # SDK get_frame fallback rate. When the H.264 page POSTs /vision_frame, CV uses those
 # frames instead and this loop mostly idles (avoids a second competing get_frame poller).
 _CAMERA_PERIOD = 1.0 / 20.0
@@ -102,7 +107,7 @@ _CAMERA_RECOVER_RETRY_SECONDS = 3.0
 # Drop YOLO results older than this before they can refresh motor aims.
 _STALE_DETECT_SECONDS = 0.6
 # Ignore tiny YOLO boxes when aiming the head (reflections / shoulders).
-_MIN_FACE_AREA_FRAC = 0.004
+_MIN_FACE_AREA_FRAC = 0.008
 # Preview JPEG: encode on HTTP pull only; downscale for encode speed (YOLO keeps full res).
 _PREVIEW_JPEG_QUALITY = 70
 _PREVIEW_MAX_WIDTH = 960
@@ -209,6 +214,11 @@ class PersonTrack:
     appearance_generation: int = 0
     # Constant-velocity estimate (px/s) for association prediction.
     velocity: tuple[float, float] = (0.0, 0.0)
+    # Consecutive matched detections; hide from overlay until confirmed.
+    hits: int = 1
+    provisional: bool = True
+    # InsightFace 5-point landmarks in full-frame coords (eyes / nose / mouth).
+    landmarks: list[list[float]] | None = None
 
 
 class PeopleGaze:
@@ -1154,7 +1164,11 @@ class PeopleGaze:
     ) -> list[PersonTrack]:
         """Associate detections to existing ids. A short miss stays the same person."""
         timestamp = time.monotonic() if now is None else now
-        parsed = [_parse_detection(detection) for detection in detections]
+        parsed = [
+            item
+            for item in (_parse_detection(detection) for detection in detections)
+            if _plausible_face_detection(item[0], item[1])
+        ]
         with self._lock:
             self._associate(parsed, timestamp)
             for track in self._tracks:
@@ -1212,6 +1226,9 @@ class PeopleGaze:
         for detection_index, (box, confidence) in enumerate(detections):
             if detection_index in used_detections:
                 continue
+            # Skip minting another Person id for weak one-frame spikes.
+            if confidence is not None and confidence < _MIN_DET_CONFIDENCE + 0.05:
+                continue
             self._tracks.append(self._create(box, confidence, now))
 
         for track_index, track in enumerate(active):
@@ -1239,17 +1256,12 @@ class PeopleGaze:
             last_seen=now,
             track_age=0.0,
             missed_frames=0,
-            visible=True,
-            state="visible",
+            visible=False,
+            state="provisional",
+            hits=1,
+            provisional=True,
         )
         self._next_id += 1
-        logger.info("[Vision] Person %s entered", track.id)
-        get_observatory().emit(
-            "track_arrived",
-            "new_visible_face",
-            track_id=track.id,
-            detail={"state": "UNKNOWN", "note": "no_persistent_profile_created"},
-        )
         return track
 
     def _refresh(
@@ -1261,9 +1273,21 @@ class PeopleGaze:
     ) -> None:
         was_lost = track.state in {"lost", "left"} or now - track.last_seen >= 1.0
         center = _center(box)
+        track.hits = min(track.hits + 1, 100)
+        if track.provisional and track.hits >= _PROVISIONAL_HITS:
+            track.provisional = False
+            track.visible = True
+            track.state = "visible"
+            logger.info("[Vision] Person %s entered", track.id)
+            get_observatory().emit(
+                "track_arrived",
+                "new_visible_face",
+                track_id=track.id,
+                detail={"state": "UNKNOWN", "note": "no_persistent_profile_created"},
+            )
         # Large center jumps while "visible" usually mean a track swap (people crossed).
         # Compare against the previous center before overwriting it.
-        if not was_lost and track.visible:
+        if not was_lost and track.visible and not track.provisional:
             dx = float(center[0] - track.raw_center[0])
             dy = float(center[1] - track.raw_center[1])
             jump = (dx * dx + dy * dy) ** 0.5
@@ -1323,26 +1347,36 @@ class PeopleGaze:
         track.confidence = confidence
         track.last_seen = now
         track.missed_frames = 0
-        track.visible = True
-        track.state = "visible"
-        if was_lost:
-            logger.info("[Vision] Person %s reacquired", track.id)
+        if not track.provisional:
+            track.visible = True
+            track.state = "visible"
+            if was_lost:
+                logger.info("[Vision] Person %s reacquired", track.id)
 
     def _mark_missed(self, track: PersonTrack, now: float) -> None:
         track.missed_frames += 1
         track.visible = False
-        if now - track.last_seen >= _LEFT_AFTER_SECONDS:
+        leave_after = (
+            _PROVISIONAL_LEFT_SECONDS if track.provisional else _LEFT_AFTER_SECONDS
+        )
+        if now - track.last_seen >= leave_after:
             if track.state != "left":
-                logger.info("[Vision] Person %s left", track.id)
-                get_observatory().emit("track_left", "left_after_timeout", track_id=track.id)
-                self._identity.mark_temporarily_lost(track.id)
+                if not track.provisional:
+                    logger.info("[Vision] Person %s left", track.id)
+                    get_observatory().emit("track_left", "left_after_timeout", track_id=track.id)
+                    self._identity.mark_temporarily_lost(track.id)
             track.state = "left"
+            # Drop never-confirmed ghosts so they cannot be reacquired as clutter.
+            if track.provisional:
+                self._tracks = [item for item in self._tracks if item.id != track.id]
+            return
+        if track.provisional:
+            track.state = "provisional"
             return
         if track.state != "lost":
             logger.info("[Vision] Person %s temporarily lost", track.id)
             get_observatory().emit("track_lost", "temporarily_lost", track_id=track.id)
         track.state = "lost"
-
     def _publish_observability(
         self,
         *,
@@ -1501,7 +1535,7 @@ class PeopleGaze:
         try:
             warm_face_models()
         except Exception:
-            logger.warning("DeepFace models are not ready", exc_info=True)
+            logger.warning("Face recognition models are not ready", exc_info=True)
 
     def _browser_vision_enabled(self) -> bool:
         """H.264 preview feeds CV via /vision_frame (single smooth display path)."""
@@ -1684,14 +1718,14 @@ class PeopleGaze:
         # Prefer frames grabbed from the native H.264 page (same pixels the user sees).
         if self._browser_vision_enabled() and self._browser_vision_fresh(now):
             return None
-        # Browser H.264 path: do not call SDK get_frame while waiting for /vision_frame
-        # (calibration-only stub has no live frames and used to spam tracebacks).
+        # Prefer browser H.264 when fresh. SDK get_frame is allowed only when the
+        # camera is a real peer (not calibration-only) AND browser vision is off —
+        # dual WebRTC (SDK + Face Insight) freezes/jerks the wireless stream.
         media = getattr(robot, "media", None)
         camera = getattr(media, "camera", None) if media is not None else None
         if camera is None or getattr(camera, "calibration_only", False):
             return None
         if self._browser_vision_enabled():
-            # Vision source is browser; SDK fallback stays off unless explicitly configured.
             return None
         try:
             frame = robot.media.get_frame()
@@ -1896,28 +1930,49 @@ class PeopleGaze:
             and preferred not in visible_ids
             and self._attention.remembering_lost_target(now)
         )
-        if self._movement_manager is not None and not skip_motor:
+        # Stale boxes make the head thrash — skip motor updates, keep last good aim.
+        detections_are_stale = (time.monotonic() - float(result.captured_at)) > _STALE_DETECT_SECONDS
+
+        if self._movement_manager is not None and not skip_motor and not detections_are_stale:
             height, width = frame.shape[:2]
             min_area = float(width * height) * _MIN_FACE_AREA_FRAC
-            aimable = [
-                track
-                for track in visible
-                if track.bounding_box[2] * track.bounding_box[3] >= min_area
-            ]
-            if not aimable:
-                aimable = list(visible)
-            if preferred is not None and preferred not in {track.id for track in aimable}:
-                # Preferred face too small this frame — coast; do not steal gaze to largest.
-                aimable = [track for track in visible if track.id == preferred] or aimable
-            faces = [
-                (track.id, min(width - 1, max(1, track.raw_center[0])), min(height - 1, max(1, track.raw_center[1])))
-                for track in sorted(aimable, key=lambda track: -(track.bounding_box[2] * track.bounding_box[3]))
-            ]
-            with self._tracking_publish_lock:
-                self._movement_manager.update_tracking_faces(
-                    faces, observed_at, result.head_pose, preferred_person=preferred
-                )
-            self._metrics.tracking_publishes += 1
+            # Clipped YOLO boxes (y≈0 / x≈0) still publish aims. When a face is
+            # pressed against an edge, bias the aim TOWARD that edge so look_at
+            # over-demands pitch/yaw and the head can pull the face back to center.
+            # (Biasing inward under-commands and leaves the face stuck on the rim.)
+            inset = 8
+
+            def _aim_point(track: PersonTrack) -> tuple[int, float, float] | None:
+                x, y, bw, bh = track.bounding_box
+                if bw * bh < min_area:
+                    return None
+                cx = float(track.raw_center[0])
+                cy = float(track.raw_center[1])
+                if y <= 2:
+                    # Top-clipped: aim near the top of the visible box → stronger look-up.
+                    cy = float(y + max(6.0, bh * 0.18))
+                elif y + bh >= height - 2:
+                    cy = float(y + bh - max(6.0, bh * 0.18))
+                if x <= 2:
+                    cx = float(x + max(6.0, bw * 0.18))
+                elif x + bw >= width - 2:
+                    cx = float(x + bw - max(6.0, bw * 0.18))
+                cx = min(width - 1 - inset, max(inset, cx))
+                cy = min(height - 1 - inset, max(inset, cy))
+                return (track.id, cx, cy)
+
+            ranked = sorted(visible, key=lambda t: -(t.bounding_box[2] * t.bounding_box[3]))
+            if preferred is not None:
+                ranked = [t for t in ranked if t.id == preferred] + [
+                    t for t in ranked if t.id != preferred
+                ]
+            faces = [pt for track in ranked if (pt := _aim_point(track)) is not None]
+            if faces:
+                with self._tracking_publish_lock:
+                    self._movement_manager.update_tracking_faces(
+                        faces, observed_at, result.head_pose, preferred_person=preferred
+                    )
+                self._metrics.tracking_publishes += 1
         with self._overlay_lock:
             self._overlay = OverlayDetections(
                 frame_id=result.frame_id,
@@ -1956,7 +2011,13 @@ class PeopleGaze:
             and visible
         ):
             crops = [
-                (track.id, track.appearance_generation, _crop_face(frame, track.bounding_box)) for track in visible
+                (
+                    track.id,
+                    track.appearance_generation,
+                    _crop_face(frame, track.bounding_box),
+                    track.bounding_box,
+                )
+                for track in visible
             ]
             # ArcFace contends with WebRTC get_frame(); slow down when profiles are empty
             # (anonymous re-ID only) or every face is already *confirmed* in the manager.
@@ -1967,14 +2028,24 @@ class PeopleGaze:
                 for track in visible
             )
             has_profiles = bool(self._identity_store is not None and self._identity_store.has_face_profiles())
+            try:
+                from .face_embeddings import face_backend as _face_backend
+
+                insight = _face_backend() == "insightface"
+            except Exception:
+                insight = False
             if confirmed:
-                interval = 2.5
+                # Keep InsightFace landmark dots fresh; optional DeepFace rollback can stay slower.
+                interval = 0.8 if insight else 2.5
             elif not has_profiles:
-                interval = max(FACE_RECOGNITION_INTERVAL, 1.2)
+                interval = max(FACE_RECOGNITION_INTERVAL, 0.7 if insight else 1.2)
             else:
                 interval = FACE_RECOGNITION_INTERVAL
             self._face_check_at = now + interval
-            self._face_future = self._face_executor.submit(self._recognize_faces, crops)
+            # Frame copy for InsightFace landmark dots (same 5-point kps as the experiment UI).
+            self._face_future = self._face_executor.submit(
+                self._recognize_faces, crops, frame.copy()
+            )
 
     def _step(self) -> None:
         """Synchronous one-shot for unit tests: capture → YOLO → apply once."""
@@ -2078,21 +2149,29 @@ class PeopleGaze:
         )
         if snap is None or snap.confirmed_name is None:
             owner_tid = self._identity.registry.owner(profile_id)
+            detail = {
+                "held_by_track": owner_tid,
+                "reason": reason,
+                "track_generation": track.appearance_generation,
+                "manager_state": None if snap is None else snap.state.value,
+            }
             get_observatory().emit(
                 "identity_conflict",
-                "exclusivity_reject",
+                "assign_rejected",
                 track_id=track.id,
                 profile_id=profile_id,
                 display_name=name,
                 similarity=similarity,
                 votes=votes,
-                detail={"held_by_track": owner_tid, "reason": reason},
+                detail=detail,
             )
             logger.info(
-                "[Vision] Person %s blocked from %s — registry exclusive (owner=%s)",
+                "[Vision] Person %s blocked from %s — assign rejected (registry_owner=%s state=%s gen=%s)",
                 track.id,
                 name,
                 owner_tid,
+                None if snap is None else snap.state.value,
+                track.appearance_generation,
             )
             previous, count = self._face_votes.get(track.id, (None, 0))
             if previous is not None and previous.casefold() == name.casefold():
@@ -2120,15 +2199,41 @@ class PeopleGaze:
         track.identity_similarity = similarity
         return True
 
-    def _recognize_faces(self, crops: list[tuple[int, int, NDArray[np.uint8] | None]]) -> None:
+    def _recognize_faces(
+        self,
+        crops: list[
+            tuple[int, int, NDArray[np.uint8] | None, tuple[int, int, int, int] | None]
+        ],
+        frame: NDArray[np.uint8] | None = None,
+    ) -> None:
         store = self._identity_store
         if store is None or self._stop.is_set():
             return
         revision = self._identity_revision
         named_profiles = store.has_face_profiles()
-        for person, generation, crop in crops:
+        want_landmarks = False
+        try:
+            from .face_embeddings import face_backend as _face_backend
+
+            want_landmarks = _face_backend() == "insightface" and frame is not None
+        except Exception:
+            want_landmarks = False
+        for person, generation, crop, box in crops:
             if crop is None:
                 continue
+            if want_landmarks and box is not None:
+                try:
+                    from . import insightface_encoder as _ife
+
+                    pts = _ife.landmarks_for_box(frame, box)
+                except Exception:
+                    pts = None
+                if pts is not None:
+                    with self._lock:
+                        for track in self._tracks:
+                            if track.id == person and track.appearance_generation == generation:
+                                track.landmarks = pts
+                                break
             try:
                 embedding = store.embed_face(crop)
                 scores = (
@@ -2322,12 +2427,17 @@ class PeopleGaze:
         # Do NOT restore confirmed names via anonymous re-ID — that bypasses the
         # IdentityManager confirmation path and exclusivity registry.
         self._tracks = [item for item in self._tracks if item.id != best_id]
+        prior_snap = self._identity.snapshot(best_id)
+        prior_gen = prior_snap.appearance_generation if prior_snap is not None else 0
         track.id = best_id
         track.identity_name = None
         track.identity_id = None
         track.identity_similarity = None
-        track.appearance_generation += 1
+        # Manager may still hold a higher generation for best_id from an earlier visit.
+        # Bumping only +1 from the *new* track left observe/enroll stuck as stale forever.
+        track.appearance_generation = max(track.appearance_generation, prior_gen) + 1
         self._identity.release_track(old_id)
+        self._identity.release_track(best_id)
         self._identity.ensure_track(best_id, track.appearance_generation)
         self._appearance[best_id] = embedding
         self._appearance.pop(old_id, None)
@@ -2633,7 +2743,7 @@ class _FacePreview:
         speaker_id = getattr(attention, "speaker_id", None) if attention is not None else None
         overlay_tracks: list[dict[str, object]] = []
         for track in tracks:
-            if not track.visible:
+            if not track.visible or track.provisional:
                 continue
             x, y, box_w, box_h = track.bounding_box
             markers = []
@@ -2652,6 +2762,7 @@ class _FacePreview:
                     "stale": bool(detections_stale),
                     "named": track.identity_name is not None,
                     "gaze": track.id == gaze_id,
+                    "landmarks": track.landmarks,
                 }
             )
         source = self._vision_source
@@ -2913,7 +3024,7 @@ pollOverlay();
   </div>
   <aside id="side">
     <h1>Face insight</h1>
-    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace (or DeepFace). Keep only this tab open for the camera.</p>
+    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace (buffalo_l). Yellow dots = landmarks (eyes / nose / mouth). Keep only this tab open for the camera.</p>
     <div id="status">connecting…</div>
     <div class="stat"><span>Backend</span><b id="backend">—</b></div>
     <div class="stat"><span>Source</span><b id="source">—</b></div>
@@ -3075,8 +3186,9 @@ function drawOverlay(data) {{
   const srcW = Number(data.width) || video.videoWidth || 1280;
   const srcH = Number(data.height) || video.videoHeight || 720;
   const {{ ox, oy, fit }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
-  // Video is CSS-mirrored; canvas is not — flip X so boxes stay on the face.
+  // Video is CSS-mirrored; canvas is not — flip X so boxes/dots stay on the face.
   const mxBox = (x, w) => srcW - x - w;
+  const mxPt = (x) => srcW - x;
   for (const t of (data.tracks || [])) {{
     const box = t.box || [];
     if (box.length < 4) continue;
@@ -3086,6 +3198,16 @@ function drawOverlay(data) {{
     ctx.strokeStyle = color;
     ctx.lineWidth = (t.gaze || t.id === selectedTrack) ? 3 : 2;
     ctx.strokeRect(ox + dx * fit, oy + yy * fit, w * fit, h * fit);
+    // InsightFace 5-point landmarks (eyes, nose tip, mouth corners) — same as the tester.
+    if (t.landmarks && t.landmarks.length) {{
+      ctx.fillStyle = "#ffe08a";
+      for (const pt of t.landmarks) {{
+        if (!pt || pt.length < 2) continue;
+        ctx.beginPath();
+        ctx.arc(ox + mxPt(pt[0]) * fit, oy + pt[1] * fit, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+    }}
     ctx.fillStyle = color;
     ctx.font = "13px IBM Plex Sans, system-ui, sans-serif";
     const name = t.name || "?";
@@ -3351,6 +3473,23 @@ def _parse_detection(
     return (int(x), int(y), int(width), int(height)), None
 
 
+def _plausible_face_detection(
+    box: tuple[int, int, int, int], confidence: float | None
+) -> bool:
+    """Drop tiny / weird / low-confidence YOLO hits that become ghost boxes."""
+    _x, _y, width, height = box
+    if width < _MIN_BOX_SIDE_PX or height < _MIN_BOX_SIDE_PX:
+        return False
+    if width * height < _MIN_BOX_SIDE_PX * _MIN_BOX_SIDE_PX:
+        return False
+    aspect = float(width) / float(max(1, height))
+    if aspect < 0.45 or aspect > 2.2:
+        return False
+    if confidence is not None and confidence < _MIN_DET_CONFIDENCE:
+        return False
+    return True
+
+
 def _center(box: tuple[int, int, int, int]) -> tuple[float, float]:
     x, y, width, height = box
     return (x + width / 2.0, y + height / 2.0)
@@ -3410,5 +3549,5 @@ def _match_score(
 
 
 def _detect_faces(frame: _Frame) -> list[tuple[int, int, int, int, float]]:
-    """Detect faces with DeepFace and return boxes in camera coordinates."""
+    """Detect faces (YOLO by default) and return boxes in camera coordinates."""
     return detect_face_boxes(np.asarray(frame))

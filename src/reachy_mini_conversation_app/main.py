@@ -338,10 +338,13 @@ def run(
         "disable",
         "disabled",
     }
-    movement_manager.set_head_tracking(_enable_head_tracking)
-    if not _enable_head_tracking:
-        logger.info("Head tracking disabled for this session (REACHY_MINI_HEAD_TRACKING)")
+    # Start the motion worker first so set_head_tracking is handled immediately.
     movement_manager.start()
+    movement_manager.set_head_tracking(_enable_head_tracking)
+    if _enable_head_tracking:
+        logger.info("Head face-follow ENABLED — centering starts as soon as faces are detected")
+    else:
+        logger.info("Head tracking disabled for this session (REACHY_MINI_HEAD_TRACKING)")
     from reachy_mini_conversation_app.people import PeopleGaze
     from reachy_mini_conversation_app.group_attention import SoundDirectionReader
 
@@ -362,6 +365,9 @@ def run(
     )
     deps.people = people
     people.start()
+    # Re-assert after tracker start in case a tool/startup race cleared it.
+    if _enable_head_tracking:
+        movement_manager.set_head_tracking(True)
     logger.info("Multi-person tracking is on; gaze follows attributed speech and the selected audience.")
 
     timeout_minutes = resolve_app_timeout_minutes()

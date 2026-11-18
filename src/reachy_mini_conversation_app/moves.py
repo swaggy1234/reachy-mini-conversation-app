@@ -457,6 +457,11 @@ class MovementManager:
                 self.state.current_move = None
                 self.state.move_start_time = None
                 self._breathing_active = False
+            logger.info(
+                "MovementManager head face-follow %s (gaze_mode=%s)",
+                "ON" if enabled else "OFF",
+                self._gaze_mode,
+            )
             self.state.update_activity()
         elif command == "search_for_face":
             if self._head_tracking and self._gaze_mode == "holding":
@@ -623,20 +628,9 @@ class MovementManager:
             and now - observation[3] <= self.tracking_settings.stale_after
         )
         if self._gaze_mode == "settling" and now >= self._settle_until:
-            self._gaze_mode = "searching"
-            self._search_started = now
-            origin = self._tracking_body.position
-            self._search_neck_yaw = self._tracking_yaw.position - origin
-            lower = max(-1.0, -self.tracking_settings.yaw_limit - self._search_neck_yaw)
-            upper = min(1.0, self.tracking_settings.yaw_limit - self._search_neck_yaw)
-            self._search_targets = deque(
-                max(lower, min(upper, target))
-                for target in (
-                    origin + self.tracking_settings.search_angle,
-                    origin - self.tracking_settings.search_angle,
-                    origin,
-                )
-            )
+            # Skip left/right search sweeps — they thrash when faces flicker.
+            self._gaze_mode = "holding"
+            self._search_targets.clear()
         if fresh and self._gaze_mode != "settling":
             self._gaze_mode = "tracking"
             self._search_targets.clear()

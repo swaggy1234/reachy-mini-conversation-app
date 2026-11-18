@@ -89,6 +89,23 @@ def test_delayed_embedding_stale_generation_ignored() -> None:
     assert out.snapshot.confirmed_name is None
 
 
+def test_assign_confirmed_resyncs_stale_manager_generation() -> None:
+    """Dashboard enroll must work after anon re-ID left the manager ahead."""
+    mgr = IdentityManager(thresholds=_thresholds())
+    mgr.ensure_track(1, 12)
+    mgr.assign_confirmed(
+        1, appearance_generation=12, profile_id=7, name="Ada", source="prior"
+    )
+    # Caller track generation fell behind (reclaim reused Person 1 with a low gen).
+    snap = mgr.assign_confirmed(
+        1, appearance_generation=2, profile_id=7, name="Ada", source="dashboard_explicit_name"
+    )
+    assert snap is not None
+    assert snap.confirmed_name == "Ada"
+    assert snap.appearance_generation == 2
+    assert mgr.registry.owner(7) == 1
+
+
 def test_gradual_track_swap_invalidation_clears_name() -> None:
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)

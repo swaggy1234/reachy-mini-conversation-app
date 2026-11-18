@@ -375,6 +375,9 @@ class IdentityManager:
         """Explicit confirmed assignment (dashboard / consent enroll / verified intro).
 
         All paths must call this (or ``confirm``) — no bypass via anon re-ID.
+
+        Unlike delayed embedding ``observe()``, explicit enroll adopts the caller's
+        appearance_generation (anon re-ID can leave the manager ahead of the track).
         """
         with self._lock:
             rec = self._tracks.get(track_id)
@@ -383,8 +386,10 @@ class IdentityManager:
                     track_id=track_id, appearance_generation=appearance_generation
                 )
                 self._tracks[track_id] = rec
-            if appearance_generation != rec.appearance_generation:
-                return None
+            elif appearance_generation != rec.appearance_generation:
+                # User/dashboard intent wins over a stale manager generation.
+                self._invalidate_locked(rec, reason="assign_resync_generation")
+                rec.appearance_generation = appearance_generation
             return self._assign_confirmed_locked(
                 rec, profile_id=profile_id, name=name, source=source
             )

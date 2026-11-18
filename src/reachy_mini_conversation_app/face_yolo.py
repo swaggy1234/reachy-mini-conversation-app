@@ -16,8 +16,9 @@ YOLO_FACE_ONNX_SHA256 = "8d0bfb0c3383c5bd7a78dd24ef79a21e2aa456619b6ab5e53867092
 YOLO_FACE_SOURCE_URL = "https://github.com/lindevs/yolov8-face/releases/latest/download/yolov8n-face-lindevs.onnx"
 YOLO_FACE_LICENSE = "MIT (https://github.com/lindevs/yolov8-face); trained from YOLOv8 initial weights on WIDER Face"
 YOLO_INPUT_SIZE = 640
-_DEFAULT_CONFIDENCE = 0.40
-_DEFAULT_IOU = 0.7
+# 0.40 was too loose on wireless H.264 (reflections / posters / noise → ghost boxes).
+_DEFAULT_CONFIDENCE = 0.55
+_DEFAULT_IOU = 0.55
 
 _net: cv2.dnn.Net | None = None
 _net_path: Path | None = None
