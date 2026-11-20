@@ -23,10 +23,27 @@ def face_vectors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         FaceEncoder, "encode", lambda self, image: np.eye(128, dtype=np.float32)[int(image.mean()) % 128]
     )
+    # Recognition worker may call InsightFace landmarks before encode; synthetic
+    # solid-color frames would otherwise stall the shared face executor.
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.insightface_encoder.landmarks_for_box",
+        lambda frame, box: None,
+    )
 
 
 def _face(value: int = 0) -> np.ndarray:
     return np.full((160, 160, 3), value, dtype=np.uint8)
+
+
+def _enable_sdk_capture(robot: MagicMock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow PeopleGaze._step() to use mocked robot.media.get_frame().
+
+    Default vision source is browser H.264; MagicMock camera.calibration_only is
+    also truthy. Unit tests that drive the camera-to-motion path via SDK frames
+    must opt into the get_frame path explicitly.
+    """
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
 
 
 def test_profiles_persist_vectors_and_isolate_memory(tmp_path: Path, face_vectors: None) -> None:
@@ -62,8 +79,10 @@ def test_same_name_cannot_merge_different_faces(tmp_path: Path, face_vectors: No
 
 
 def test_legacy_sface_vectors_are_not_compared_with_arcface(tmp_path: Path, face_vectors: None) -> None:
-    """Older embeddings stay stored and cannot identify someone under ArcFace."""
+    """Older embeddings stay stored and cannot identify someone under the active FACE_MODEL."""
     import sqlite3
+
+    from reachy_mini_conversation_app.face_embeddings import FACE_MODEL
 
     store = LocalIdentityStore(tmp_path)
     legacy = np.eye(128, dtype=np.float32)[0]
@@ -81,7 +100,8 @@ def test_legacy_sface_vectors_are_not_compared_with_arcface(tmp_path: Path, face
     assert store.memories("Alex") == []
     with sqlite3.connect(store.database_path) as connection:
         models = {str(row[0]) for row in connection.execute("SELECT model FROM face_vectors")}
-    assert models == {"sface-2021dec", "ArcFace"}
+    assert models == {"sface-2021dec", FACE_MODEL}
+    assert FACE_MODEL == "insightface-buffalo_l"
 
 
 def test_visible_people_keep_separate_memories(tmp_path: Path, face_vectors: None) -> None:
@@ -94,7 +114,12 @@ def test_visible_people_keep_separate_memories(tmp_path: Path, face_vectors: Non
     tracker = PeopleGaze(instance_path=tmp_path)
     try:
         now = time.monotonic()
-        tracker.update([(10, 10, 40, 40), (200, 10, 40, 40), (400, 10, 40, 40)], now=now)
+        # Boxes must clear _MIN_BOX_SIDE_PX (48); two updates clear provisional hits.
+        boxes = [(10, 10, 64, 64), (200, 10, 64, 64), (400, 10, 64, 64)]
+        tracker.update(boxes, now=now)
+        tracker.update(boxes, now=now)
+        assert len(tracker._tracks) == 3
+        assert all(track.visible for track in tracker._tracks)
         tracker._tracks[0].identity_name = "Alex"
         tracker._tracks[0].identity_id = store.profile_id("Alex")
         tracker._tracks[0].identity_seen_at = now
@@ -156,8 +181,11 @@ def test_introduction_departure_and_return_restore_personal_context(
     robot = MagicMock()
     robot.media.get_frame.return_value = _face()
     robot.get_current_head_pose.return_value = np.eye(4)
+    _enable_sdk_capture(robot, monkeypatch)
     tracker = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
+        # Two detection hits are required before a provisional track is visible.
+        tracker._step()
         tracker._step()
         assert "Unknown" in tracker.speaker_card()
         tracker.begin_speech()
@@ -176,6 +204,9 @@ def test_introduction_departure_and_return_restore_personal_context(
         assert "soccer" not in tracker.speaker_card()
         boxes.append((50, 50, 80, 80))
         # Strong recognition accumulates votes then awaits conversational confirmation.
+        # Re-entry also needs two hits before the track is visible to the recognizer.
+        clock[0] += 0.45
+        tracker._step()
         for _ in range(people.FACE_MATCH_VOTES + 1):
             clock[0] += 0.45
             tracker._step()
@@ -201,12 +232,76 @@ def test_introduction_in_a_crowd_does_not_enroll(
     """A self-introduction cannot be assigned to an arbitrary visible face."""
     tracker = PeopleGaze(instance_path=tmp_path)
     try:
-        tracker.update([(10, 10, 80, 80), (200, 10, 80, 80)])
+        boxes = [(10, 10, 80, 80), (200, 10, 80, 80)]
+        tracker.update(boxes)
+        tracker.update(boxes)
+        assert sum(1 for track in tracker._tracks if track.visible) == 2
         tracker.hear("I am Sraghvi")
         assert tracker._enrollment_future is None
         assert tracker.memory_owner() is None
+        assert all(track.identity_name is None for track in tracker.tracks())
         with pytest.raises(IdentityStoreError):
             tracker.remember_fact("Likes soccer")
+    finally:
+        tracker.stop()
+
+
+def test_ambiguous_multi_face_introduction_refused_without_speaker_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Multi-face enrollment requires reliable speaker attribution; visibility alone is not enough."""
+    clock = [200.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        boxes = [(10, 10, 80, 80), (220, 10, 80, 80)]
+        tracker.update(boxes, now=clock[0])
+        tracker.update(boxes, now=clock[0])
+        assert sum(1 for track in tracker._tracks if track.visible) == 2
+        tracker._face_crops = {
+            track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks
+        }
+        tracker.begin_speech()
+        # No DoA / voice lock → _speaker_track_locked returns None with two faces.
+        tracker.hear("My name is Sraghvi")
+        assert tracker._enrollment_future is None
+        assert tracker._introduction is None
+        assert tracker.memory_owner() is None
+        assert all(track.identity_name is None for track in tracker.tracks())
+    finally:
+        tracker.stop()
+
+
+def test_multi_face_conflicting_doa_refuses_enrollment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Conflicting sound directions across faces must not enroll either person."""
+    clock = [300.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        boxes = [(10, 10, 80, 80), (220, 10, 80, 80)]
+        tracker.update(boxes, now=clock[0])
+        tracker.update(boxes, now=clock[0])
+        tracker._bearings = [(1, 0.5), (2, -0.5)]
+        tracker._face_crops = {
+            track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks
+        }
+        tracker.begin_speech()
+        # Keep bearings fresh (<0.5s) so each yaw can associate a different face.
+        for tick in range(3):
+            now = clock[0] + tick * 0.05
+            tracker._bearings_at = now
+            tracker.observe_sound_direction(0.5, now)
+        for tick in range(5):
+            now = clock[0] + 0.2 + tick * 0.05
+            tracker._bearings_at = now
+            tracker.observe_sound_direction(-0.5, now)
+        assert len(tracker._speech_directions) > 1
+        tracker.hear("My name is Sraghvi")
+        assert tracker._enrollment_future is None
+        assert tracker.memory_owner() is None
+        assert all(track.identity_name is None for track in tracker.tracks())
     finally:
         tracker.stop()
 
@@ -228,6 +323,7 @@ def test_slow_recognition_does_not_block_face_observations(
     robot, movement = MagicMock(), MagicMock()
     robot.media.get_frame.return_value = _face()
     robot.get_current_head_pose.return_value = np.eye(4)
+    _enable_sdk_capture(robot, monkeypatch)
     tracker = PeopleGaze(robot, movement, tmp_path)
     assert tracker._identity_store is not None
     tracker._identity_store.enroll("Sraghvi", _face())
@@ -241,8 +337,12 @@ def test_slow_recognition_does_not_block_face_observations(
     monkeypatch.setattr(tracker._identity_store, "score_face_profiles", slow_score)
     monkeypatch.setattr(people, "_detect_faces", lambda image: [(50, 50, 80, 80)])
     try:
+        # Recognition only schedules for visible tracks (_PROVISIONAL_HITS == 2).
+        tracker._step()
+        assert not entered.is_set()
         tracker._step()
         assert entered.wait(timeout=1)
+        # While the recognizer is blocked, motion publishes must keep progressing.
         tracker._step()
         tracker._step()
         assert movement.update_tracking_faces.call_count == 3
@@ -261,6 +361,7 @@ def test_departure_during_enrollment_does_not_save_the_old_face(
     robot = MagicMock()
     robot.media.get_frame.return_value = _face()
     robot.get_current_head_pose.return_value = np.eye(4)
+    _enable_sdk_capture(robot, monkeypatch)
     tracker = PeopleGaze(robot, MagicMock(), tmp_path)
     entered, release = Event(), Event()
 
@@ -272,6 +373,7 @@ def test_departure_during_enrollment_does_not_save_the_old_face(
     assert tracker._identity_store is not None
     monkeypatch.setattr(tracker._identity_store, "embed_face", slow_embedding)
     try:
+        tracker._step()
         tracker._step()
         tracker.hear("My name is Sraghvi")
         assert entered.wait(timeout=1)
@@ -335,8 +437,10 @@ def test_camera_gap_during_introduction_and_restart_restore_memory(
     robot = MagicMock()
     robot.media.get_frame.return_value = _face()
     robot.get_current_head_pose.return_value = np.eye(4)
+    _enable_sdk_capture(robot, monkeypatch)
     tracker = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
+        tracker._step()
         tracker._step()
         tracker.begin_speech()
         clock[0] += 1.5
@@ -357,6 +461,9 @@ def test_camera_gap_during_introduction_and_restart_restore_memory(
     restarted = PeopleGaze(robot, MagicMock(), tmp_path)
     try:
         # Strong votes queue confirmation; confirmed only after conversational yes.
+        # Fresh tracker needs two hits before recognition schedules.
+        clock[0] += 0.45
+        restarted._step()
         for _ in range(people.FACE_MATCH_VOTES + 1):
             clock[0] += 0.45
             restarted._step()

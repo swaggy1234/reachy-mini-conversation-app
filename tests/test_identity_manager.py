@@ -196,6 +196,8 @@ def test_learning_rejection_without_consent() -> None:
 
 
 def test_gallery_contamination_flags_outliers() -> None:
+    from reachy_mini_conversation_app.face_embeddings import FACE_MODEL
+
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "g.sqlite3"
         con = sqlite3.connect(db)
@@ -211,9 +213,10 @@ def test_gallery_contamination_flags_outliers() -> None:
         outlier = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
         for i, v in enumerate([main, main * 0.99 + 0.01, outlier], start=1):
             v = v / np.linalg.norm(v)
+            # Audit filters by the active FACE_MODEL tag (currently insightface-buffalo_l).
             con.execute(
-                "INSERT INTO face_vectors(id, profile_id, embedding, model) VALUES (?, 1, ?, 'ArcFace')",
-                (i, v.tobytes()),
+                "INSERT INTO face_vectors(id, profile_id, embedding, model) VALUES (?, 1, ?, ?)",
+                (i, v.tobytes(), FACE_MODEL),
             )
         con.commit()
         con.close()

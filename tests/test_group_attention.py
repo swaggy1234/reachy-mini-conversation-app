@@ -50,7 +50,11 @@ def group(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[PeopleGaze, 
     image = np.zeros((80, 80, 3), dtype=np.uint8)
     store.enroll("Sraghvi", image, face_embedding=np.eye(128, dtype=np.float32)[0])
     store.enroll("Ruby", image, face_embedding=np.eye(128, dtype=np.float32)[1])
-    tracker.update([(0, 0, 60, 60), (250, 0, 60, 60)])
+    # Physical tracks need _PROVISIONAL_HITS (2) before becoming visible.
+    boxes = [(0, 0, 60, 60), (250, 0, 60, 60)]
+    tracker.update(boxes, now=clock[0])
+    tracker.update(boxes, now=clock[0])
+    assert all(track.visible for track in tracker._tracks)
     for track, name in zip(tracker._tracks, ["Sraghvi", "Ruby"], strict=True):
         track.identity_name = name
         track.identity_seen_at = clock[0]
