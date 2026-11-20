@@ -113,6 +113,7 @@ def _dashboard_html(*, camera_host: str) -> bytes:
       <tbody id="tracks-body"><tr><td colspan="6" class="empty">No tracks yet</td></tr></tbody>
     </table>
     <div id="attention" class="note"></div>
+    <div id="multiparty" class="note" style="margin-top:8px;white-space:pre-wrap"></div>
     <form id="enroll-form" style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:end">
       <label>Track <input type="text" id="enroll-track" value="1" style="width:64px"/></label>
       <label>Name <input type="text" id="enroll-name" placeholder="display name" autocomplete="off"/></label>
@@ -301,7 +302,12 @@ async function tick() {
     const diag = await diagRes.json();
     renderTracks(tracks);
     renderEvents(events.events || []);
-    if (overlayRes.ok) drawCamOverlay(await overlayRes.json());
+    let overlay = null;
+    if (overlayRes.ok) {
+      overlay = await overlayRes.json();
+      drawCamOverlay(overlay);
+      renderMultiparty(overlay.multiparty || {});
+    }
     const cam = (tracks.camera || diag.camera || {});
     const health = document.getElementById("health");
     health.textContent = `camera=${cam.status || "?"} faces=${cam.visible_faces ?? 0} frame=${cam.frame_id ?? 0}`;
@@ -336,6 +342,39 @@ function renderTracks(data) {
   const a = data.attention || {};
   document.getElementById("attention").textContent =
     `state=${a.state || "?"} speaker=${a.speaker_id ?? "none"} addressee=${a.addressee_id ?? "none"} gaze=${a.gaze_target_id ?? "none"} attribution=${a.speaker_attribution || "unavailable"} reason=${a.reason || ""}`;
+}
+
+function renderMultiparty(mp) {
+  const el = document.getElementById("multiparty");
+  if (!el) return;
+  if (!mp || Object.keys(mp).length === 0) {
+    el.textContent = "Social Attention: waiting for overlay multiparty dry-run…";
+    return;
+  }
+  const mode = mp.enabled ? (mp.applied ? "ON/applied" : "ON") : "dry-run (flag off)";
+  const src = mp.speaker_source === "doa_uncertain" ? "doa_uncertain (not confirmed)" : (mp.speaker_source || "none");
+  const rows = (mp.per_person || []).map(p => {
+    const tags = [];
+    if (p.is_gaze_target) tags.push("GAZE");
+    if (p.is_addressee) tags.push("ADDR");
+    if (p.is_speaker_claim) tags.push(p.speaker_source === "voice" || p.speaker_source === "verified" ? "SPK" : "DoA?");
+    return `#${p.track_id} ${p.identity || "unknown"} age=${p.observation_age_s ?? "?"}s [${tags.join(",")}] eligible=${!!p.eligible}`;
+  }).join("\\n");
+  const actual = mp.actual_gaze_track_id ?? mp.baseline_preferred;
+  const proposed = mp.proposed_gaze_track_id ?? mp.gaze_track_id;
+  const metrics = mp.metrics || {};
+  const events = (mp.events || []).slice().reverse().slice(0, 8).map(e => {
+    const when = e.wall_time ? new Date(e.wall_time * 1000).toLocaleTimeString() : "?";
+    return `${when} prop=${e.proposed_gaze_track_id ?? "—"} act=${e.actual_gaze_track_id ?? "—"} why=${e.reason || ""} src=${e.evidence_source || "?"} conf=${e.confidence ?? "?"} dwell=${e.dwell_before_s ?? "—"}`;
+  }).join("\\n");
+  el.textContent =
+    `Social Attention mode=${mode} n=${mp.visible_count ?? 0} state=${mp.attention_state || "?"}\\n`
+    + `ACTUAL(motors)=${actual ?? "—"}  PROPOSED(policy)=${proposed ?? "—"}  match=${actual === proposed}\\n`
+    + `reason=${mp.reason || ""} suppress=${mp.suppressed_reason || "none"}\\n`
+    + `speaker_src=${src} verified=${!!mp.speaker_verified} speaker=${mp.speaker_track_id ?? "—"} addressee=${mp.addressee_track_id ?? "—"}\\n`
+    + `switches=${metrics.proposed_switch_count ?? 0} avg_dwell=${metrics.avg_dwell_before_switch_s ?? "—"} latency_ms=${metrics.avg_observation_latency_ms ?? mp.observation_latency_ms ?? "—"}\\n`
+    + (rows || "no people")
+    + (events ? ("\\n--- events ---\\n" + events) : "");
 }
 
 function renderEvents(events) {

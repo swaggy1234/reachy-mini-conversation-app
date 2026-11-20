@@ -75,6 +75,19 @@ from reachy_mini_conversation_app.active_speaker_doa import (
     ActiveSpeakerFuser,
     DoAHintPoller,
 )
+from reachy_mini_conversation_app.multiparty_attention import (
+    AttentionDryRunLog,
+    MultipartyAttentionPolicy,
+    VisiblePerson,
+    multiparty_attention_enabled,
+    speaker_is_verified,
+)
+from reachy_mini_conversation_app.speaker_evidence_adapter import (
+    AudioObservation,
+    DoAFaceClaim,
+    SpeakerEvidenceAdapter,
+    VisualObservation,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -246,6 +259,13 @@ class PeopleGaze:
         self._bearings: list[tuple[int, float]] = []
         self._bearings_at = 0.0
         self._attention = GroupAttention()
+        self._multiparty = MultipartyAttentionPolicy()
+        self._speaker_adapter = SpeakerEvidenceAdapter()
+        self._last_multiparty: dict[str, object] | None = None
+        export_dir = Path(os.environ.get("REACHY_MINI_ATTENTION_DRYRUN_DIR", "/tmp/reachy_attention_dryrun"))
+        self._multiparty_dryrun = AttentionDryRunLog(
+            export_path=export_dir / "attention_decisions.jsonl",
+        )
         self._responding = False
         self._audience = "speaker"
         self._speech_active = False
@@ -341,6 +361,8 @@ class PeopleGaze:
                 people_provider=lambda: self,
             ),
         )
+        # Dry-run export/API — never applied to motors while flag is off.
+        self._preview.set_multiparty_dryrun_log(self._multiparty_dryrun)
         obs = get_observatory()
         logger.info(
             "Person Intelligence Dashboard at http://127.0.0.1:8765/dashboard "
@@ -1818,6 +1840,7 @@ class PeopleGaze:
             camera_age=camera_age,
             frame_id=latest.frame_id,
             captured_at=latest.captured_at,
+            multiparty=getattr(self, "_last_multiparty", None),
         )
         self._metrics.preview_publishes += 1
         self._metrics.last_frame_age_preview = now - latest.captured_at
@@ -1884,7 +1907,11 @@ class PeopleGaze:
                 with self._lock:
                     self._bearings, self._bearings_at = bearings, observed_at
         # DoA↔face active speaker (by track id — works for Unknown / Person N).
+        # Association is spatial only — never treated as verified speaker ID.
         doa_speaker: int | None = None
+        doa_claim = DoAFaceClaim(track_id=None, confident=False, scene="unknown_speaker")
+        hint = None
+        fused = None
         try:
             hint = self._preview._doa_hint.snapshot()
             fuse_tracks = [
@@ -1906,12 +1933,28 @@ class PeopleGaze:
                 height=height_i,
                 doa_angle=hint.angle_rad if hint.ok else None,
                 speech_detected=speech_gate,
-                asd_scores=None,
+                asd_scores=None,  # LR-ASD stays isolated until evaluated
                 asd_backend="doa_only",
                 camera_mirrored=False,
             )
             if fused.active_ids:
                 doa_speaker = int(fused.active_ids[0])
+            best_err = None
+            if fused.tracks:
+                best_err = fused.tracks[0].angular_error_rad
+            doa_claim = DoAFaceClaim(
+                track_id=doa_speaker,
+                confident=bool(
+                    doa_speaker is not None
+                    and str(fused.state.value if hasattr(fused.state, "value") else fused.state)
+                    == "visible_speaker"
+                    and len(fused.active_ids) == 1
+                ),
+                angular_error_rad=best_err,
+                scene=str(fused.state.value if hasattr(fused.state, "value") else fused.state),
+                reason=str(fused.reason or ""),
+                active_ids=tuple(int(x) for x in fused.active_ids),
+            )
         except Exception:
             logger.debug("DoA speaker fuse skipped", exc_info=True)
 
@@ -1923,9 +1966,22 @@ class PeopleGaze:
                 else None
             )
             # Track-id speakers (DoA / voice) — identity name is optional.
+            # Baseline (flag off): DoA may still drive attention as today.
+            # Multiparty flag on: DoA is uncertain evidence only (see policy).
+            use_multiparty = multiparty_attention_enabled()
             reliable = voice_speaker or doa_speaker or sound_speaker
             if social_attention_enabled():
-                if reliable is not None:
+                if use_multiparty:
+                    if voice_speaker is not None:
+                        self._attention.set_reliable_speaker(voice_speaker, confidence=0.92, now=now)
+                    elif len(visible) == 1 and self._speech_active:
+                        self._attention.set_reliable_speaker(visible[0].id, confidence=0.7, now=now)
+                    elif self._speech_active and len(visible) > 1:
+                        # Do not promote DoA-only to reliable speaker under multiparty mode.
+                        self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
+                    elif reliable is None:
+                        self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
+                elif reliable is not None:
                     conf = 0.9 if voice_speaker is not None else (0.88 if doa_speaker is not None else 0.85)
                     self._attention.set_reliable_speaker(reliable, confidence=conf, now=now)
                 elif self._speech_active and len(visible) != 1:
@@ -1937,7 +1993,7 @@ class PeopleGaze:
                 addressed = self._turn_owner if self._audience == "speaker" else self._audience
                 speaker = next((track.id for track in visible if track.identity_name == addressed), None)
             else:
-                speaker = reliable
+                speaker = reliable if not use_multiparty else voice_speaker
             audience = self._audience
             addressee_track = None
             if audience not in {"group", "speaker"}:
@@ -1955,6 +2011,117 @@ class PeopleGaze:
                 addressee_track_id=addressee_track,
             )
             attention_hud = self._attention.snapshot()
+            # Always compute multiparty decision for dashboard dry-run via shared adapter.
+            mp_people = [
+                VisiblePerson(
+                    track_id=track.id,
+                    center_xy=(float(track.raw_center[0]), float(track.raw_center[1])),
+                    box_area=float(track.bounding_box[2] * track.bounding_box[3]),
+                    identity_name=track.identity_name,
+                    observation_age_s=max(0.0, now - float(track.last_seen)),
+                )
+                for track in visible
+            ]
+            audio_obs = None
+            if hint is not None:
+                audio_obs = AudioObservation(
+                    speech_detected=bool(hint.speech_detected) if hint.ok else False,
+                    doa_angle_rad=hint.angle_rad if hint.ok else None,
+                    timestamp_mono=float(hint.updated_at or now),
+                    source="daemon_doa",
+                    latency_ms=float(hint.latency_ms) if hint.ok else None,
+                    ok=bool(hint.ok),
+                )
+            evidence_packet = self._speaker_adapter.adapt(
+                visual=VisualObservation(
+                    people=tuple(mp_people),
+                    timestamp_mono=float(result.captured_at),
+                    frame_id=int(result.frame_id),
+                ),
+                audio=audio_obs,
+                doa_claim=doa_claim,
+                voice_track_id=voice_speaker,
+                conversation_speech_active=bool(self._speech_active),
+                asd_scores=None,
+                now=now,
+                allow_asd_verified=False,
+            )
+            evidence = evidence_packet.to_policy_evidence()
+            raw_state = str(getattr(attention_hud, "state", "IDLE") or "IDLE").upper()
+            if raw_state not in {
+                "IDLE",
+                "GREETING",
+                "LISTENING",
+                "THINKING",
+                "SPEAKING",
+                "TURN_YIELDING",
+            }:
+                raw_state = "IDLE"
+            # ACTUAL = what MovementManager will receive with flag off (GroupAttention).
+            actual_gaze = preferred
+            mp = self._multiparty.decide(
+                people=mp_people,
+                speaker=evidence,
+                conversation_state=raw_state,  # type: ignore[arg-type]
+                addressee_id=getattr(attention_hud, "addressee_id", None),
+                previous_gaze_id=preferred,
+                now=now,
+                responding=self._responding,
+                audience=audience,
+            )
+            obs_latency_ms = max(0.0, (now - float(result.captured_at)) * 1000.0)
+            self._multiparty_dryrun.record(
+                decision=mp,
+                actual_gaze_id=actual_gaze,
+                people=mp_people,
+                observation_latency_ms=obs_latency_ms,
+                frame_id=int(result.frame_id),
+            )
+            self._last_multiparty = {
+                "enabled": use_multiparty,
+                "applied": False,
+                "dry_run": True,
+                "actual_gaze_track_id": actual_gaze,
+                "proposed_gaze_track_id": mp.gaze_track_id,
+                "gaze_track_id": mp.gaze_track_id,
+                "reason": mp.reason,
+                "confidence": mp.confidence,
+                "hold": mp.hold,
+                "switch_suppressed": mp.switch_suppressed,
+                "suppressed_reason": mp.suppressed_reason,
+                "visible_count": mp.visible_count,
+                "speaker_track_id": mp.speaker_track_id,
+                "speaker_source": mp.speaker_source,
+                "speaker_verified": bool(evidence_packet.verified),
+                "addressee_track_id": mp.addressee_track_id,
+                "attention_state": mp.attention_state,
+                "per_person": list(mp.per_person),
+                "baseline_preferred": actual_gaze,
+                "observation_latency_ms": round(obs_latency_ms, 1),
+                "visible_track_ids": [p.track_id for p in mp_people],
+                "speech_active": evidence_packet.speech_active,
+                "doa_angle_rad": evidence_packet.doa_angle_rad,
+                "audio_timestamp_mono": evidence_packet.audio_timestamp_mono,
+                "face_timestamp_mono": evidence_packet.visual_timestamp_mono,
+                "av_skew_s": evidence_packet.av_skew_s,
+                "detected_speaker_id": evidence_packet.detected_track_id,
+                "evidence_confidence": evidence_packet.confidence,
+                "evidence_scene": evidence_packet.scene,
+                "evidence_ambiguous": evidence_packet.ambiguous,
+                "evidence_unknown": evidence_packet.unknown,
+                "evidence_offscreen": evidence_packet.offscreen_speech,
+                "evidence_reason": evidence_packet.reason,
+                "events": self._multiparty_dryrun.recent(25),
+                "metrics": self._multiparty_dryrun.metrics_snapshot(),
+            }
+            if use_multiparty and mp.gaze_track_id is not None:
+                preferred = mp.gaze_track_id
+                self._last_multiparty["applied"] = True
+                self._last_multiparty["dry_run"] = False
+            elif use_multiparty and mp.gaze_track_id is None and len(visible) == 0:
+                preferred = None
+                self._last_multiparty["applied"] = True
+                self._last_multiparty["dry_run"] = False
         # Single-writer handoff to moves: only on new YOLO results (never republish old boxes).
         # During social target-loss grace, remember preferred id but do not publish faces that
         # would let moves fall back to faces[0] (largest) with fresh stale-wrong coordinates.
@@ -2774,6 +2941,11 @@ class _FacePreview:
             "asd_backend": "doa_only",
         }
         self._vad_speech = False
+        self._multiparty_dryrun_log: AttentionDryRunLog | None = None
+
+    def set_multiparty_dryrun_log(self, log: AttentionDryRunLog | None) -> None:
+        """Attach dry-run attention recorder for /attention_dryrun.* export routes."""
+        self._multiparty_dryrun_log = log
 
     def set_vision_source(self, source: str) -> None:
         self._vision_source = source
@@ -2788,6 +2960,7 @@ class _FacePreview:
         camera_age: float = 0.0,
         frame_id: int = 0,
         captured_at: float = 0.0,
+        multiparty: dict[str, object] | None = None,
     ) -> None:
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3:
@@ -2918,6 +3091,19 @@ class _FacePreview:
             backend_name = _face_backend()
         except Exception:
             backend_name = "unknown"
+        mp = multiparty if isinstance(multiparty, dict) else {}
+        if mp:
+            hud.append(
+                f"multiparty={'ON' if mp.get('enabled') else 'dry-run'} "
+                f"actual={mp.get('actual_gaze_track_id')} proposed={mp.get('proposed_gaze_track_id')} "
+                f"why={mp.get('reason')} suppress={mp.get('suppressed_reason') or 'none'}"
+            )
+            src = mp.get("speaker_source")
+            verified = "verified" if mp.get("speaker_verified") else "NOT verified"
+            hud.append(
+                f"speaker_src={src} ({verified}) speaker={mp.get('speaker_track_id')} "
+                f"addressee={mp.get('addressee_track_id')} n={mp.get('visible_count')}"
+            )
         payload = {
             "width": int(width),
             "height": int(height),
@@ -2928,6 +3114,7 @@ class _FacePreview:
             "source": source,
             "face_backend": backend_name,
             "asd": asd_overlay,
+            "multiparty": mp,
         }
         with self._lock:
             self._image = image
@@ -3151,6 +3338,9 @@ pollOverlay();
   .track.selected{{border-color:var(--accent)}}
   .track.speaking{{border-color:#3dd68c;color:#3dd68c;font-weight:600}}
   #asdState{{font:600 15px/1.2 "IBM Plex Sans",system-ui,sans-serif;color:#3dd68c;margin:8px 0 4px}}
+  details.mp{{margin-top:14px;padding-top:10px;border-top:1px solid #243041}}
+  details.mp summary{{cursor:pointer;color:var(--muted);font-size:12px}}
+  #mpPeople .row{{font-size:12px;padding:4px 0;border-bottom:1px solid #1c2530}}
   a{{color:var(--accent)}}
   .warn{{color:var(--warn);font-size:12px;margin-top:12px}}
 </style>
@@ -3179,6 +3369,16 @@ pollOverlay();
     <button id="enroll">Enroll selected track</button>
     <button id="refreshPeople" class="secondary">Refresh gallery</button>
     <div id="tracks"></div>
+    <details class="mp">
+      <summary>Social Attention dry-run (optional)</summary>
+      <div class="stat"><span>Mode</span><b id="mpMode">dry-run</b></div>
+      <div class="stat"><span>ACTUAL / PROPOSED</span><b id="mpActual">— / —</b></div>
+      <div class="stat"><span>Reason</span><b id="mpWhy">—</b></div>
+      <div class="stat"><span>Speaker src</span><b id="mpSpkSrc">none</b></div>
+      <div id="mpPeople" class="muted">No multiparty rows yet</div>
+      <div id="mpEvents" class="muted" style="max-height:120px;overflow:auto;font-size:11px;white-space:pre-wrap">No events yet</div>
+      <p class="muted" style="font-size:11px">Export: <a href="/attention_dryrun.json" target="_blank">JSON</a> · <a href="/attention_dryrun.jsonl" target="_blank">JSONL</a></p>
+    </details>
     <p class="warn">Open via <code>http://127.0.0.1:8765/</code> for enroll. Full log: <a href="/dashboard">/dashboard</a></p>
   </aside>
 </div>
@@ -3362,6 +3562,7 @@ function drawOverlay(data) {{
     ctx.fillText(label, ox + dx * fit, Math.max(14, oy + yy * fit - 6));
   }}
   const asd = data.asd || {{}};
+  const mp = data.multiparty || {{}};
   const names = (asd.active_names && asd.active_names.length)
     ? asd.active_names.join(", ")
     : "—";
@@ -3388,6 +3589,50 @@ function drawOverlay(data) {{
   document.getElementById("source").textContent = data.source || "—";
   document.getElementById("age").textContent = (data.camera_age != null ? Number(data.camera_age).toFixed(2) + " s" : "—");
   document.getElementById("fid").textContent = String(data.frame_id ?? "—");
+  const mpMode = document.getElementById("mpMode");
+  if (mpMode) {{
+    const on = !!mp.enabled;
+    const applied = !!mp.applied;
+    mpMode.textContent = on ? (applied ? "ON (applied)" : "ON") : "dry-run (flag off)";
+    const actual = mp.actual_gaze_track_id != null ? mp.actual_gaze_track_id : mp.baseline_preferred;
+    const proposed = mp.proposed_gaze_track_id != null ? mp.proposed_gaze_track_id : mp.gaze_track_id;
+    document.getElementById("mpActual").textContent =
+      (actual == null ? "—" : ("#" + actual)) + " / " + (proposed == null ? "—" : ("#" + proposed));
+    document.getElementById("mpWhy").textContent = mp.reason || "—";
+    const src = mp.speaker_source || "none";
+    document.getElementById("mpSpkSrc").textContent = src === "doa_uncertain" ? "doa_uncertain (not confirmed)" : src;
+    const peopleBox = document.getElementById("mpPeople");
+    const rows = mp.per_person || [];
+    if (!rows.length) {{
+      peopleBox.textContent = "No visible people";
+      peopleBox.className = "muted";
+    }} else {{
+      peopleBox.className = "";
+      peopleBox.innerHTML = rows.map((p) => {{
+        const bits = [];
+        if (p.is_gaze_target) bits.push("proposed");
+        if (actual != null && p.track_id === actual) bits.push("actual");
+        if (p.is_addressee) bits.push("addr");
+        if (p.is_speaker_claim) bits.push(p.speaker_source === "voice" || p.speaker_source === "verified" ? "spk" : "doa?");
+        return '<div class="row">#' + p.track_id + " " + (p.identity || "unknown")
+          + (bits.length ? (" [" + bits.join(",") + "]") : "") + "</div>";
+      }}).join("");
+    }}
+    const evBox = document.getElementById("mpEvents");
+    const events = mp.events || [];
+    if (!events.length) {{
+      evBox.textContent = "No proposed-attention events yet";
+    }} else {{
+      evBox.textContent = events.slice().reverse().slice(0, 8).map((e) => {{
+        const when = e.wall_time ? new Date(e.wall_time * 1000).toLocaleTimeString() : "?";
+        return when
+          + " prop=" + (e.proposed_gaze_track_id ?? "—")
+          + " act=" + (e.actual_gaze_track_id ?? "—")
+          + " why=" + (e.reason || "")
+          + " src=" + (e.evidence_source || "?");
+      }}).join("\\n");
+    }}
+  }}
   const box = document.getElementById("tracks");
   box.innerHTML = "";
   for (const t of data.tracks || []) {{
@@ -3535,6 +3780,29 @@ document.getElementById("enroll").onclick = async () => {{
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
                         self.wfile.write(payload)
+                        return
+                    if path in {"/attention_dryrun.json", "/attention_dryrun.jsonl"}:
+                        log = preview._multiparty_dryrun_log
+                        if log is None:
+                            self.send_error(503, "dry-run log not attached")
+                            return
+                        if path.endswith(".jsonl"):
+                            lines = [
+                                json.dumps(event, separators=(",", ":"))
+                                for event in log.recent(log.max_events)
+                            ]
+                            body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+                            ctype = "application/x-ndjson"
+                        else:
+                            body = json.dumps(log.export_json(), indent=2).encode("utf-8")
+                            ctype = "application/json"
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
                         return
                     if path in ("/raw.jpg", "/raw.jpeg"):
                         payload = preview._encode_latest(annotated=False)

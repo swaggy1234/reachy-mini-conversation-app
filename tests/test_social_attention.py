@@ -189,7 +189,9 @@ def test_people_gaze_skips_motor_publish_during_grace(monkeypatch: pytest.Monkey
     sink = MagicMock()
     tracker = PeopleGaze(movement_manager=sink)
     try:
-        tracker.update([(10, 10, 40, 40), (200, 10, 40, 40)], now=clock[0])
+        # Boxes must clear _MIN_BOX_SIDE_PX (48) and provisional hit count.
+        tracker.update([(10, 10, 64, 64), (200, 10, 64, 64)], now=clock[0])
+        tracker.update([(10, 10, 64, 64), (200, 10, 64, 64)], now=clock[0])
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
         from reachy_mini_conversation_app.camera_pipeline import DetectionResult
 
@@ -197,7 +199,7 @@ def test_people_gaze_skips_motor_publish_during_grace(monkeypatch: pytest.Monkey
             frame_id=1,
             captured_at=clock[0],
             inferred_at=clock[0],
-            boxes=((10, 10, 40, 40, 0.9), (200, 10, 40, 40, 0.9)),
+            boxes=((10, 10, 64, 64, 0.9), (200, 10, 64, 64, 0.9)),
             head_pose=None,
         )
         tracker._attention.set_reliable_speaker(1, confidence=0.9, now=clock[0])
