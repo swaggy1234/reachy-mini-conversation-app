@@ -910,7 +910,12 @@ class LocalStream:
             )
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
                 browser_pcm_to_receive_frame,
+                pcm_int16_energy,
             )
+
+            # Digital silence from a muted/empty WebRTC track must NOT be appended
+            # to HF — continuous zeros prevent Server VAD from ever starting.
+            _hf_silence_rms = 1e-4
 
             slot = get_browser_audio_slot()
             while not self._stop_event.is_set():
@@ -923,8 +928,12 @@ class LocalStream:
                         continue
                     # Contiguous mono Int16 — same layout HF receive normalizes to.
                     frame = browser_pcm_to_receive_frame(chunk.samples)
-                    await self.handler.receive((int(chunk.sample_rate), frame))
+                    energy = pcm_int16_energy(frame)
+                    # Always emit levels (HUD); only forward non-silent PCM to STT.
                     self._emit_level("user", frame)
+                    if float(energy["rms"]) < _hf_silence_rms:
+                        continue
+                    await self.handler.receive((int(chunk.sample_rate), frame))
             return
 
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")

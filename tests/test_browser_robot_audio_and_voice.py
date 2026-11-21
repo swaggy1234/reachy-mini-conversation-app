@@ -302,14 +302,18 @@ async def test_record_loop_drains_browser_slot(monkeypatch: pytest.MonkeyPatch) 
     stream._emit_level = lambda *a, **k: None  # type: ignore[method-assign]
 
     slot = get_browser_audio_slot()
-    slot.push_int16((np.arange(320, dtype=np.int16)).tobytes(), sample_rate=16000)
+    # Non-silent PCM must reach HF.
+    loud = (np.sin(np.linspace(0, 8 * np.pi, 320)) * 0.4 * 32767).astype(np.int16)
+    slot.push_int16(loud.tobytes(), sample_rate=16000)
+    # Digital silence must be drained but NOT forwarded (protects Server VAD).
+    slot.push_int16(np.zeros(320, dtype=np.int16).tobytes(), sample_rate=16000)
 
     async def _stop_soon():
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.08)
         stream._stop_event.set()
 
     await asyncio.gather(stream.record_loop(), _stop_soon())
-    assert received, "browser PCM should reach handler.receive"
+    assert len(received) == 1, "only non-silent PCM should reach handler.receive"
     rate, frame = received[0]
     assert rate == 16000
     assert frame.size == 320

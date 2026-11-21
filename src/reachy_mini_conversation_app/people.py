@@ -3715,10 +3715,26 @@ async function postMicPcm(pcm, meta) {{
 }}
 async function setupRobotMicFromTrack(track) {{
   if (!ROBOT_AUDIO || !track) return;
+  // Rebuild if a new unmuted track arrives after an empty/muted first bind.
+  if (audioTrack && audioTrack.id === track.id && audioWorkletNode) return;
   try {{
+    stopRobotMic();
     audioTrack = track;
     try {{ track.enabled = true; }} catch (_) {{}}
     try {{ track.contentHint = "speech"; }} catch (_) {{}}
+    const onTrackState = () => {{
+      try {{
+        setStatus(
+          "H.264 + robot mic · track "
+          + (track.readyState || "?")
+          + (track.muted ? " muted" : " live")
+          + " · RMS " + (micLastRms ? micLastRms.toFixed(3) : "—"),
+          !track.muted
+        );
+      }} catch (_) {{}}
+    }};
+    try {{ track.addEventListener("mute", onTrackState); }} catch (_) {{}}
+    try {{ track.addEventListener("unmute", onTrackState); }} catch (_) {{}}
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     micCaptureRate = audioCtx.sampleRate || 48000;
     // Suspended AudioContext yields silent PCM (common until a user gesture).
@@ -3738,10 +3754,13 @@ async function setupRobotMicFromTrack(track) {{
     audioWorkletNode.port.onmessage = (ev) => {{
       const raw = new Int16Array(ev.data);
       const pcm = downsampleTo16k(raw, micCaptureRate || 48000);
+      // Still POST silence occasionally so HUD age/link_status stay honest;
+      // backend gates digital silence out of HF VAD.
       postMicPcm(pcm, {{ captureRate: micCaptureRate }});
     }};
     src.connect(audioWorkletNode);
     // Do NOT connect to destination — keep <video muted>; no laptop playback loop.
+    onTrackState();
     const label = (track.label || track.id || "robot").slice(0, 48);
     setStatus("H.264 + robot mic Opus (" + label + ") — CV @5Hz · PCM→STT");
   }} catch (err) {{
@@ -3791,6 +3810,15 @@ function attachProducer(api, producer) {{
     }}
     startVisionPump();
   }});
+  // Late audio track (some producers add Opus after the first video-only stream).
+  try {{
+    const pc = session.rtcPeerConnection;
+    if (pc && ROBOT_AUDIO) {{
+      pc.addEventListener("track", (ev) => {{
+        if (ev.track && ev.track.kind === "audio") setupRobotMicFromTrack(ev.track);
+      }});
+    }}
+  }} catch (_) {{}}
   session.connect();
 }}
 const api = new GstWebRTCAPI({{
