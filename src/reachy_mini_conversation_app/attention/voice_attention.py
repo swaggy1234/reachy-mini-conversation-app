@@ -1,8 +1,15 @@
 """Wake-phrase → speech-interval DoA → attention proposal (dry-run by default).
 
-Reuses SharedDoAService history + existing face tracks. Does **not** command motors.
+Reuses SharedDoAService history + existing face tracks.
 Enable observation/logging with ``REACHY_MINI_VOICE_ATTENTION=1``.
-Physical orientation remains gated separately (never on here).
+
+Physical head orientation is separately gated by
+``REACHY_MINI_VOICE_ORIENT_MOTORS`` (default off). This module does not import
+MovementManager — ``PeopleGaze`` applies approved events when that flag is on.
+
+Localization (DoA bearing) is intentionally separate from speaker identity /
+voice embeddings. Keep that seam for later opt-in speaker memory; do not treat
+"who spoke" as a substitute for "where sound came from."
 
 Transcripts may arrive after speech ends — correlate against buffered DoA samples
 from the utterance interval, not only the latest DoA age at arrival time.
@@ -38,21 +45,33 @@ def voice_attention_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def voice_orient_motors_enabled() -> bool:
+    """Physical voice turns — default OFF until explicit calibration approval."""
+    raw = os.environ.get("REACHY_MINI_VOICE_ORIENT_MOTORS", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 # Explicit STT aliases for the robot name (conservative; not broad fuzzy matching).
-# Observed HF misspellings of "Reachy" land here — keep the list short and reviewable.
+# "richie" is only accepted inside an address phrase (Hey/Hi/Hello …) so casual
+# uses of the name "Richie" do not wake the robot.
 _ROBOT_NAME_ALIASES = (
     "reachy",
     "riachi",
     "reachie",
     "reechy",
-    "richie",  # occasional STT for "Reachy"
+    "richie",  # occasional STT for "Reachy" — address-phrase only
 )
 _ROBOT_NAME_RE = "(?:" + "|".join(re.escape(a) for a in _ROBOT_NAME_ALIASES) + ")"
+# Bare robot name without "Richie" (too common as a person name).
+_BARE_ROBOT_NAME_RE = r"(?:reachy|riachi|reachie|reechy)"
 
-# Strong: name-directed. Context: short greetings only when idle / no competing speech policy.
+# Strong: clear address phrases. Name-only: bare Reachy/Riachi (not Richie).
+# Context: short greetings only when idle.
 _STRONG = (
     rf"\b(?:hey|hi|hello)\s+{_ROBOT_NAME_RE}\b",
-    rf"\b{_ROBOT_NAME_RE}\b",
+)
+_NAME_ONLY = (
+    rf"\b{_BARE_ROBOT_NAME_RE}\b",
 )
 _CONTEXT = (
     r"^\s*(?:hi|hello|hey)[.!?]*\s*$",
@@ -62,15 +81,16 @@ _CONTEXT = (
 @dataclass(frozen=True)
 class PhraseMatch:
     phrase: str
-    strength: Literal["strong", "context"]
+    strength: Literal["strong", "name_only", "context"]
     pattern: str
 
 
 def match_attention_phrase(text: str) -> PhraseMatch | None:
     """Phrase-aware wake matching (not naive substring).
 
-    Accepts an explicit alias list for the robot name so STT variants like
-    ``Riachi`` still wake, without open-ended fuzzy matching.
+    Prefers ``Hey/Hi/Hello Reachy`` (and verified STT aliases including
+    ``Hey Richie``). Bare ``Richie`` alone does **not** wake. Bare
+    ``Reachy``/``Riachi`` remain a weaker ``name_only`` match.
     """
     raw = (text or "").strip()
     if not raw:
@@ -83,6 +103,10 @@ def match_attention_phrase(text: str) -> PhraseMatch | None:
         m = re.search(pat, lower, flags=re.IGNORECASE)
         if m:
             return PhraseMatch(phrase=m.group(0), strength="strong", pattern=pat)
+    for pat in _NAME_ONLY:
+        m = re.search(pat, lower, flags=re.IGNORECASE)
+        if m:
+            return PhraseMatch(phrase=m.group(0), strength="name_only", pattern=pat)
     for pat in _CONTEXT:
         m = re.search(pat, lower, flags=re.IGNORECASE)
         if m:
@@ -115,6 +139,8 @@ class VoiceAttentionEvent:
     speech_interval_start_mono: float | None = None
     speech_interval_end_mono: float | None = None
     doa_sample_count: int | None = None
+    speech_sample_count: int | None = None
+    doa_angle_span_rad: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -133,8 +159,10 @@ class VoiceAttentionState:
     events: list[dict[str, Any]] = field(default_factory=list)
 
     def snapshot(self) -> dict[str, Any]:
+        motors_on = voice_orient_motors_enabled()
         return {
             "enabled": voice_attention_enabled(),
+            "orient_motors_enabled": motors_on,
             "last_event": None if self.last_event is None else self.last_event.as_dict(),
             "last_speech_angle_rad": self.last_speech_angle_rad,
             "last_speech_angle_deg": doa_degrees(self.last_speech_angle_rad),
@@ -148,11 +176,13 @@ class VoiceAttentionState:
             "speech_start_mono": self.speech_start_mono,
             "speech_end_mono": self.speech_end_mono,
             "events": list(self.events[-12:]),
-            "motors": "off",
+            "motors": "orient_armed" if motors_on else "off",
             "note": (
-                "Dry-run only. Daemon DoA has no localization confidence field; "
+                "Voice localization (DoA) is separate from speaker identity. "
+                "Daemon DoA has no localization confidence field; "
                 "speech_detected is the firmware speech flag. "
-                "DoA is correlated to the speech interval, not transcript arrival alone."
+                "DoA is correlated to the speech interval, not transcript arrival alone. "
+                "Physical turns require REACHY_MINI_VOICE_ORIENT_MOTORS=1."
             ),
         }
 
@@ -204,6 +234,9 @@ class VoiceAttentionBridge:
             return None
         if match.strength == "context" and not idle:
             return None
+        # Bare name without address is only accepted when idle (reduces chatter).
+        if match.strength == "name_only" and not idle:
+            return None
         if now < self.state.suppress_until:
             return None
 
@@ -246,15 +279,19 @@ class VoiceAttentionBridge:
             self.state.last_speech_angle_rad = float(angle)
             self.state.last_speech_angle_at = now
 
+        # Include correlated (incl. weak) angles so proposed world yaw is available
+        # for calibration / gated motors even when firmware speech_flag was sparse.
+        gaze_speech = bool(speech_flag or (correlated_ok and angle is not None))
         gaze = proposed_gaze_payload(
             angle_rad=float(angle) if angle is not None else None,
-            speech_detected=bool(speech_flag),
+            speech_detected=gaze_speech,
             status="LIVE" if (fresh or (correlated_ok and angle is not None)) else status,
             head_pose_4x4=head_pose_4x4,
         )
 
         visible = list(visible_track_ids or [])
         track_id = best_track_id if best_track_id in visible else (visible[0] if len(visible) == 1 else None)
+        addressed = match.strength in {"strong", "name_only"}
         if fresh and track_id is not None:
             kind: TargetKind = "visible_face"
             reason = "wake_phrase+speech_interval_doa+visible_face"
@@ -264,15 +301,13 @@ class VoiceAttentionBridge:
             reason = "wake_phrase+speech_interval_doa+offscreen"
             conf = 0.75 if match.strength == "strong" else 0.45
             track_id = None
-        elif match.strength == "strong" and correlated_ok and angle is not None and weak:
+        elif addressed and correlated_ok and angle is not None and weak:
             kind = "offscreen_voice" if not visible else "visible_face"
             reason = "wake_phrase+weak_interval_doa"
-            conf = 0.4
-            if kind == "visible_face":
-                track_id = track_id
-            else:
+            conf = 0.45 if match.strength == "strong" else 0.35
+            if kind != "visible_face":
                 track_id = None
-        elif match.strength == "strong" and not fresh:
+        elif addressed and not fresh:
             kind = "none"
             reason = "wake_phrase_but_doa_stale_or_unrelated"
             conf = 0.25
@@ -307,6 +342,16 @@ class VoiceAttentionBridge:
             speech_interval_start_mono=start,
             speech_interval_end_mono=end,
             doa_sample_count=int(correlation.get("sample_count") or 0),
+            speech_sample_count=(
+                int(correlation["speech_sample_count"])
+                if isinstance(correlation.get("speech_sample_count"), int)
+                else None
+            ),
+            doa_angle_span_rad=(
+                float(correlation["angle_span_rad"])
+                if isinstance(correlation.get("angle_span_rad"), (int, float))
+                else None
+            ),
         )
         self.state.last_event = event
         self.state.last_wake_phrase = match.phrase

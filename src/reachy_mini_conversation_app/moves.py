@@ -211,6 +211,11 @@ class MovementManager:
         self._tracking_body = TrackingAxis(TrackingSettings(kp=2.0, max_speed=0.3, max_acceleration=0.6), 1.0)
         self._tracking_tick: float | None = None
         self._tracking_resume_after = 0.0
+        # Sentinel person id + deadline for offscreen voice aims (same controller as faces).
+        self._voice_orient_person_id = -2
+        self._voice_orient_deadline = 0.0
+        # One wake → at most one committed voice turn until cancel / face handoff / timeout.
+        self._voice_orient_turn_active = False
         self._gesture_transition: tuple[Move, float, FullBodyPose] | None = None
 
         # Single timing source for durations
@@ -313,6 +318,117 @@ class MovementManager:
         """Request one base sweep when the robot is not already following someone."""
         self._command_queue.put(("search_for_face", None))
 
+    def current_tracking_yaw(self) -> float:
+        """Best-effort current world yaw used as the voice-orient step origin."""
+        with self._status_lock:
+            if self._tracking_active:
+                return float(self._tracking_yaw.position)
+            pose = self._last_commanded_pose
+        if pose is None:
+            try:
+                head = self.current_robot.get_current_head_pose()
+            except Exception:
+                return 0.0
+        else:
+            head = pose[0]
+        return float(math.atan2(float(head[1, 0]), float(head[0, 0])))
+
+    def cancel_voice_orient(self) -> None:
+        """Immediate stop for voice-driven gaze (face-follow may continue)."""
+        self._command_queue.put(("cancel_voice_orient", None))
+
+    def publish_world_gaze(
+        self,
+        yaw: float,
+        pitch: float = 0.0,
+        *,
+        hold_s: float = 2.0,
+        max_step_rad: float | None = None,
+        person_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Publish a bounded world-yaw step (offscreen voice) via the face controller.
+
+        Reuses TrackingAxis speed/accel/limit clamps. Does not add a second motor
+        writer. ``person_id`` defaults to the voice sentinel (``-2``); the next
+        real face observation clears the voice hold. One committed turn per wake
+        until cancel / face handoff / hold timeout.
+        """
+        from reachy_mini_conversation_app.attention.voice_orient_policy import (
+            plan_clamped_voice_yaw,
+            voice_orient_max_step_rad,
+        )
+
+        result: dict[str, Any] = {"ok": False, "published": False}
+        if not all(math.isfinite(float(v)) for v in (yaw, pitch, hold_s)):
+            result["decision"] = "reject_nonfinite"
+            return result
+        yaw_lim = float(self.tracking_settings.yaw_limit)
+        pitch_lim = float(self.tracking_settings.pitch_limit)
+        step_cap = float(voice_orient_max_step_rad() if max_step_rad is None else max_step_rad)
+        current = self.current_tracking_yaw()
+        plan = plan_clamped_voice_yaw(
+            current_yaw_rad=current,
+            proposed_world_yaw_rad=float(yaw),
+            max_step_rad=step_cap,
+            yaw_limit_rad=yaw_lim,
+        )
+        result.update(plan)
+        if not plan.get("ok"):
+            return result
+        yaw_c = float(plan["commanded_yaw_rad"])
+        pitch_c = max(-pitch_lim, min(pitch_lim, float(pitch)))
+        hold = max(0.5, min(4.0, float(hold_s)))
+        pid = int(self._voice_orient_person_id if person_id is None else person_id)
+        now = time.monotonic()
+        with self._status_lock:
+            if not self._head_tracking:
+                result["decision"] = "reject_tracking_off"
+                return result
+            # Face currently held: do not fight face-follow with a voice turn.
+            if (
+                self._tracking_person is not None
+                and self._tracking_person > 0
+                and now - self._tracking_seen < 0.5
+                and self._tracking_observation is not None
+                and self._tracking_observation[0] > 0
+            ):
+                result["decision"] = "reject_face_follow_priority"
+                return result
+            if self._voice_orient_turn_active and now < self._voice_orient_deadline:
+                result["decision"] = "reject_one_turn_already_active"
+                return result
+            self._tracking_person = pid
+            self._tracking_seen = now
+            self._voice_orient_deadline = now + hold
+            self._voice_orient_turn_active = True
+            self._tracking_observation = (pid, yaw_c, pitch_c, now)
+        self.state.update_activity()
+        result["published"] = True
+        result["decision"] = "published_step"
+        logger.info(
+            "MovementManager voice-orient proposed=%.3f commanded=%.3f "
+            "(%.1f°) step=%.1f° hold=%.1fs limit=%.2f",
+            float(yaw),
+            yaw_c,
+            math.degrees(yaw_c),
+            math.degrees(float(plan["step_rad"])),
+            hold,
+            yaw_lim,
+        )
+        return result
+
+    def _clear_voice_orient_locked(self) -> None:
+        """Caller must hold ``_status_lock``."""
+        self._voice_orient_deadline = 0.0
+        self._voice_orient_turn_active = False
+        if (
+            self._tracking_observation is not None
+            and self._tracking_observation[0] == self._voice_orient_person_id
+        ):
+            self._tracking_observation = None
+            if self._tracking_person == self._voice_orient_person_id:
+                self._tracking_person = None
+
     def update_tracking_faces(
         self,
         faces: list[tuple[int, float, float]],
@@ -325,11 +441,19 @@ class MovementManager:
             if not self._head_tracking or not faces:
                 return
             generation = self._tracking_generation
+            # While a voice search is active, prefer any newly visible face
+            # (hand off from offscreen DoA to normal face centering).
+            voice_searching = time.monotonic() < self._voice_orient_deadline
             selected = next((face for face in faces if face[0] == preferred_person), None)
-            if selected is None:
+            if selected is None and not voice_searching:
                 selected = next((face for face in faces if face[0] == self._tracking_person), None)
             if selected is None:
-                if self._tracking_person is not None and timestamp - self._tracking_seen < 0.5:
+                if (
+                    not voice_searching
+                    and self._tracking_person is not None
+                    and self._tracking_person > 0
+                    and timestamp - self._tracking_seen < 0.5
+                ):
                     return
                 selected = faces[0]
         person, u, v = selected
@@ -353,6 +477,8 @@ class MovementManager:
                 self._tracking_person = person
                 self._tracking_seen = timestamp
                 self._tracking_observation = (person, yaw, pitch, fresh_at)
+                # Face acquisition ends the synthetic voice hold (handoff).
+                self._clear_voice_orient_locked()
 
     def set_speaking(self, speaking: bool) -> None:
         """Record speaking state without interrupting face tracking."""
@@ -445,6 +571,7 @@ class MovementManager:
                 self._tracking_generation += 1
                 self._tracking_observation = None
                 self._tracking_person = None
+                self._clear_voice_orient_locked()
             self._tracking_active = False
             self._base_assisting = False
             self._tracking_tick = None
@@ -467,6 +594,10 @@ class MovementManager:
             if self._head_tracking and self._gaze_mode == "holding":
                 self._gaze_mode = "settling"
                 self._settle_until = current_time + self.tracking_settings.settle_time
+        elif command == "cancel_voice_orient":
+            with self._status_lock:
+                self._clear_voice_orient_locked()
+            logger.info("MovementManager voice-orient cancelled")
         elif command == "set_speaking":
             self._is_speaking = bool(payload)
         else:
@@ -622,10 +753,31 @@ class MovementManager:
         self._tracking_tick = now
         with self._status_lock:
             observation = self._tracking_observation
+            voice_deadline = self._voice_orient_deadline
+            voice_pid = self._voice_orient_person_id
+        voice_hold = (
+            observation is not None
+            and observation[0] == voice_pid
+            and now < voice_deadline
+        )
+        if (
+            observation is not None
+            and observation[0] == voice_pid
+            and now >= voice_deadline
+            and self._voice_orient_turn_active
+        ):
+            # Hold expired with no face: drop synthetic aim → comfort holding.
+            with self._status_lock:
+                self._clear_voice_orient_locked()
+            observation = self._tracking_observation
+            voice_hold = False
         fresh = (
             observation is not None
             and self._tracking_resume_after <= observation[3] <= now
-            and now - observation[3] <= self.tracking_settings.stale_after
+            and (
+                now - observation[3] <= self.tracking_settings.stale_after
+                or voice_hold
+            )
         )
         if self._gaze_mode == "settling" and now >= self._settle_until:
             # Skip left/right search sweeps — they thrash when faces flicker.

@@ -151,6 +151,7 @@ def correlate_doa_for_speech_interval(
             "reason": "doa_angle_in_interval_without_speech_flag",
             "sample_count": len(window),
             "speech_sample_count": 0,
+            "angle_span_rad": (max(angles) - min(angles)) if angles else None,
             "window_start_mono": start - pad_before_s,
             "window_end_mono": end + pad_after_s,
             "transcript_lag_s": (
@@ -169,6 +170,7 @@ def correlate_doa_for_speech_interval(
         "reason": "doa_matched_speech_interval",
         "sample_count": len(window),
         "speech_sample_count": len(speech_samples),
+        "angle_span_rad": (max(angles) - min(angles)) if angles else None,
         "window_start_mono": start - pad_before_s,
         "window_end_mono": end + pad_after_s,
         "transcript_lag_s": (

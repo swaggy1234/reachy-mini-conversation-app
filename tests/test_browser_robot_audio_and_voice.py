@@ -133,12 +133,16 @@ def test_hf_receive_flattens_browser_shaped_frames() -> None:
 def test_wake_phrase_matching() -> None:
     assert match_attention_phrase("Hey Reachy!") is not None
     assert match_attention_phrase("hey reachy, look here").strength == "strong"  # type: ignore[union-attr]
-    assert match_attention_phrase("Reachy").strength == "strong"  # type: ignore[union-attr]
+    # Bare Reachy/Riachi: weaker name_only (not strong). Bare Richie must NOT wake.
+    assert match_attention_phrase("Reachy").strength == "name_only"  # type: ignore[union-attr]
+    assert match_attention_phrase("Richie") is None
+    assert match_attention_phrase("tell Richie hello") is None
     assert match_attention_phrase("Hi Reachy").phrase == "hi reachy"  # type: ignore[union-attr]
     assert match_attention_phrase("Hello Reachy.").strength == "strong"  # type: ignore[union-attr]
-    # Explicit STT aliases (not open fuzzy match).
+    # Explicit STT aliases inside address phrases (not open fuzzy match).
     assert match_attention_phrase("Hey Riachi, can you hear me now?").strength == "strong"  # type: ignore[union-attr]
     assert match_attention_phrase("hey reachie").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("Hey Richie").strength == "strong"  # type: ignore[union-attr]
     assert match_attention_phrase("Hi").strength == "context"  # type: ignore[union-attr]
     assert match_attention_phrase("I like soccer") is None
     assert match_attention_phrase("Ricky hello") is None
@@ -326,3 +330,23 @@ def test_no_duplicate_media_ownership_helpers() -> None:
     assert "Face Insight WebRTC" in note
     assert "laptop microphone" in note.lower()
     assert browser_robot_audio_enabled() in (True, False)
+
+
+def test_face_insight_js_primes_chromium_remote_opus_decode() -> None:
+    """Regression: Chromium needs a real sink or Opus stays at totalSamplesReceived=0.
+
+    Face Insight previously connected MediaStreamSource → AudioWorklet only
+    (no destination / no <audio>), so inbound RTP climbed while the worklet
+    tapped digital silence (RMS 0.000). The page must prime decode with a
+    hidden <audio> element and a zero-gain AudioContext.destination pull.
+    """
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src" / "reachy_mini_conversation_app" / "people.py"
+    text = src.read_text(encoding="utf-8")
+    assert "robotMicPrime" in text
+    assert "micSilentGain" in text
+    assert "micSilentGain.connect(audioCtx.destination)" in text
+    assert "totalSamplesReceived" in text  # documents the Chromium failure mode
+    # Must not regress to the old "never connect destination" comment-only path.
+    assert "Do NOT connect to destination" not in text

@@ -209,6 +209,26 @@ class _TrackingSink(Protocol):
     ) -> None:
         """Accept stable person ids and image centers from the detector thread."""
 
+    def publish_world_gaze(
+        self,
+        yaw: float,
+        pitch: float = 0.0,
+        *,
+        hold_s: float = 2.0,
+        max_step_rad: float | None = None,
+        person_id: int | None = None,
+    ) -> dict:
+        """Optional: bounded world-yaw step for offscreen voice (MovementManager)."""
+        ...
+
+    def cancel_voice_orient(self) -> None:
+        """Optional: immediate stop of voice-driven gaze."""
+        ...
+
+    def set_head_tracking(self, enabled: bool) -> None:
+        """Optional: enable/disable face-follow (emergency stop uses False)."""
+        ...
+
 
 @dataclass
 class PersonTrack:
@@ -264,6 +284,9 @@ class PeopleGaze:
         from reachy_mini_conversation_app.attention.voice_attention import VoiceAttentionBridge
 
         self._voice_attention = VoiceAttentionBridge()
+        # Supervised test: after one successful voice step, block further voice turns
+        # until process restart (prevents automatic second attempts).
+        self._voice_orient_single_shot_done = False
         self._last_multiparty: dict[str, object] | None = None
         export_dir = Path(os.environ.get("REACHY_MINI_ATTENTION_DRYRUN_DIR", "/tmp/reachy_attention_dryrun"))
         self._multiparty_dryrun = AttentionDryRunLog(
@@ -364,6 +387,8 @@ class PeopleGaze:
                 people_provider=lambda: self,
             ),
         )
+        # User-facing emergency stop on Face Insight (independent of the agent).
+        self._preview.set_motion_stop_hook(self.emergency_stop_motion)
         # Dry-run export/API — never applied to motors while flag is off.
         self._preview.set_multiparty_dryrun_log(self._multiparty_dryrun)
         obs = get_observatory()
@@ -801,9 +826,12 @@ class PeopleGaze:
         logger.debug("Received transcript for local identity context")
 
     def _observe_voice_attention(self, text: str) -> None:
-        """Dry-run wake-phrase × fresh DoA × face association (motors never commanded here)."""
+        """Wake-phrase × speech-interval DoA → attention event (motors gated)."""
         try:
-            from reachy_mini_conversation_app.attention.voice_attention import voice_attention_enabled
+            from reachy_mini_conversation_app.attention.voice_attention import (
+                voice_attention_enabled,
+                voice_orient_motors_enabled,
+            )
 
             # Always stash latest words for HUD; full attention only when flagged.
             try:
@@ -856,15 +884,132 @@ class PeopleGaze:
                 assistant_speaking=responding,
             )
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
-            if event is not None:
-                logger.info(
-                    "Voice attention dry-run: %s → %s (%s)",
-                    event.recognized_phrase,
-                    event.target_kind,
-                    event.reason,
-                )
+            if event is None:
+                return
+            logger.info(
+                "Voice attention %s: %s → %s (%s) doa=%s bin=%s yaw=%s motors=%s",
+                "orient" if voice_orient_motors_enabled() else "dry-run",
+                event.recognized_phrase,
+                event.target_kind,
+                event.reason,
+                None if event.doa_angle_rad is None else f"{event.doa_angle_rad:.3f}",
+                event.doa_bin,
+                None
+                if event.proposed_world_yaw_rad is None
+                else f"{event.proposed_world_yaw_rad:.3f}",
+                "armed" if voice_orient_motors_enabled() else "off",
+            )
+            self._maybe_apply_voice_orient(event, head_pose_4x4=head)
         except Exception:
             logger.debug("Voice attention observe skipped", exc_info=True)
+
+    def _maybe_apply_voice_orient(
+        self,
+        event: Any,
+        *,
+        head_pose_4x4: NDArray[np.float64] | None,
+    ) -> None:
+        """Publish a bounded MovementManager yaw step when voice-orient motors are armed.
+
+        Default-OFF via ``REACHY_MINI_VOICE_ORIENT_MOTORS``. Rejects weak DoA.
+        Caps the first-move step (~15°). No second motor writer.
+        """
+        from reachy_mini_conversation_app.attention.doa_geometry import world_yaw_from_doa
+        from reachy_mini_conversation_app.attention.voice_attention import (
+            voice_orient_motors_enabled,
+        )
+        from reachy_mini_conversation_app.attention.voice_orient_policy import (
+            evaluate_motor_evidence,
+            voice_orient_hold_s,
+            voice_orient_max_step_rad,
+        )
+
+        if not voice_orient_motors_enabled():
+            return
+        if self._voice_orient_single_shot_done:
+            logger.info("Voice orient blocked — single supervised turn already completed")
+            return
+        if self._movement_manager is None:
+            return
+        publish = getattr(self._movement_manager, "publish_world_gaze", None)
+        if not callable(publish):
+            return
+
+        evidence = evaluate_motor_evidence(event)
+        if not evidence.get("accepted"):
+            logger.info(
+                "Voice orient rejected evidence=%s raw_doa=%s corr=%s",
+                evidence.get("decision"),
+                evidence.get("raw_doa_rad"),
+                evidence.get("correlation_reason"),
+            )
+            return
+
+        yaw = event.proposed_world_yaw_rad
+        if yaw is None and event.doa_angle_rad is not None and head_pose_4x4 is not None:
+            try:
+                yaw = world_yaw_from_doa(float(event.doa_angle_rad), head_pose_4x4)
+            except Exception:
+                yaw = None
+        if yaw is None or not math.isfinite(float(yaw)):
+            logger.info(
+                "Voice orient skipped — no world yaw (need head pose + fresh DoA)"
+            )
+            return
+
+        current_yaw = None
+        try:
+            current_yaw = float(self._movement_manager.current_tracking_yaw())  # type: ignore[attr-defined]
+        except Exception:
+            current_yaw = None
+        result = publish(
+            float(yaw),
+            0.0,
+            hold_s=voice_orient_hold_s(),
+            max_step_rad=voice_orient_max_step_rad(),
+        )
+        if not isinstance(result, dict):
+            result = {"published": bool(result), "decision": "legacy_bool"}
+        logger.info(
+            "Voice orient plan decision=%s raw_doa=%.3f current_yaw=%s proposed=%.3f "
+            "commanded=%s step_deg=%s bin=%s",
+            result.get("decision"),
+            float(event.doa_angle_rad),
+            None if current_yaw is None else f"{current_yaw:.3f}",
+            float(yaw),
+            result.get("commanded_yaw_rad"),
+            result.get("step_deg"),
+            event.doa_bin,
+        )
+        if result.get("published"):
+            self._voice_orient_single_shot_done = True
+            logger.info(
+                "Voice orient single-shot latch ON — further voice turns blocked until restart"
+            )
+
+    def emergency_stop_motion(self) -> dict[str, object]:
+        """Immediate user-triggered stop: cancel voice aim + disable face-follow."""
+        mm = self._movement_manager
+        actions: list[str] = []
+        self._voice_orient_single_shot_done = True
+        if mm is None:
+            return {"ok": False, "actions": actions, "error": "no_movement_manager"}
+        try:
+            cancel = getattr(mm, "cancel_voice_orient", None)
+            if callable(cancel):
+                cancel()
+                actions.append("cancel_voice_orient")
+        except Exception as exc:
+            actions.append(f"cancel_failed:{exc}")
+        try:
+            set_ht = getattr(mm, "set_head_tracking", None)
+            if callable(set_ht):
+                set_ht(False)
+                actions.append("head_tracking_off")
+        except Exception as exc:
+            actions.append(f"head_tracking_failed:{exc}")
+        logger.warning("EMERGENCY STOP motion actions=%s", actions)
+        return {"ok": True, "actions": actions}
 
     def begin_speech(self) -> None:
         """Begin a bounded in-memory audio capture for local voice matching."""
@@ -3027,6 +3172,7 @@ class _FacePreview:
         self._server: ThreadingHTTPServer | None = None
         self._on_vision_frame = on_vision_frame
         self._dashboard = dashboard or DashboardRouter()
+        self._motion_stop_hook: Callable[[], dict[str, object]] | None = None
         self._vision_source = "browser_h264"
         import os
 
@@ -3078,6 +3224,10 @@ class _FacePreview:
         }
         self._vad_speech = False
         self._multiparty_dryrun_log: AttentionDryRunLog | None = None
+
+    def set_motion_stop_hook(self, hook: Callable[[], dict[str, object]] | None) -> None:
+        """Wire user emergency-stop button → PeopleGaze.emergency_stop_motion."""
+        self._motion_stop_hook = hook
 
     def set_multiparty_dryrun_log(self, log: AttentionDryRunLog | None) -> None:
         """Attach dry-run attention recorder for /attention_dryrun.* export routes."""
@@ -3574,6 +3724,8 @@ pollOverlay();
     <input id="name" placeholder="e.g. Sraghvi" value="Sraghvi"/>
     <button id="enroll">Enroll selected track</button>
     <button id="refreshPeople" class="secondary">Refresh gallery</button>
+    <button id="emergencyStop" style="background:#b00020;color:#fff;font-weight:700;margin-left:8px;">STOP MOTION</button>
+    <span id="emergencyStopStatus" style="margin-left:8px;font-size:12px;opacity:0.85;"></span>
     <div id="tracks"></div>
     <details class="mp">
       <summary>Social Attention dry-run (optional)</summary>
@@ -3608,6 +3760,8 @@ let sessionReady = false;
 let audioCtx = null;
 let audioWorkletNode = null;
 let audioTrack = null;
+let micSilentGain = null;
+let robotMicPrimeEl = null;
 let micPostBusy = false;
 let micChunksOk = 0;
 let micPendingPcm = null;
@@ -3642,6 +3796,25 @@ async function refreshGallery() {{
 }}
 refreshGallery();
 document.getElementById("refreshPeople").onclick = () => refreshGallery();
+document.getElementById("emergencyStop").onclick = async () => {{
+  const statusEl = document.getElementById("emergencyStopStatus");
+  statusEl.textContent = "stopping…";
+  try {{
+    const res = await fetch("/api/emergency_stop", {{ method: "POST", credentials: "same-origin" }});
+    const data = await res.json().catch(() => ({{}}));
+    if (res.ok && data.ok) {{
+      statusEl.textContent = "STOPPED — head tracking off";
+      statusEl.style.color = "#f87171";
+      setStatus("EMERGENCY STOP — motion disabled", false);
+    }} else {{
+      statusEl.textContent = "stop failed: " + (data.error || res.status);
+      statusEl.style.color = "#fbbf24";
+    }}
+  }} catch (err) {{
+    statusEl.textContent = "stop unreachable";
+    statusEl.style.color = "#fbbf24";
+  }}
+}};
 
 function tuneLowLatency(session) {{
   const pc = session.rtcPeerConnection;
@@ -3745,7 +3918,25 @@ async function setupRobotMicFromTrack(track) {{
     document.addEventListener("click", resume, {{ once: false }});
     document.addEventListener("keydown", resume, {{ once: false }});
     await audioCtx.audioWorklet.addModule("/static/audio_worklet.js");
-    const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
+    // Chromium receives Opus RTP but keeps totalSamplesReceived=0 (and the
+    // AudioWorklet taps pure digital silence) unless a real sink pulls the
+    // remote track. AudioWorklet alone does NOT count. Prime with a hidden
+    // <audio> element + a zero-gain destination pull so decode starts without
+    // audible laptop playback. Live proof: packetsReceived↑ with
+    // totalSamplesReceived=0 → after prime, samples emit and Face Insight RMS
+    // leaves 0.000.
+    const micStream = new MediaStream([track]);
+    robotMicPrimeEl = document.getElementById("robotMicPrime") || document.createElement("audio");
+    robotMicPrimeEl.id = "robotMicPrime";
+    robotMicPrimeEl.autoplay = true;
+    robotMicPrimeEl.playsInline = true;
+    robotMicPrimeEl.muted = true;
+    robotMicPrimeEl.volume = 0;
+    robotMicPrimeEl.style.cssText = "display:none;width:0;height:0;";
+    robotMicPrimeEl.srcObject = micStream;
+    if (!robotMicPrimeEl.parentNode) document.body.appendChild(robotMicPrimeEl);
+    try {{ await robotMicPrimeEl.play(); }} catch (_) {{}}
+    const src = audioCtx.createMediaStreamSource(micStream);
     // ~200 ms batches cut HTTP/main-thread load vs 100 ms posts.
     const frames = Math.max(3200, Math.round(micCaptureRate * 0.2));
     audioWorkletNode = new AudioWorkletNode(audioCtx, "pcm-tap", {{
@@ -3759,7 +3950,10 @@ async function setupRobotMicFromTrack(track) {{
       postMicPcm(pcm, {{ captureRate: micCaptureRate }});
     }};
     src.connect(audioWorkletNode);
-    // Do NOT connect to destination — keep <video muted>; no laptop playback loop.
+    micSilentGain = audioCtx.createGain();
+    micSilentGain.gain.value = 0;
+    audioWorkletNode.connect(micSilentGain);
+    micSilentGain.connect(audioCtx.destination);
     onTrackState();
     const label = (track.label || track.id || "robot").slice(0, 48);
     setStatus("H.264 + robot mic Opus (" + label + ") — CV @5Hz · PCM→STT");
@@ -3770,9 +3964,17 @@ async function setupRobotMicFromTrack(track) {{
 }}
 function stopRobotMic() {{
   try {{ if (audioWorkletNode) audioWorkletNode.port.onmessage = null; }} catch (_) {{}}
+  try {{
+    if (robotMicPrimeEl) {{
+      robotMicPrimeEl.srcObject = null;
+      robotMicPrimeEl.pause();
+    }}
+  }} catch (_) {{}}
   try {{ if (audioCtx) audioCtx.close(); }} catch (_) {{}}
   audioCtx = null;
   audioWorkletNode = null;
+  micSilentGain = null;
+  robotMicPrimeEl = null;
   audioTrack = null;
   micPendingPcm = null;
   micPendingMeta = null;
@@ -4286,6 +4488,25 @@ document.getElementById("enroll").onclick = async () => {{
             def do_POST(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
+                    # Must run before DashboardRouter (which claims all /api/*).
+                    if path == "/api/emergency_stop":
+                        # User-triggered: cancel voice aim + disable face-follow.
+                        # Independent of the coding agent — click STOP on Face Insight.
+                        hook = preview._motion_stop_hook
+                        payload = {"ok": False, "error": "stop_hook_unavailable"}
+                        if callable(hook):
+                            try:
+                                payload = dict(hook())
+                            except Exception as exc:
+                                payload = {"ok": False, "error": str(exc)}
+                        body = json.dumps(payload).encode("utf-8")
+                        self.send_response(200 if payload.get("ok") else 500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
                     if preview._dashboard.handles(path):
                         preview._dashboard.handle(self)
                         return

@@ -62,14 +62,36 @@ def test_quiet_proposed_gaze_not_ready() -> None:
 def test_phrase_matching_strong_and_context() -> None:
     assert match_attention_phrase("Hey Reachy, how are you?") is not None
     assert match_attention_phrase("Hey Reachy, how are you?").strength == "strong"
-    assert match_attention_phrase("Reachy") is not None
+    assert match_attention_phrase("Reachy").strength == "name_only"
+    assert match_attention_phrase("Richie") is None
     assert match_attention_phrase("Hi") is not None
     assert match_attention_phrase("Hi").strength == "context"
     assert match_attention_phrase("the weather is nice") is None
-    # Avoid naive substring: "breachyard" should not match as whole-word Reachy alone in strong list —
-    # pattern \breachy\b would match inside? "breachyard" has "reachy" as substring with word chars around —
-    # \breachy\b should NOT match "breachyard".
+    # Avoid naive substring: "breachyard" should not match as whole-word Reachy.
     assert match_attention_phrase("breachyard") is None
+
+
+def test_signed_yaw_left_is_positive_right_is_negative() -> None:
+    """RIGHT must not flip to LEFT: world yaw signs are opposite at identity pose."""
+    eye = np.eye(4)
+    left_yaw = world_yaw_from_doa(DOA_LEFT_RAD, eye)
+    right_yaw = world_yaw_from_doa(DOA_RIGHT_RAD, eye)
+    front_yaw = world_yaw_from_doa(DOA_FRONT_RAD, eye)
+    assert left_yaw > 0.5
+    assert right_yaw < -0.5
+    assert abs(front_yaw) < 0.05
+    assert left_yaw == pytest.approx(-right_yaw, abs=1e-6)
+
+
+def test_voice_orient_motors_flag_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    from reachy_mini_conversation_app.attention.voice_attention import (
+        voice_orient_motors_enabled,
+    )
+
+    monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MOTORS", raising=False)
+    assert voice_orient_motors_enabled() is False
+    monkeypatch.setenv("REACHY_MINI_VOICE_ORIENT_MOTORS", "1")
+    assert voice_orient_motors_enabled() is True
 
 
 def test_voice_attention_offscreen_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:

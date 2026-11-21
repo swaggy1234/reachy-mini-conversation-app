@@ -1,3 +1,4 @@
+import math
 import time
 import threading
 from unittest.mock import MagicMock
@@ -346,3 +347,71 @@ def test_group_target_switch_preserves_bounded_head_motion() -> None:
         previous_yaw, previous_velocity = yaw, velocity
     assert manager._tracking_person == 2
     assert previous_yaw < -0.3
+
+
+def test_publish_world_gaze_uses_same_controller_and_clamps() -> None:
+    """Voice orient publishes a bounded step through MovementManager — no second writer."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    manager = MovementManager(robot, TrackingSettings(settle_time=0.0, yaw_limit=0.85))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    manager._last_commanded_pose = (np.eye(4), (0.0, 0.0), 0.0)
+    # Far RIGHT proposed (−90°) from identity: first-test step caps ~15°, not full snap.
+    result = manager.publish_world_gaze(-math.pi / 2, 0.0, hold_s=2.0, max_step_rad=math.radians(15))
+    assert result["published"] is True
+    obs = manager._tracking_observation
+    assert obs is not None
+    assert obs[0] == manager._voice_orient_person_id
+    assert abs(result["step_deg"]) == pytest.approx(15.0, abs=0.1)
+    assert result["commanded_yaw_rad"] == pytest.approx(-math.radians(15), abs=1e-3)
+    # Second publish while turn active: one-wake one-turn.
+    again = manager.publish_world_gaze(-math.pi / 2, 0.0, hold_s=2.0, max_step_rad=math.radians(15))
+    assert again["published"] is False
+    assert again["decision"] == "reject_one_turn_already_active"
+    # Face handoff clears voice hold.
+    robot.look_at_image.return_value = create_head_pose(yaw=10)
+    manager.update_tracking_faces([(7, 320.0, 240.0)], time.monotonic())
+    assert manager._voice_orient_deadline == 0.0
+    assert manager._voice_orient_turn_active is False
+    assert manager._tracking_person == 7
+
+
+def test_publish_world_gaze_skipped_when_tracking_off() -> None:
+    robot = MagicMock()
+    manager = MovementManager(robot)
+    result = manager.publish_world_gaze(0.5)
+    assert result["published"] is False
+    robot.set_target.assert_not_called()
+
+
+def test_cancel_voice_orient_clears_aim() -> None:
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0.0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    manager._last_commanded_pose = (np.eye(4), (0.0, 0.0), 0.0)
+    assert manager.publish_world_gaze(0.4, max_step_rad=0.2)["published"] is True
+    manager._handle_command("cancel_voice_orient", None, 1.0)
+    assert manager._voice_orient_turn_active is False
+    assert manager._voice_orient_deadline == 0.0
+
+
+def test_stale_voice_hold_expires_then_holds_center() -> None:
+    """After voice hold expires with no face, controller returns to holding (comfort)."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0.0, stale_after=0.3))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    now = 10.0
+    manager._tracking_observation = (-2, 0.5, 0.0, now)
+    manager._voice_orient_deadline = now + 0.6
+    manager._voice_orient_turn_active = True
+    manager._tracking_person = -2
+    pose = manager._apply_head_tracking(manager._get_primary_pose(now + 0.5), now + 0.5)
+    assert manager._gaze_mode == "tracking"
+    later = now + 2.0
+    manager._apply_head_tracking(manager._get_primary_pose(later), later)
+    assert manager._gaze_mode == "holding"
+    assert manager._voice_orient_turn_active is False
+    _ = pose
