@@ -1,8 +1,11 @@
-"""Wake-phrase → fresh DoA → attention proposal (dry-run by default).
+"""Wake-phrase → speech-interval DoA → attention proposal (dry-run by default).
 
-Reuses SharedDoAService + existing face tracks. Does **not** command motors.
+Reuses SharedDoAService history + existing face tracks. Does **not** command motors.
 Enable observation/logging with ``REACHY_MINI_VOICE_ATTENTION=1``.
 Physical orientation remains gated separately (never on here).
+
+Transcripts may arrive after speech ends — correlate against buffered DoA samples
+from the utterance interval, not only the latest DoA age at arrival time.
 """
 
 from __future__ import annotations
@@ -19,6 +22,10 @@ from reachy_mini_conversation_app.attention.doa_geometry import (
     doa_bin,
     doa_degrees,
     proposed_gaze_payload,
+)
+from reachy_mini_conversation_app.attention.doa_history import (
+    correlate_doa_for_speech_interval,
+    get_doa_history,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,6 +95,11 @@ class VoiceAttentionEvent:
     confidence: float
     localization_confidence: None = None  # daemon does not expose a genuine score
     source: str = "hf_realtime_transcript+shared_doa"
+    correlation_reason: str | None = None
+    transcript_lag_s: float | None = None
+    speech_interval_start_mono: float | None = None
+    speech_interval_end_mono: float | None = None
+    doa_sample_count: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,6 +111,10 @@ class VoiceAttentionState:
     last_speech_angle_rad: float | None = None
     last_speech_angle_at: float = 0.0
     suppress_until: float = 0.0
+    speech_start_mono: float | None = None
+    speech_end_mono: float | None = None
+    last_transcript: str | None = None
+    last_wake_phrase: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
 
     def snapshot(self) -> dict[str, Any]:
@@ -112,22 +128,39 @@ class VoiceAttentionState:
                 if self.last_speech_angle_rad is None
                 else max(0.0, time.monotonic() - self.last_speech_angle_at)
             ),
+            "last_transcript": self.last_transcript,
+            "last_wake_phrase": self.last_wake_phrase,
+            "speech_start_mono": self.speech_start_mono,
+            "speech_end_mono": self.speech_end_mono,
             "events": list(self.events[-12:]),
             "motors": "off",
             "note": (
                 "Dry-run only. Daemon DoA has no localization confidence field; "
-                "speech_detected is the firmware speech flag."
+                "speech_detected is the firmware speech flag. "
+                "DoA is correlated to the speech interval, not transcript arrival alone."
             ),
         }
 
 
 class VoiceAttentionBridge:
-    """Correlate a transcript with a simultaneous fresh DoA observation."""
+    """Correlate a transcript with DoA samples from the same speech interval."""
 
     def __init__(self, *, suppress_s: float = 2.5, max_doa_age_s: float = 0.75) -> None:
         self.suppress_s = suppress_s
+        # Legacy gate for instantaneous LIVE+speech observations (kept as fallback).
         self.max_doa_age_s = max_doa_age_s
         self.state = VoiceAttentionState()
+
+    def mark_speech_started(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else float(now)
+        self.state.speech_start_mono = now
+        self.state.speech_end_mono = None
+
+    def mark_speech_stopped(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else float(now)
+        self.state.speech_end_mono = now
+        if self.state.speech_start_mono is None:
+            self.state.speech_start_mono = now
 
     def observe_transcript(
         self,
@@ -139,33 +172,69 @@ class VoiceAttentionBridge:
         head_pose_4x4: Any | None = None,
         idle: bool = True,
         now: float | None = None,
+        speech_start_mono: float | None = None,
+        speech_end_mono: float | None = None,
+        assistant_speaking: bool = False,
     ) -> VoiceAttentionEvent | None:
         """Build a dry-run attention event. Returns None if feature disabled."""
+        now = time.monotonic() if now is None else float(now)
+        self.state.last_transcript = (transcript or "").strip() or None
         if not voice_attention_enabled():
             return None
-        now = time.monotonic() if now is None else float(now)
         match = match_attention_phrase(transcript)
         if match is None:
+            return None
+        if assistant_speaking:
+            # Reachy's own speech / TTS window — do not treat as a wake.
             return None
         if match.strength == "context" and not idle:
             return None
         if now < self.state.suppress_until:
             return None
 
-        status = str(getattr(doa_obs, "status", "UNAVAILABLE") or "UNAVAILABLE")
-        speech_flag = bool(getattr(doa_obs, "speech_detected", False)) and status == "LIVE"
-        angle = getattr(doa_obs, "angle_rad", None) if status == "LIVE" else None
-        age = float(getattr(doa_obs, "age_s", 0.0) or 0.0)
-        fresh = status == "LIVE" and speech_flag and angle is not None and age <= self.max_doa_age_s
+        start = speech_start_mono if speech_start_mono is not None else self.state.speech_start_mono
+        end = speech_end_mono if speech_end_mono is not None else self.state.speech_end_mono
+        correlation = correlate_doa_for_speech_interval(
+            get_doa_history(),
+            speech_start_mono=start,
+            speech_end_mono=end,
+            transcript_mono=now,
+            # Wide delayed-transcript lookback only when VAD marked the utterance.
+            require_vad_marks=False,
+        )
 
-        if speech_flag and angle is not None and status == "LIVE":
+        status = str(getattr(doa_obs, "status", "UNAVAILABLE") or "UNAVAILABLE")
+        live_speech_flag = bool(getattr(doa_obs, "speech_detected", False)) and status == "LIVE"
+        live_angle = getattr(doa_obs, "angle_rad", None) if status == "LIVE" else None
+        age = float(getattr(doa_obs, "age_s", 0.0) or 0.0)
+
+        correlated_ok = bool(correlation.get("ok"))
+        correlated_angle = correlation.get("angle_rad")
+        correlated_speech = bool(correlation.get("speech_detected"))
+        weak = bool(correlation.get("weak"))
+
+        if correlated_ok and isinstance(correlated_angle, (int, float)) and math.isfinite(float(correlated_angle)):
+            angle: float | None = float(correlated_angle)
+            speech_flag = correlated_speech or (not weak and live_speech_flag)
+            fresh = correlated_speech and not weak
+            corr_reason = str(correlation.get("reason") or "correlated")
+        else:
+            # Fallback: instantaneous LIVE observation (legacy path).
+            angle = float(live_angle) if isinstance(live_angle, (int, float)) else None
+            speech_flag = live_speech_flag
+            fresh = status == "LIVE" and speech_flag and angle is not None and age <= self.max_doa_age_s
+            corr_reason = str(correlation.get("reason") or "arrival_time_fallback")
+            if fresh:
+                corr_reason = "live_doa_at_transcript_arrival"
+
+        if speech_flag and angle is not None:
             self.state.last_speech_angle_rad = float(angle)
             self.state.last_speech_angle_at = now
 
         gaze = proposed_gaze_payload(
             angle_rad=float(angle) if angle is not None else None,
-            speech_detected=speech_flag,
-            status=status,
+            speech_detected=bool(speech_flag),
+            status="LIVE" if (fresh or (correlated_ok and angle is not None)) else status,
             head_pose_4x4=head_pose_4x4,
         )
 
@@ -173,16 +242,24 @@ class VoiceAttentionBridge:
         track_id = best_track_id if best_track_id in visible else (visible[0] if len(visible) == 1 else None)
         if fresh and track_id is not None:
             kind: TargetKind = "visible_face"
-            reason = "wake_phrase+fresh_doa+visible_face"
+            reason = "wake_phrase+speech_interval_doa+visible_face"
             conf = 0.82 if match.strength == "strong" else 0.55
         elif fresh and not visible:
             kind = "offscreen_voice"
-            reason = "wake_phrase+fresh_doa+offscreen"
+            reason = "wake_phrase+speech_interval_doa+offscreen"
             conf = 0.75 if match.strength == "strong" else 0.45
             track_id = None
+        elif match.strength == "strong" and correlated_ok and angle is not None and weak:
+            kind = "offscreen_voice" if not visible else "visible_face"
+            reason = "wake_phrase+weak_interval_doa"
+            conf = 0.4
+            if kind == "visible_face":
+                track_id = track_id
+            else:
+                track_id = None
         elif match.strength == "strong" and not fresh:
             kind = "none"
-            reason = "wake_phrase_but_doa_stale_or_silent"
+            reason = "wake_phrase_but_doa_stale_or_unrelated"
             conf = 0.25
         else:
             kind = "none"
@@ -194,31 +271,42 @@ class VoiceAttentionBridge:
             strength=match.strength,
             transcript=transcript.strip(),
             speech_timestamp_mono=now,
-            doa_status=status,
+            doa_status=status if not fresh else "LIVE",
             doa_angle_rad=float(angle) if angle is not None else None,
             doa_angle_deg=doa_degrees(angle if isinstance(angle, (int, float)) else None),
             doa_bin=doa_bin(angle if isinstance(angle, (int, float)) else None),
             doa_age_s=age if status == "LIVE" else None,
             doa_fresh_for_speech=fresh,
-            speech_detected_doa=speech_flag,
+            speech_detected_doa=bool(speech_flag),
             associated_track_id=track_id,
             target_kind=kind,
             proposed_world_yaw_rad=gaze.get("proposed_world_yaw_rad"),  # type: ignore[arg-type]
             reason=reason,
             confidence=conf,
+            correlation_reason=corr_reason,
+            transcript_lag_s=(
+                float(correlation["transcript_lag_s"])
+                if isinstance(correlation.get("transcript_lag_s"), (int, float))
+                else None
+            ),
+            speech_interval_start_mono=start,
+            speech_interval_end_mono=end,
+            doa_sample_count=int(correlation.get("sample_count") or 0),
         )
         self.state.last_event = event
+        self.state.last_wake_phrase = match.phrase
         self.state.suppress_until = now + self.suppress_s
         self.state.events.append(event.as_dict())
         if len(self.state.events) > 40:
             self.state.events = self.state.events[-40:]
         logger.info(
-            "VoiceAttention dry-run phrase=%r kind=%s doa=%s bin=%s track=%s reason=%s",
+            "VoiceAttention dry-run phrase=%r kind=%s doa=%s bin=%s track=%s reason=%s corr=%s",
             match.phrase,
             kind,
             None if angle is None else f"{float(angle):.3f}",
             event.doa_bin,
             track_id,
             reason,
+            corr_reason,
         )
         return event

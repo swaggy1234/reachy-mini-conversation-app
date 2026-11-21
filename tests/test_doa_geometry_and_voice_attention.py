@@ -16,6 +16,7 @@ from reachy_mini_conversation_app.attention.doa_geometry import (
     proposed_gaze_payload,
     world_yaw_from_doa,
 )
+from reachy_mini_conversation_app.attention.doa_history import reset_doa_history_for_tests
 from reachy_mini_conversation_app.attention.doa_observation_service import (
     SharedDoAService,
     reset_shared_doa_services_for_tests,
@@ -29,8 +30,10 @@ from reachy_mini_conversation_app.attention.voice_attention import (
 @pytest.fixture(autouse=True)
 def _reset() -> None:
     reset_shared_doa_services_for_tests()
+    reset_doa_history_for_tests()
     yield
     reset_shared_doa_services_for_tests()
+    reset_doa_history_for_tests()
 
 
 def test_sdk_angle_bins_left_center_right() -> None:

@@ -61,6 +61,9 @@ export REACHY_MINI_VOICE_ATTENTION=1   # after approved restart
 Wake phrases (phrase-aware): `Hey Reachy`, `Hi Reachy`, `Hello Reachy`, `Reachy`,
 and context-only `Hi`/`Hello`/`Hey` when idle.
 
-**Robot mic PCM** is still unavailable under `BROWSER_ONLY_VIDEO=1` / `no_media`.
-Transcripts only arrive if the HF realtime session receives audio from another
-path. DoA itself already works via daemon USB (independent of conversation mic).
+**Robot mic PCM (Phase B, default OFF):** set `REACHY_MINI_ROBOT_AUDIO=browser`
+after an approved restart. Face Insight negotiates Opus on the **same** H.264
+WebRTC peer, POSTs Int16 to `/mic_pcm`, and `LocalStream` drains into HF STT.
+See `docs/PHASE_B_ROBOT_MIC.md`. DoA itself already works via daemon USB
+(independent of conversation mic). Without the flag / restart, transcripts only
+arrive from injected tests or a non-production audio path.

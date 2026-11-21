@@ -112,7 +112,10 @@ def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.
     assert 'id="live"' in html and "<video" in html
     assert 'id="boxes"' in html
     assert "/overlay.json" in html
-    assert "get_frame" in html
+    assert "/vision_frame" in html
+    # Default: video-only offer; Phase B flips this only when ROBOT_AUDIO=browser.
+    assert "offerToReceiveAudio: !!ROBOT_AUDIO" in html or "offerToReceiveAudio: false" in html
+    assert "ROBOT_AUDIO" in html
 
 
 def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

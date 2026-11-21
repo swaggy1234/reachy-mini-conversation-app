@@ -259,6 +259,19 @@ class SharedDoAService:
                         self._cache.last_speech_angle_rad = angle_rad
                 self._cache.success_count += 1
                 self._backoff_s = 0.0
+                try:
+                    from reachy_mini_conversation_app.attention.doa_history import (
+                        get_doa_history,
+                    )
+
+                    get_doa_history().push(
+                        angle_rad=angle_rad,
+                        speech_detected=bool(speech_detected),
+                        status="LIVE",
+                        mono_ts=now,
+                    )
+                except Exception:
+                    pass
             else:
                 self._cache.speech_detected = False
                 self._cache.failure_count += 1
@@ -333,6 +346,20 @@ class SharedDoAService:
                             cache.last_speech_angle_rad = angle_f
                     cache.success_count += 1
                     self._backoff_s = 0.0
+                    # Ring buffer for delayed transcript ↔ speech-interval correlation.
+                    try:
+                        from reachy_mini_conversation_app.attention.doa_history import (
+                            get_doa_history,
+                        )
+
+                        get_doa_history().push(
+                            angle_rad=angle_f,
+                            speech_detected=speech,
+                            status="LIVE",
+                            mono_ts=now,
+                        )
+                    except Exception:
+                        pass
                     return
             cache.speech_detected = False
             cache.last_ok = False
@@ -341,6 +368,17 @@ class SharedDoAService:
             cache.failure_count += 1
             if timed_out:
                 cache.timeout_count += 1
+            try:
+                from reachy_mini_conversation_app.attention.doa_history import get_doa_history
+
+                get_doa_history().push(
+                    angle_rad=cache.angle_rad,
+                    speech_detected=False,
+                    status="UNAVAILABLE",
+                    mono_ts=now,
+                )
+            except Exception:
+                pass
             # Bounded exponential backoff after failures (caps at 5s).
             self._backoff_s = min(5.0, max(self.interval_s, (self._backoff_s or self.interval_s) * 2.0))
 

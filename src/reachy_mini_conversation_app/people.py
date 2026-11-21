@@ -805,6 +805,12 @@ class PeopleGaze:
         try:
             from reachy_mini_conversation_app.attention.voice_attention import voice_attention_enabled
 
+            # Always stash latest words for HUD; full attention only when flagged.
+            try:
+                self._voice_attention.state.last_transcript = (text or "").strip() or None
+                self._preview.set_voice_attention(self._voice_attention.state.snapshot())
+            except Exception:
+                pass
             if not voice_attention_enabled():
                 return
             doa_obs = None
@@ -838,13 +844,16 @@ class PeopleGaze:
                         best = cand
                 except (TypeError, ValueError):
                     best = None
+            with self._lock:
+                responding = self._responding
             event = self._voice_attention.observe_transcript(
                 text,
                 doa_obs=doa_obs,
                 visible_track_ids=visible,
                 best_track_id=best,
                 head_pose_4x4=head,
-                idle=not self._responding,
+                idle=not responding,
+                assistant_speaking=responding,
             )
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
             if event is not None:
@@ -861,6 +870,10 @@ class PeopleGaze:
         """Begin a bounded in-memory audio capture for local voice matching."""
         # Gaze state updates immediately — do not wait for the next YOLO frame.
         self._attention.on_user_speech_started()
+        try:
+            self._voice_attention.mark_speech_started()
+        except Exception:
+            pass
         if self._identity_store is None:
             return
         with self._lock:
@@ -932,6 +945,10 @@ class PeopleGaze:
     def end_speech(self) -> None:
         """Finish the in-memory capture and queue local analysis only when permitted."""
         self._attention.on_user_speech_stopped()
+        try:
+            self._voice_attention.mark_speech_stopped()
+        except Exception:
+            pass
         if self._identity_store is None:
             return
         with self._lock:
@@ -1233,6 +1250,15 @@ class PeopleGaze:
             self._responding = responding
         if responding and not was:
             self._attention.on_assistant_response_started()
+        # Mute browser-bridge mic while Reachy is speaking to avoid wake loops.
+        try:
+            from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                get_browser_audio_slot,
+            )
+
+            get_browser_audio_slot().set_muted(bool(responding))
+        except Exception:
+            pass
         # Clearing responding alone does not choose audio-done vs interrupt —
         # callers use notify_assistant_audio_done / notify_response_interrupted.
 
@@ -1241,12 +1267,28 @@ class PeopleGaze:
         with self._lock:
             self._responding = False
         self._attention.on_assistant_audio_done()
+        try:
+            from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                get_browser_audio_slot,
+            )
+
+            get_browser_audio_slot().set_muted(False)
+        except Exception:
+            pass
 
     def notify_response_interrupted(self) -> None:
         """User barge-in or response cancellation while Reachy was speaking."""
         with self._lock:
             self._responding = False
         self._attention.on_response_cancelled()
+        try:
+            from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                get_browser_audio_slot,
+            )
+
+            get_browser_audio_slot().set_muted(False)
+        except Exception:
+            pass
 
     def attention_snapshot(self):
         """Return the social attention debug snapshot for tests / HUD."""
@@ -3002,6 +3044,17 @@ class _FacePreview:
             "motors": "off",
             "last_event": None,
         }
+        try:
+            from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                browser_robot_audio_enabled,
+                robot_audio_mode,
+            )
+
+            self._robot_audio_mode = robot_audio_mode()
+            self._robot_audio_enabled = browser_robot_audio_enabled()
+        except Exception:
+            self._robot_audio_mode = "off"
+            self._robot_audio_enabled = False
         self._asd_overlay: dict[str, object] = {
             "state": "silence",
             "speech_detected_raw": False,
@@ -3156,6 +3209,18 @@ class _FacePreview:
             except Exception:  # noqa: BLE001 — diagnostics must never break overlay
                 asd_overlay["doa"] = {"status": "UNAVAILABLE", "last_error": "diagnostics_failed"}
             asd_overlay["voice_attention"] = dict(self._voice_attention_overlay)
+            try:
+                from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                    get_browser_audio_slot,
+                )
+
+                asd_overlay["robot_mic"] = get_browser_audio_slot().diagnostics()
+            except Exception:
+                asd_overlay["robot_mic"] = {
+                    "mode": getattr(self, "_robot_audio_mode", "off"),
+                    "enabled": bool(getattr(self, "_robot_audio_enabled", False)),
+                    "connected": False,
+                }
         except Exception as exc:  # noqa: BLE001 — never break overlay publish
             logger.debug("ASD overlay fuse skipped: %s", exc)
             asd_overlay = dict(self._asd_overlay)
@@ -3412,6 +3477,8 @@ pollOverlay();
     def _page_html_h264(self) -> bytes:
         """InsightFace-style H.264 tester: mirrored video, side panel enroll, CV @5Hz."""
         host = json.dumps(self._camera_host)
+        robot_audio = "true" if getattr(self, "_robot_audio_enabled", False) else "false"
+        robot_audio_mode = json.dumps(getattr(self, "_robot_audio_mode", "off"))
         return f"""<!doctype html>
 <html><head>
 <meta charset="utf-8"/>
@@ -3454,13 +3521,16 @@ pollOverlay();
   </div>
   <aside id="side">
     <h1>Face insight</h1>
-    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace. Yellow dots = landmarks. Neural ASD needs synced robot mic + ~25 Hz crops (not available on this video-only tab). Keep only this tab open for the camera.</p>
+    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace. Yellow dots = landmarks. Robot mic Opus is optional on this same WebRTC peer (flagged). Keep only this tab open for the camera.</p>
     <div id="status">connecting…</div>
     <div id="asdState">speaking: —</div>
     <div class="stat"><span>Neural ASD</span><b id="neural">unavailable</b></div>
     <div class="stat"><span>Speech raw / held</span><b id="speech">—</b></div>
+    <div class="stat"><span>Robot mic</span><b id="robotMic">—</b></div>
+    <div class="stat"><span>Latest words</span><b id="lastWords">—</b></div>
+    <div class="stat"><span>Wake phrase</span><b id="wakePhrase">—</b></div>
     <h1 style="margin-top:14px;font-size:13px">Sound direction</h1>
-    <p class="muted" style="font-size:11px;margin:0 0 6px">ReSpeaker / XVF3800 · 0°=LEFT · 90°=FRONT · 180°=RIGHT · head-relative</p>
+    <p class="muted" style="font-size:11px;margin:0 0 6px">ReSpeaker / XVF3800 · 0°=LEFT · 90°=FRONT · 180°=RIGHT · head-relative · no fake confidence</p>
     <canvas id="doaCompass" width="280" height="160" style="width:100%;background:#0f141b;border:1px solid #334155;border-radius:6px"></canvas>
     <pre id="doaConsole" class="muted" style="font:11px/1.35 ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:8px 0;min-height:5.5em;background:#0f141b;padding:8px;border-radius:6px;border:1px solid #1c2530">waiting for DoA…</pre>
     <div class="stat"><span>DoA status</span><b id="doaStatus">—</b></div>
@@ -3469,7 +3539,9 @@ pollOverlay();
     <div class="stat"><span>DoA polls ok/fail/timeout</span><b id="doaCounts">—</b></div>
     <div class="stat"><span>Last speech angle</span><b id="doaLastSpeech">—</b></div>
     <div class="stat"><span>Proposed gaze yaw</span><b id="doaGaze">—</b></div>
+    <div class="stat"><span>Audio/DoA align</span><b id="doaAlign">—</b></div>
     <div class="stat"><span>Voice attention</span><b id="voiceAttn">off</b></div>
+    <div class="stat"><span>Attention reason</span><b id="attnReason">—</b></div>
     <div class="stat"><span>DoA cal</span><b id="doacal">—</b></div>
     <div class="stat"><span>ASD state</span><b id="asd">—</b></div>
     <div class="stat"><span>Backend</span><b id="backend">—</b></div>
@@ -3498,6 +3570,8 @@ pollOverlay();
 <script type="module">
 import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
 const host = {host};
+const ROBOT_AUDIO = {robot_audio};
+const ROBOT_AUDIO_MODE = {robot_audio_mode};
 const video = document.getElementById("live");
 const canvas = document.getElementById("boxes");
 const ctx = canvas.getContext("2d");
@@ -3510,6 +3584,11 @@ let visionOk = 0;
 let selectedTrack = null;
 let lastOverlay = null;
 let sessionReady = false;
+let audioCtx = null;
+let audioWorkletNode = null;
+let audioTrack = null;
+let micPostBusy = false;
+let micChunksOk = 0;
 
 function setStatus(text, ok=true) {{
   status.textContent = text;
@@ -3550,17 +3629,76 @@ function tuneLowLatency(session) {{
   }}
   try {{ video.latencyHint = "interactive"; }} catch (_) {{}}
 }}
+function downsampleTo16k(int16, inRate) {{
+  if (inRate === 16000) return int16;
+  const ratio = inRate / 16000;
+  const outLen = Math.max(1, Math.floor(int16.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {{
+    out[i] = int16[Math.min(int16.length - 1, Math.floor(i * ratio))];
+  }}
+  return out;
+}}
+async function setupRobotMicFromTrack(track) {{
+  if (!ROBOT_AUDIO || !track) return;
+  try {{
+    audioTrack = track;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await audioCtx.audioWorklet.addModule("/static/audio_worklet.js");
+    const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
+    const frames = Math.max(1600, Math.round(audioCtx.sampleRate * 0.1));
+    audioWorkletNode = new AudioWorkletNode(audioCtx, "pcm-tap", {{
+      processorOptions: {{ frames }},
+    }});
+    audioWorkletNode.port.onmessage = async (ev) => {{
+      if (micPostBusy) return;
+      micPostBusy = true;
+      try {{
+        const raw = new Int16Array(ev.data);
+        const pcm = downsampleTo16k(raw, audioCtx.sampleRate || 48000);
+        await fetch("/mic_pcm", {{
+          method: "POST",
+          headers: {{
+            "Content-Type": "application/octet-stream",
+            "X-Sample-Rate": "16000",
+            "X-Audio-Source": "robot_webrtc_opus",
+          }},
+          body: pcm.buffer,
+          cache: "no-store",
+        }});
+        micChunksOk += 1;
+      }} catch (_) {{
+      }} finally {{
+        micPostBusy = false;
+      }}
+    }};
+    src.connect(audioWorkletNode);
+    // Do NOT connect to destination — keep <video muted>; no laptop playback loop.
+    setStatus("H.264 + robot mic Opus — CV @5Hz · PCM→STT bridge");
+  }} catch (err) {{
+    console.warn("robot mic setup failed", err);
+    setStatus("H.264 live (mic bridge failed) — " + (err && err.message ? err.message : err), false);
+  }}
+}}
+function stopRobotMic() {{
+  try {{ if (audioWorkletNode) audioWorkletNode.port.onmessage = null; }} catch (_) {{}}
+  try {{ if (audioCtx) audioCtx.close(); }} catch (_) {{}}
+  audioCtx = null;
+  audioWorkletNode = null;
+  audioTrack = null;
+}}
 function attachProducer(api, producer) {{
   if (session) return;
   setStatus("negotiating " + (producer.meta?.name || producer.id) + "…");
   session = api.createConsumerSessionWithOfferOptions(producer.id, {{
-    offerToReceiveAudio: false,
+    offerToReceiveAudio: !!ROBOT_AUDIO,
     offerToReceiveVideo: true,
   }});
   session.addEventListener("error", (ev) => setStatus("WebRTC error: " + (ev.message || ev.type), false));
   session.addEventListener("closed", () => {{
     session = null;
     video.srcObject = null;
+    stopRobotMic();
     setStatus("stream closed — reconnecting…", false);
     setTimeout(() => {{ for (const p of api.getAvailableProducers()) attachProducer(api, p); }}, 500);
   }});
@@ -3569,10 +3707,17 @@ function attachProducer(api, producer) {{
     if (!streams.length) return;
     const vtracks = streams[0].getVideoTracks();
     for (const t of vtracks) {{ try {{ t.contentHint = "motion"; }} catch (_) {{}} }}
+    // Keep video element video-only + muted (no local speaker loopback).
     video.srcObject = new MediaStream(vtracks);
     tuneLowLatency(session);
     video.play().catch(() => {{}});
-    setStatus("H.264 live — feeding CV @ ~5 Hz");
+    if (ROBOT_AUDIO) {{
+      const atr = streams[0].getAudioTracks();
+      if (atr && atr[0]) setupRobotMicFromTrack(atr[0]);
+      else setStatus("H.264 live — robot audio track missing", false);
+    }} else {{
+      setStatus("H.264 live — feeding CV @ ~5 Hz (mic flag off)");
+    }}
     startVisionPump();
   }});
   session.connect();
@@ -3757,11 +3902,57 @@ function drawOverlay(data) {{
     else if (!ev) vaEl.textContent = "listening (dry-run)";
     else vaEl.textContent = (ev.recognized_phrase || "?") + " → " + (ev.target_kind || "?");
   }}
+  const mic = asd.robot_mic || {{}};
+  const micEl = document.getElementById("robotMic");
+  if (micEl) {{
+    if (!mic.enabled && (mic.mode || ROBOT_AUDIO_MODE) === "off") {{
+      micEl.textContent = "flag off";
+      micEl.style.color = "#9aa7b8";
+    }} else if (mic.connected) {{
+      micEl.textContent = "CONNECTED · " + (mic.source || "robot_webrtc")
+        + (mic.muted ? " · muted" : "")
+        + " · age " + (mic.last_chunk_age_ms == null ? "—" : (mic.last_chunk_age_ms + "ms"));
+      micEl.style.color = mic.muted ? "#f0a060" : "#3dd68c";
+    }} else {{
+      micEl.textContent = "WAITING · mode=" + (mic.mode || ROBOT_AUDIO_MODE);
+      micEl.style.color = "#f0a060";
+    }}
+  }}
+  const wordsEl = document.getElementById("lastWords");
+  if (wordsEl) wordsEl.textContent = va.last_transcript || (va.last_event && va.last_event.transcript) || "—";
+  const wakeEl = document.getElementById("wakePhrase");
+  if (wakeEl) {{
+    const wp = va.last_wake_phrase || (va.last_event && va.last_event.recognized_phrase);
+    wakeEl.textContent = wp || "—";
+    wakeEl.style.color = wp ? "#3dd68c" : "#9aa7b8";
+  }}
+  const reasonEl = document.getElementById("attnReason");
+  if (reasonEl) {{
+    const ev = va.last_event;
+    reasonEl.textContent = ev
+      ? ((ev.reason || "?") + (ev.correlation_reason ? (" · " + ev.correlation_reason) : ""))
+      : "—";
+  }}
+  const alignEl = document.getElementById("doaAlign");
+  if (alignEl) {{
+    const ev = va.last_event;
+    if (!ev) alignEl.textContent = "—";
+    else {{
+      const lag = ev.transcript_lag_s != null ? (Number(ev.transcript_lag_s).toFixed(2) + "s lag") : "lag n/a";
+      const n = ev.doa_sample_count != null ? (ev.doa_sample_count + " samples") : "";
+      alignEl.textContent = (ev.correlation_reason || "?") + " · " + lag + (n ? (" · " + n) : "");
+    }}
+  }}
   const cons = document.getElementById("doaConsole");
   if (cons) {{
     const fresh = doa.fresh_angle_rad;
     const deg = doa.fresh_angle_deg;
     const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms : "—";
+    const ev = va.last_event;
+    const micLine = (!mic.enabled && (mic.mode || "off") === "off")
+      ? "Mic: flag off (DoA still LIVE via USB)"
+      : ("Mic: " + (mic.connected ? "CONNECTED robot WebRTC Opus" : "WAITING")
+         + (mic.muted ? " (muted while speaking)" : ""));
     if (doa.speech_detected && doaStatus === "LIVE" && fresh != null) {{
       cons.textContent =
         "SPEECH DETECTED\\n"
@@ -3769,6 +3960,11 @@ function drawOverlay(data) {{
         + "Angle: " + Number(deg).toFixed(1) + "°\\n"
         + "Direction: " + (doa.direction_bin || "?") + "\\n"
         + "Age: " + ageMs + " ms\\n"
+        + "Conf: n/a (daemon field absent)\\n"
+        + micLine + "\\n"
+        + "Words: " + (va.last_transcript || "—") + "\\n"
+        + "Wake: " + (va.last_wake_phrase || (ev && ev.recognized_phrase) || "—") + "\\n"
+        + "Target: " + (ev ? (ev.target_kind + " · " + ev.reason) : "—") + "\\n"
         + "Source: " + (doa.source_label || "Robot microphone array");
       cons.style.color = "#3dd68c";
     }} else {{
@@ -3779,6 +3975,9 @@ function drawOverlay(data) {{
         + "Last speech (historical): "
         + (hist == null ? "—" : (Number(hist).toFixed(3) + " rad / " + Number(doa.last_speech_angle_deg).toFixed(1) + "°")) + "\\n"
         + "Age: " + ageMs + " ms · conf: n/a (daemon field absent)\\n"
+        + micLine + "\\n"
+        + "Words: " + (va.last_transcript || "—") + "\\n"
+        + "Wake: " + (va.last_wake_phrase || "—") + "\\n"
         + "Source: " + (doa.source_label || "Robot microphone array");
       cons.style.color = "#9aa7b8";
     }}
@@ -3975,6 +4174,34 @@ document.getElementById("enroll").onclick = async () => {{
                     if preview._dashboard.handles(path):
                         preview._dashboard.handle(self)
                         return
+                    if path == "/mic_pcm":
+                        # Independent of /vision_frame — never blocks CV.
+                        from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                            browser_robot_audio_enabled,
+                            get_browser_audio_slot,
+                        )
+
+                        if not browser_robot_audio_enabled():
+                            self.send_error(403, "REACHY_MINI_ROBOT_AUDIO is off")
+                            return
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        raw = self.rfile.read(min(max(length, 0), 64_000)) if length > 0 else b""
+                        try:
+                            rate = int(float(self.headers.get("X-Sample-Rate", "16000") or 16000))
+                        except (TypeError, ValueError):
+                            rate = 16000
+                        source = (self.headers.get("X-Audio-Source") or "robot_webrtc_opus").strip()
+                        if source and "laptop" in source.lower():
+                            # Explicit laptop mic is not a substitute for robot mic.
+                            self.send_error(400, "laptop microphone not accepted as robot mic")
+                            return
+                        slot = get_browser_audio_slot()
+                        ok = slot.push_int16(raw, sample_rate=rate)
+                        if ok:
+                            slot.set_connected(True, source="robot_webrtc_opus_browser")
+                        self.send_response(204 if ok else 400)
+                        self.end_headers()
+                        return
                     if path != "/vision_frame":
                         self.send_error(404)
                         return
@@ -4065,8 +4292,12 @@ document.getElementById("enroll").onclick = async () => {{
                     if path in ("/annotated.mjpg", "/stream.mjpg"):
                         preview._write_mjpeg(self, annotated=True)
                         return
-                    if path == "/static/gstwebrtc-api.esm.js":
-                        script = _PREVIEW_STATIC / "gstwebrtc-api.esm.js"
+                    if path in (
+                        "/static/gstwebrtc-api.esm.js",
+                        "/static/audio_worklet.js",
+                    ):
+                        name = path.rsplit("/", 1)[-1]
+                        script = _PREVIEW_STATIC / name
                         if not script.is_file():
                             self.send_error(404)
                             return

@@ -880,16 +880,49 @@ class LocalStream:
                 break
 
     async def record_loop(self) -> None:
-        """Read mic frames from the recorder and forward them to the handler."""
+        """Read mic frames from the recorder and forward them to the handler.
+
+        Under browser-only / ``no_media``, optionally drain the Face Insight
+        WebRTC Opus → ``/mic_pcm`` bridge (``REACHY_MINI_ROBOT_AUDIO=browser``).
+        """
+        from reachy_mini_conversation_app.audio.browser_robot_audio import (
+            browser_robot_audio_enabled,
+            get_browser_audio_slot,
+        )
+
         input_sample_rate = self._robot.media.get_input_audio_samplerate()
+        use_browser_bridge = (
+            input_sample_rate is None or input_sample_rate <= 0
+        ) and browser_robot_audio_enabled()
+
         if input_sample_rate is None or input_sample_rate <= 0:
-            logger.warning(
-                "Robot mic unavailable (browser-only video / no_media) — "
-                "skipping local audio capture loop"
+            if not use_browser_bridge:
+                logger.warning(
+                    "Robot mic unavailable (browser-only video / no_media) — "
+                    "skipping local audio capture loop "
+                    "(set REACHY_MINI_ROBOT_AUDIO=browser after approved restart)"
+                )
+                while not self._stop_event.is_set():
+                    await asyncio.sleep(0.5)
+                return
+            logger.info(
+                "no_media SDK mic — draining Face Insight browser robot Opus bridge → HF STT"
             )
+            slot = get_browser_audio_slot()
             while not self._stop_event.is_set():
-                await asyncio.sleep(0.5)
+                chunks = slot.drain(max_chunks=8)
+                if not chunks:
+                    await asyncio.sleep(0.02)
+                    continue
+                for chunk in chunks:
+                    if self._mic_muted:
+                        continue
+                    # HF / people expect channels-first or mono int16.
+                    frame = chunk.samples.reshape(1, -1)
+                    await self.handler.receive((int(chunk.sample_rate), frame))
+                    self._emit_level("user", frame)
             return
+
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")
 
         while not self._stop_event.is_set():

@@ -1,0 +1,280 @@
+"""Phase B: browser robot Opus bridge + delayed DoA ↔ transcript correlation."""
+
+from __future__ import annotations
+
+import math
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from reachy_mini_conversation_app.attention.doa_history import (
+    DoAHistoryBuffer,
+    correlate_doa_for_speech_interval,
+    reset_doa_history_for_tests,
+)
+from reachy_mini_conversation_app.attention.voice_attention import (
+    VoiceAttentionBridge,
+    match_attention_phrase,
+)
+from reachy_mini_conversation_app.audio.browser_robot_audio import (
+    LatestAudioSlot,
+    browser_robot_audio_enabled,
+    get_browser_audio_slot,
+    reset_browser_audio_slot_for_tests,
+    robot_audio_mode,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset_singletons():
+    reset_browser_audio_slot_for_tests()
+    reset_doa_history_for_tests()
+    yield
+    reset_browser_audio_slot_for_tests()
+    reset_doa_history_for_tests()
+
+
+def test_robot_audio_flag_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("REACHY_MINI_ROBOT_AUDIO", raising=False)
+    assert robot_audio_mode() == "off"
+    assert browser_robot_audio_enabled() is False
+
+
+def test_robot_audio_flag_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_ROBOT_AUDIO", "browser")
+    assert robot_audio_mode() == "browser"
+    assert browser_robot_audio_enabled() is True
+
+
+def test_pcm_slot_push_pop_and_bound() -> None:
+    slot = LatestAudioSlot(max_queued_samples=1600)
+    pcm = (np.arange(800, dtype=np.int16)).tobytes()
+    assert slot.push_int16(pcm, sample_rate=16000)
+    chunk = slot.pop()
+    assert chunk is not None
+    assert chunk.sample_rate == 16000
+    assert chunk.samples.size == 800
+    assert chunk.source == "robot_webrtc_opus_browser"
+    # Overfill drops oldest, never raises.
+    for _ in range(10):
+        assert slot.push_int16((np.ones(800, dtype=np.int16)).tobytes())
+    assert slot.diagnostics()["queued_samples"] <= 1600
+
+
+def test_pcm_slot_mute_drops_while_assistant_speaks() -> None:
+    slot = get_browser_audio_slot()
+    slot.set_muted(True)
+    assert slot.push_int16((np.ones(320, dtype=np.int16)).tobytes()) is False
+    assert slot.pop() is None
+    slot.set_muted(False)
+    assert slot.push_int16((np.ones(320, dtype=np.int16)).tobytes())
+    assert slot.pop() is not None
+
+
+def test_pcm_rejects_odd_and_huge_payloads() -> None:
+    slot = LatestAudioSlot()
+    assert slot.push_int16(b"\x00") is False
+    huge = b"\x00\x01" * 40_000
+    assert slot.push_int16(huge) is False
+
+
+def test_disconnect_clears_connected_state() -> None:
+    slot = get_browser_audio_slot()
+    slot.push_int16((np.ones(160, dtype=np.int16)).tobytes())
+    slot.set_connected(False)
+    diag = slot.diagnostics()
+    assert diag["connected"] is False
+    assert diag["source"] == "disconnected"
+
+
+def test_wake_phrase_matching() -> None:
+    assert match_attention_phrase("Hey Reachy!") is not None
+    assert match_attention_phrase("hey reachy, look here").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("Reachy").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("Hi Reachy").phrase == "hi reachy"  # type: ignore[union-attr]
+    assert match_attention_phrase("Hello Reachy.").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("Hi").strength == "context"  # type: ignore[union-attr]
+    assert match_attention_phrase("I like soccer") is None
+    # Not naive substring: "outreachy" must not match as Reachy alone — \breachy\b
+    # "outreachy" has no word boundary before reachy in some engines; ensure greeting noise ignored.
+    assert match_attention_phrase("background chatter about the weather") is None
+
+
+def test_delayed_transcript_uses_speech_interval_doa(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    hist = DoAHistoryBuffer()
+    t0 = time.monotonic()
+    # Person speaks from LEFT (~0.2 rad) for ~0.5s, then quiet; transcript arrives late.
+    for i in range(6):
+        hist.push(
+            angle_rad=0.20,
+            speech_detected=True,
+            status="LIVE",
+            mono_ts=t0 + i * 0.1,
+        )
+    hist.push(angle_rad=1.5, speech_detected=False, status="LIVE", mono_ts=t0 + 1.0)
+    # Unrelated later DoA pointing RIGHT — must not win.
+    hist.push(angle_rad=2.9, speech_detected=False, status="LIVE", mono_ts=t0 + 2.5)
+
+    from reachy_mini_conversation_app.attention import doa_history as dh
+
+    monkeypatch.setattr(dh, "_HISTORY", hist)
+    # Also patch get_doa_history used inside voice_attention
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.attention.voice_attention.get_doa_history",
+        lambda: hist,
+    )
+
+    bridge = VoiceAttentionBridge()
+    bridge.mark_speech_started(t0)
+    bridge.mark_speech_stopped(t0 + 0.55)
+    # Latest observation is RIGHT / quiet (stale relative to speech).
+    doa_obs = SimpleNamespace(
+        status="LIVE",
+        angle_rad=2.9,
+        speech_detected=False,
+        age_s=0.05,
+    )
+    event = bridge.observe_transcript(
+        "Hey Reachy",
+        doa_obs=doa_obs,
+        visible_track_ids=[],
+        now=t0 + 2.6,
+    )
+    assert event is not None
+    assert event.target_kind == "offscreen_voice"
+    assert event.doa_angle_rad is not None
+    assert abs(float(event.doa_angle_rad) - 0.20) < 0.05
+    assert event.doa_bin == "LEFT"
+    assert event.correlation_reason == "doa_matched_speech_interval"
+    assert event.transcript_lag_s is not None and event.transcript_lag_s > 1.0
+
+
+def test_stale_or_missing_doa_rejects_spatial_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    hist = DoAHistoryBuffer()
+    monkeypatch.setattr(
+        "reachy_mini_conversation_app.attention.voice_attention.get_doa_history",
+        lambda: hist,
+    )
+    bridge = VoiceAttentionBridge()
+    doa_obs = SimpleNamespace(status="STALE", angle_rad=None, speech_detected=False, age_s=5.0)
+    event = bridge.observe_transcript(
+        "Hey Reachy",
+        doa_obs=doa_obs,
+        visible_track_ids=[],
+        now=time.monotonic(),
+    )
+    assert event is not None
+    assert event.target_kind == "none"
+    assert "doa" in event.reason
+
+
+def test_assistant_speaking_suppresses_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    bridge = VoiceAttentionBridge()
+    doa_obs = SimpleNamespace(status="LIVE", angle_rad=1.57, speech_detected=True, age_s=0.1)
+    assert (
+        bridge.observe_transcript(
+            "Hey Reachy",
+            doa_obs=doa_obs,
+            assistant_speaking=True,
+        )
+        is None
+    )
+
+
+def test_offscreen_left_front_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    cases = [
+        (0.15, "LEFT"),
+        (math.pi / 2, "CENTER"),
+        (2.95, "RIGHT"),
+    ]
+    for angle, expected_bin in cases:
+        reset_doa_history_for_tests()
+        hist = DoAHistoryBuffer()
+        t0 = time.monotonic()
+        hist.push(angle_rad=angle, speech_detected=True, status="LIVE", mono_ts=t0)
+        monkeypatch.setattr(
+            "reachy_mini_conversation_app.attention.voice_attention.get_doa_history",
+            lambda h=hist: h,
+        )
+        bridge = VoiceAttentionBridge()
+        bridge.mark_speech_started(t0)
+        bridge.mark_speech_stopped(t0 + 0.2)
+        doa_obs = SimpleNamespace(status="LIVE", angle_rad=angle, speech_detected=True, age_s=0.05)
+        event = bridge.observe_transcript(
+            "Hi Reachy",
+            doa_obs=doa_obs,
+            visible_track_ids=[],
+            now=t0 + 0.4,
+        )
+        assert event is not None
+        assert event.target_kind == "offscreen_voice"
+        assert event.doa_bin == expected_bin
+        assert event.proposed_world_yaw_rad is None or isinstance(event.proposed_world_yaw_rad, float)
+
+
+def test_correlate_helper_prefers_speech_flagged_samples() -> None:
+    hist = DoAHistoryBuffer()
+    t0 = 100.0
+    hist.push(angle_rad=0.1, speech_detected=True, status="LIVE", mono_ts=t0)
+    hist.push(angle_rad=2.8, speech_detected=False, status="LIVE", mono_ts=t0 + 0.2)
+    result = correlate_doa_for_speech_interval(
+        hist,
+        speech_start_mono=t0,
+        speech_end_mono=t0 + 0.3,
+        transcript_mono=t0 + 1.5,
+    )
+    assert result["ok"] is True
+    assert abs(float(result["angle_rad"]) - 0.1) < 1e-6  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_record_loop_drains_browser_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LocalStream.record_loop feeds HF receive from the browser PCM slot."""
+    import asyncio
+
+    from reachy_mini_conversation_app.console import LocalStream
+
+    monkeypatch.setenv("REACHY_MINI_ROBOT_AUDIO", "browser")
+    received: list[tuple[int, np.ndarray]] = []
+
+    class Handler:
+        async def receive(self, frame):
+            received.append(frame)
+
+    media = SimpleNamespace(
+        audio=None,
+        get_input_audio_samplerate=lambda: None,
+        get_audio_sample=lambda: None,
+    )
+    robot = SimpleNamespace(media=media)
+    stream = LocalStream(Handler(), robot)  # type: ignore[arg-type]
+    stream._mic_muted = False
+    stream._emit_level = lambda *a, **k: None  # type: ignore[method-assign]
+
+    slot = get_browser_audio_slot()
+    slot.push_int16((np.arange(320, dtype=np.int16)).tobytes(), sample_rate=16000)
+
+    async def _stop_soon():
+        await asyncio.sleep(0.05)
+        stream._stop_event.set()
+
+    await asyncio.gather(stream.record_loop(), _stop_soon())
+    assert received, "browser PCM should reach handler.receive"
+    rate, frame = received[0]
+    assert rate == 16000
+    assert frame.size == 320
+
+
+def test_no_duplicate_media_ownership_helpers() -> None:
+    """Browser bridge is orthogonal to SDK media; slot does not touch ReachyMini."""
+    slot = get_browser_audio_slot()
+    note = str(slot.diagnostics()["note"])
+    assert "Face Insight WebRTC" in note
+    assert "laptop microphone" in note.lower()
+    assert browser_robot_audio_enabled() in (True, False)
