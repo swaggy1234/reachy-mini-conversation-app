@@ -1027,17 +1027,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if audio_frame.size == 0:
             return
 
-        # Reshape if needed
+        # Normalize to contiguous mono Int16 (SDK float32 (N,2) or browser Int16 (1,N)/(N,)).
+        audio_frame = np.asarray(audio_frame)
         if audio_frame.ndim == 2:
             # channels-last convention
             if audio_frame.shape[1] > audio_frame.shape[0]:
                 audio_frame = audio_frame.T
-            # Multiple channels -> Mono channel
-            if audio_frame.shape[1] > 1:
-                audio_frame = audio_frame[:, 0]
+            # Multiple channels -> Mono channel; (N,1) also flatten via [:, 0]
+            audio_frame = audio_frame[:, 0]
 
-        # Cast if needed
         audio_frame = audio_to_int16(audio_frame)
+        audio_frame = np.ascontiguousarray(audio_frame.reshape(-1), dtype=np.int16)
+        if audio_frame.size == 0:
+            return
+
         if self.deps.people is not None:
             self.deps.people.receive_audio_frame(int(sample_rate), audio_frame)
 
@@ -1046,7 +1049,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             audio_message = base64.b64encode(audio_frame.tobytes()).decode("utf-8")
             await self.connection.input_audio_buffer.append(audio=audio_message)
         except Exception as e:
-            logger.debug("Dropping audio frame: connection not ready (%s)", e)
+            # Append failures were previously debug-only and hid silent STT outages.
+            logger.warning("Dropping audio frame before HF append (%s)", e)
             return
 
     async def shutdown(self) -> None:

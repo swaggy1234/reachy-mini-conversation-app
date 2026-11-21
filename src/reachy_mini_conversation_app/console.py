@@ -908,6 +908,10 @@ class LocalStream:
             logger.info(
                 "no_media SDK mic — draining Face Insight browser robot Opus bridge → HF STT"
             )
+            from reachy_mini_conversation_app.audio.browser_robot_audio import (
+                browser_pcm_to_receive_frame,
+            )
+
             slot = get_browser_audio_slot()
             while not self._stop_event.is_set():
                 chunks = slot.drain(max_chunks=8)
@@ -917,8 +921,8 @@ class LocalStream:
                 for chunk in chunks:
                     if self._mic_muted:
                         continue
-                    # HF / people expect channels-first or mono int16.
-                    frame = chunk.samples.reshape(1, -1)
+                    # Contiguous mono Int16 — same layout HF receive normalizes to.
+                    frame = browser_pcm_to_receive_frame(chunk.samples)
                     await self.handler.receive((int(chunk.sample_rate), frame))
                     self._emit_level("user", frame)
             return

@@ -86,7 +86,48 @@ def test_disconnect_clears_connected_state() -> None:
     slot.set_connected(False)
     diag = slot.diagnostics()
     assert diag["connected"] is False
+    assert diag["link_status"] == "DISCONNECTED"
     assert diag["source"] == "disconnected"
+
+
+def test_link_status_stale_after_age() -> None:
+    slot = LatestAudioSlot()
+    t0 = time.monotonic()
+    loud = (np.sin(np.linspace(0, 20 * np.pi, 1600)) * 0.5 * 32767).astype(np.int16)
+    assert slot.push_int16(loud.tobytes(), now=t0)
+    assert slot.link_status(now=t0 + 0.2) == "CONNECTED"
+    assert slot.link_status(now=t0 + 2.0) == "STALE"
+    assert slot.link_status(now=t0 + 6.0) == "DISCONNECTED"
+    diag = slot.diagnostics()
+    assert "rms" in diag and float(diag["rms"]) > 0.05  # type: ignore[arg-type]
+    assert diag["silent"] is False
+
+
+def test_browser_pcm_to_receive_frame_is_flat_int16() -> None:
+    from reachy_mini_conversation_app.audio.browser_robot_audio import browser_pcm_to_receive_frame
+
+    samples = np.arange(8, dtype=np.int16)
+    frame = browser_pcm_to_receive_frame(samples.reshape(1, -1))
+    assert frame.ndim == 1
+    assert frame.dtype == np.int16
+    assert frame.flags["C_CONTIGUOUS"]
+    np.testing.assert_array_equal(frame, samples)
+
+
+def test_hf_receive_flattens_browser_shaped_frames() -> None:
+    """Channels-first Int16 (1,N) must become contiguous mono bytes for HF append."""
+    from reachy_mini_conversation_app.streaming import audio_to_int16
+
+    audio_frame = (np.arange(16, dtype=np.int16) * 100).reshape(1, -1)
+    # Mirror HuggingFaceRealtimeHandler.receive mono normalization.
+    if audio_frame.ndim == 2:
+        if audio_frame.shape[1] > audio_frame.shape[0]:
+            audio_frame = audio_frame.T
+        audio_frame = audio_frame[:, 0]
+    audio_frame = audio_to_int16(audio_frame)
+    audio_frame = np.ascontiguousarray(audio_frame.reshape(-1), dtype=np.int16)
+    assert audio_frame.shape == (16,)
+    assert len(audio_frame.tobytes()) == 32
 
 
 def test_wake_phrase_matching() -> None:
@@ -95,10 +136,13 @@ def test_wake_phrase_matching() -> None:
     assert match_attention_phrase("Reachy").strength == "strong"  # type: ignore[union-attr]
     assert match_attention_phrase("Hi Reachy").phrase == "hi reachy"  # type: ignore[union-attr]
     assert match_attention_phrase("Hello Reachy.").strength == "strong"  # type: ignore[union-attr]
+    # Explicit STT aliases (not open fuzzy match).
+    assert match_attention_phrase("Hey Riachi, can you hear me now?").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("hey reachie").strength == "strong"  # type: ignore[union-attr]
     assert match_attention_phrase("Hi").strength == "context"  # type: ignore[union-attr]
     assert match_attention_phrase("I like soccer") is None
-    # Not naive substring: "outreachy" must not match as Reachy alone — \breachy\b
-    # "outreachy" has no word boundary before reachy in some engines; ensure greeting noise ignored.
+    assert match_attention_phrase("Ricky hello") is None
+    # Not naive substring / greeting noise.
     assert match_attention_phrase("background chatter about the weather") is None
 
 

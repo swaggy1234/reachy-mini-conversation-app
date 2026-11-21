@@ -3039,10 +3039,19 @@ class _FacePreview:
         self._asd_fuser = ActiveSpeakerFuser()
         # Interval/timeout from REACHY_MINI_DOA_POLL_HZ / REACHY_MINI_DOA_HTTP_TIMEOUT_S.
         self._doa_hint = DoAHintPoller(doa_url)
+        try:
+            from reachy_mini_conversation_app.attention.voice_attention import (
+                voice_attention_enabled,
+            )
+
+            _va_enabled = voice_attention_enabled()
+        except Exception:
+            _va_enabled = False
         self._voice_attention_overlay: dict[str, object] = {
-            "enabled": False,
+            "enabled": _va_enabled,
             "motors": "off",
             "last_event": None,
+            "note": "enabled reflects REACHY_MINI_VOICE_ATTENTION (not first transcript)",
         }
         try:
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
@@ -3208,7 +3217,18 @@ class _FacePreview:
                 asd_overlay["doa"] = doa_diag
             except Exception:  # noqa: BLE001 — diagnostics must never break overlay
                 asd_overlay["doa"] = {"status": "UNAVAILABLE", "last_error": "diagnostics_failed"}
-            asd_overlay["voice_attention"] = dict(self._voice_attention_overlay)
+            va_pub = dict(self._voice_attention_overlay)
+            try:
+                from reachy_mini_conversation_app.attention.voice_attention import (
+                    voice_attention_enabled,
+                )
+
+                # Always reflect the config flag — not whether a transcript arrived yet.
+                va_pub["enabled"] = voice_attention_enabled()
+            except Exception:
+                pass
+            va_pub.setdefault("motors", "off")
+            asd_overlay["voice_attention"] = va_pub
             try:
                 from reachy_mini_conversation_app.audio.browser_robot_audio import (
                     get_browser_audio_slot,
@@ -3220,6 +3240,7 @@ class _FacePreview:
                     "mode": getattr(self, "_robot_audio_mode", "off"),
                     "enabled": bool(getattr(self, "_robot_audio_enabled", False)),
                     "connected": False,
+                    "link_status": "DISCONNECTED",
                 }
         except Exception as exc:  # noqa: BLE001 — never break overlay publish
             logger.debug("ASD overlay fuse skipped: %s", exc)
@@ -3589,6 +3610,10 @@ let audioWorkletNode = null;
 let audioTrack = null;
 let micPostBusy = false;
 let micChunksOk = 0;
+let micPendingPcm = null;
+let micPendingMeta = null;
+let micLastRms = 0;
+let micCaptureRate = 0;
 
 function setStatus(text, ok=true) {{
   status.textContent = text;
@@ -3639,42 +3664,86 @@ function downsampleTo16k(int16, inRate) {{
   }}
   return out;
 }}
+function pcmRms(int16) {{
+  if (!int16 || !int16.length) return 0;
+  let sum = 0;
+  for (let i = 0; i < int16.length; i++) {{
+    const v = int16[i] / 32768;
+    sum += v * v;
+  }}
+  return Math.sqrt(sum / int16.length);
+}}
+function pcmBody(int16) {{
+  // Exact view bytes — never post a larger underlying ArrayBuffer.
+  return int16.buffer.slice(int16.byteOffset, int16.byteOffset + int16.byteLength);
+}}
+async function postMicPcm(pcm, meta) {{
+  if (micPostBusy) {{
+    micPendingPcm = pcm;
+    micPendingMeta = meta;
+    return;
+  }}
+  micPostBusy = true;
+  try {{
+    const rms = pcmRms(pcm);
+    micLastRms = rms;
+    await fetch("/mic_pcm", {{
+      method: "POST",
+      headers: {{
+        "Content-Type": "application/octet-stream",
+        "X-Sample-Rate": "16000",
+        "X-Capture-Rate": String((meta && meta.captureRate) || micCaptureRate || 0),
+        "X-Pcm-Rms": rms.toFixed(5),
+        "X-Audio-Source": "robot_webrtc_opus",
+        "X-Audio-Track": "robot",
+      }},
+      body: pcmBody(pcm),
+      cache: "no-store",
+    }});
+    micChunksOk += 1;
+  }} catch (_) {{
+  }} finally {{
+    micPostBusy = false;
+    if (micPendingPcm) {{
+      const next = micPendingPcm;
+      const nextMeta = micPendingMeta;
+      micPendingPcm = null;
+      micPendingMeta = null;
+      postMicPcm(next, nextMeta);
+    }}
+  }}
+}}
 async function setupRobotMicFromTrack(track) {{
   if (!ROBOT_AUDIO || !track) return;
   try {{
     audioTrack = track;
+    try {{ track.enabled = true; }} catch (_) {{}}
+    try {{ track.contentHint = "speech"; }} catch (_) {{}}
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    micCaptureRate = audioCtx.sampleRate || 48000;
+    // Suspended AudioContext yields silent PCM (common until a user gesture).
+    if (audioCtx.state === "suspended") {{
+      try {{ await audioCtx.resume(); }} catch (_) {{}}
+    }}
+    const resume = () => {{ try {{ if (audioCtx && audioCtx.state === "suspended") audioCtx.resume(); }} catch (_) {{}} }};
+    document.addEventListener("click", resume, {{ once: false }});
+    document.addEventListener("keydown", resume, {{ once: false }});
     await audioCtx.audioWorklet.addModule("/static/audio_worklet.js");
     const src = audioCtx.createMediaStreamSource(new MediaStream([track]));
-    const frames = Math.max(1600, Math.round(audioCtx.sampleRate * 0.1));
+    // ~200 ms batches cut HTTP/main-thread load vs 100 ms posts.
+    const frames = Math.max(3200, Math.round(micCaptureRate * 0.2));
     audioWorkletNode = new AudioWorkletNode(audioCtx, "pcm-tap", {{
       processorOptions: {{ frames }},
     }});
-    audioWorkletNode.port.onmessage = async (ev) => {{
-      if (micPostBusy) return;
-      micPostBusy = true;
-      try {{
-        const raw = new Int16Array(ev.data);
-        const pcm = downsampleTo16k(raw, audioCtx.sampleRate || 48000);
-        await fetch("/mic_pcm", {{
-          method: "POST",
-          headers: {{
-            "Content-Type": "application/octet-stream",
-            "X-Sample-Rate": "16000",
-            "X-Audio-Source": "robot_webrtc_opus",
-          }},
-          body: pcm.buffer,
-          cache: "no-store",
-        }});
-        micChunksOk += 1;
-      }} catch (_) {{
-      }} finally {{
-        micPostBusy = false;
-      }}
+    audioWorkletNode.port.onmessage = (ev) => {{
+      const raw = new Int16Array(ev.data);
+      const pcm = downsampleTo16k(raw, micCaptureRate || 48000);
+      postMicPcm(pcm, {{ captureRate: micCaptureRate }});
     }};
     src.connect(audioWorkletNode);
     // Do NOT connect to destination — keep <video muted>; no laptop playback loop.
-    setStatus("H.264 + robot mic Opus — CV @5Hz · PCM→STT bridge");
+    const label = (track.label || track.id || "robot").slice(0, 48);
+    setStatus("H.264 + robot mic Opus (" + label + ") — CV @5Hz · PCM→STT");
   }} catch (err) {{
     console.warn("robot mic setup failed", err);
     setStatus("H.264 live (mic bridge failed) — " + (err && err.message ? err.message : err), false);
@@ -3686,6 +3755,8 @@ function stopRobotMic() {{
   audioCtx = null;
   audioWorkletNode = null;
   audioTrack = null;
+  micPendingPcm = null;
+  micPendingMeta = null;
 }}
 function attachProducer(api, producer) {{
   if (session) return;
@@ -3905,21 +3976,34 @@ function drawOverlay(data) {{
   const mic = asd.robot_mic || {{}};
   const micEl = document.getElementById("robotMic");
   if (micEl) {{
+    const link = mic.link_status
+      || ((mic.last_chunk_age_ms != null && mic.last_chunk_age_ms > 1500)
+        ? (mic.last_chunk_age_ms > 5000 ? "DISCONNECTED" : "STALE")
+        : (mic.connected ? "CONNECTED" : "DISCONNECTED"));
     if (!mic.enabled && (mic.mode || ROBOT_AUDIO_MODE) === "off") {{
       micEl.textContent = "flag off";
       micEl.style.color = "#9aa7b8";
-    }} else if (mic.connected) {{
-      micEl.textContent = "CONNECTED · " + (mic.source || "robot_webrtc")
-        + (mic.muted ? " · muted" : "")
-        + " · age " + (mic.last_chunk_age_ms == null ? "—" : (mic.last_chunk_age_ms + "ms"));
-      micEl.style.color = mic.muted ? "#f0a060" : "#3dd68c";
     }} else {{
-      micEl.textContent = "WAITING · mode=" + (mic.mode || ROBOT_AUDIO_MODE);
-      micEl.style.color = "#f0a060";
+      const rms = mic.rms != null ? Number(mic.rms).toFixed(3) : "—";
+      const dbfs = mic.dbfs != null ? (Number(mic.dbfs).toFixed(1) + " dBFS") : "—";
+      const speech = mic.speech_activity ? "SPEECH" : (mic.silent ? "SILENCE" : "—");
+      micEl.textContent = link
+        + (mic.muted ? " · muted" : "")
+        + " · RMS " + rms + " (" + dbfs + ")"
+        + " · " + speech
+        + " · age " + (mic.last_chunk_age_ms == null ? "—" : (mic.last_chunk_age_ms + "ms"));
+      micEl.style.color = link === "CONNECTED"
+        ? (mic.muted ? "#f0a060" : "#3dd68c")
+        : (link === "STALE" ? "#f0a060" : "#e35d6a");
     }}
   }}
   const wordsEl = document.getElementById("lastWords");
-  if (wordsEl) wordsEl.textContent = va.last_transcript || (va.last_event && va.last_event.transcript) || "—";
+  if (wordsEl) {{
+    const delay = va.last_event && va.last_event.transcript_lag_s != null
+      ? (" · lag " + Number(va.last_event.transcript_lag_s).toFixed(2) + "s")
+      : "";
+    wordsEl.textContent = (va.last_transcript || (va.last_event && va.last_event.transcript) || "—") + delay;
+  }}
   const wakeEl = document.getElementById("wakePhrase");
   if (wakeEl) {{
     const wp = va.last_wake_phrase || (va.last_event && va.last_event.recognized_phrase);
@@ -3930,8 +4014,9 @@ function drawOverlay(data) {{
   if (reasonEl) {{
     const ev = va.last_event;
     reasonEl.textContent = ev
-      ? ((ev.reason || "?") + (ev.correlation_reason ? (" · " + ev.correlation_reason) : ""))
-      : "—";
+      ? ((ev.reason || "?") + (ev.correlation_reason ? (" · " + ev.correlation_reason) : "")
+         + " · motors OFF")
+      : ("motors OFF" + (va.enabled ? " · listening" : ""));
   }}
   const alignEl = document.getElementById("doaAlign");
   if (alignEl) {{
@@ -3949,10 +4034,12 @@ function drawOverlay(data) {{
     const deg = doa.fresh_angle_deg;
     const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms : "—";
     const ev = va.last_event;
+    const link = mic.link_status || (mic.connected ? "CONNECTED" : "DISCONNECTED");
     const micLine = (!mic.enabled && (mic.mode || "off") === "off")
       ? "Mic: flag off (DoA still LIVE via USB)"
-      : ("Mic: " + (mic.connected ? "CONNECTED robot WebRTC Opus" : "WAITING")
-         + (mic.muted ? " (muted while speaking)" : ""));
+      : ("Mic: " + link + " robot WebRTC Opus"
+         + (mic.muted ? " (muted while speaking)" : "")
+         + (mic.rms != null ? (" · RMS " + Number(mic.rms).toFixed(3)) : ""));
     if (doa.speech_detected && doaStatus === "LIVE" && fresh != null) {{
       cons.textContent =
         "SPEECH DETECTED\\n"
@@ -4195,8 +4282,23 @@ document.getElementById("enroll").onclick = async () => {{
                             # Explicit laptop mic is not a substitute for robot mic.
                             self.send_error(400, "laptop microphone not accepted as robot mic")
                             return
+                        try:
+                            capture_rate = int(
+                                float(self.headers.get("X-Capture-Rate", "0") or 0)
+                            )
+                        except (TypeError, ValueError):
+                            capture_rate = 0
+                        try:
+                            reported_rms = float(self.headers.get("X-Pcm-Rms", "nan"))
+                        except (TypeError, ValueError):
+                            reported_rms = float("nan")
                         slot = get_browser_audio_slot()
-                        ok = slot.push_int16(raw, sample_rate=rate)
+                        ok = slot.push_int16(
+                            raw,
+                            sample_rate=rate,
+                            capture_rate=capture_rate or None,
+                            reported_rms=None if reported_rms != reported_rms else reported_rms,
+                        )
                         if ok:
                             slot.set_connected(True, source="robot_webrtc_opus_browser")
                         self.send_response(204 if ok else 400)

@@ -3,8 +3,9 @@ class PcmTapProcessor extends AudioWorkletProcessor {
   constructor(options) {
     super();
     const opts = (options && options.processorOptions) || {};
-    // Default ~100 ms at the AudioContext rate (often 48000); main thread resamples.
-    this._frames = Math.max(320, Number(opts.frames) || 4800);
+    // Default ~200 ms at the AudioContext rate (often 48000); main thread resamples.
+    // Larger batches cut /mic_pcm HTTP overhead without a second WebRTC client.
+    this._frames = Math.max(320, Number(opts.frames) || 9600);
     this._buf = [];
   }
   process(inputs) {

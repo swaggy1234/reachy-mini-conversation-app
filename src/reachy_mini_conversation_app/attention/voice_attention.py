@@ -38,10 +38,21 @@ def voice_attention_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+# Explicit STT aliases for the robot name (conservative; not broad fuzzy matching).
+# Observed HF misspellings of "Reachy" land here — keep the list short and reviewable.
+_ROBOT_NAME_ALIASES = (
+    "reachy",
+    "riachi",
+    "reachie",
+    "reechy",
+    "richie",  # occasional STT for "Reachy"
+)
+_ROBOT_NAME_RE = "(?:" + "|".join(re.escape(a) for a in _ROBOT_NAME_ALIASES) + ")"
+
 # Strong: name-directed. Context: short greetings only when idle / no competing speech policy.
 _STRONG = (
-    r"\b(?:hey|hi|hello)\s+reachy\b",
-    r"\breachy\b",
+    rf"\b(?:hey|hi|hello)\s+{_ROBOT_NAME_RE}\b",
+    rf"\b{_ROBOT_NAME_RE}\b",
 )
 _CONTEXT = (
     r"^\s*(?:hi|hello|hey)[.!?]*\s*$",
@@ -56,7 +67,11 @@ class PhraseMatch:
 
 
 def match_attention_phrase(text: str) -> PhraseMatch | None:
-    """Phrase-aware wake matching (not naive substring)."""
+    """Phrase-aware wake matching (not naive substring).
+
+    Accepts an explicit alias list for the robot name so STT variants like
+    ``Riachi`` still wake, without open-ended fuzzy matching.
+    """
     raw = (text or "").strip()
     if not raw:
         return None
