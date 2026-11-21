@@ -50,6 +50,7 @@ class DoAObservation:
     last_error: str | None
     latency_ms: float
     last_known_angle_rad: float | None
+    last_speech_angle_rad: float | None = None
     poll_success_count: int = 0
     poll_failure_count: int = 0
     poll_timeout_count: int = 0
@@ -58,17 +59,48 @@ class DoAObservation:
 
     def diagnostics(self) -> dict[str, object]:
         """JSON-friendly diagnostics for Face Insight / dashboard."""
+        from reachy_mini_conversation_app.attention.doa_geometry import (
+            doa_bin,
+            doa_degrees,
+            proposed_gaze_payload,
+        )
+
         total = self.poll_success_count + self.poll_failure_count
         timeout_rate = (
             round(self.poll_timeout_count / total, 3) if total else 0.0
         )
+        live = self.status == "LIVE"
+        speech = bool(self.speech_detected) if live else False
+        fresh = self.angle_rad if live else None
+        deg = doa_degrees(fresh)
+        # Historical only — never treat as current speech when quiet/stale.
+        last_speech = self.last_speech_angle_rad
+        gaze = proposed_gaze_payload(
+            angle_rad=fresh,
+            speech_detected=speech,
+            status=self.status,
+            head_pose_4x4=None,
+        )
         return {
             "status": self.status,
-            "speech_detected": self.speech_detected if self.status == "LIVE" else False,
-            "fresh_angle_rad": self.angle_rad if self.status == "LIVE" else None,
+            "speech_detected": speech,
+            "fresh_angle_rad": fresh,
+            "fresh_angle_deg": deg,
+            "direction_bin": doa_bin(fresh) if live else "?",
             "last_known_angle_rad": self.last_known_angle_rad,
+            "last_known_angle_deg": doa_degrees(self.last_known_angle_rad),
+            "last_speech_angle_rad": last_speech,
+            "last_speech_angle_deg": doa_degrees(last_speech),
+            "last_speech_is_current": bool(speech and fresh is not None),
             "coordinate_frame": self.coordinate_frame,
+            "convention": "0=left, pi/2=front, pi=right (SDK /api/state/doa)",
+            "localization_confidence": None,  # not exposed by daemon DoAInfo
+            "localization_algorithm": (
+                "XMOS XVF3800 on-chip adaptive beamforming / beam selection; "
+                "host reads DOA_VALUE_RADIANS"
+            ),
             "observation_age_s": round(self.age_s, 3),
+            "observation_age_ms": int(round(self.age_s * 1000.0)),
             "poll_latency_ms": round(self.latency_ms, 1),
             "poll_success_count": self.poll_success_count,
             "poll_failure_count": self.poll_failure_count,
@@ -78,6 +110,8 @@ class DoAObservation:
             "in_flight": self.in_flight,
             "last_error": self.last_error,
             "source_timestamp": self.source_timestamp,
+            "proposed_gaze": gaze,
+            "source_label": "Robot microphone array (ReSpeaker / XVF3800)",
         }
 
 
@@ -91,6 +125,7 @@ class _DoACache:
     last_error: str | None = None
     last_ok: bool = False
     last_known_angle_rad: float | None = None
+    last_speech_angle_rad: float | None = None
     success_count: int = 0
     failure_count: int = 0
     timeout_count: int = 0
@@ -188,6 +223,7 @@ class SharedDoAService:
                 last_error=cache.last_error,
                 latency_ms=cache.latency_ms,
                 last_known_angle_rad=cache.last_known_angle_rad,
+                last_speech_angle_rad=cache.last_speech_angle_rad,
                 poll_success_count=cache.success_count,
                 poll_failure_count=cache.failure_count,
                 poll_timeout_count=cache.timeout_count,
@@ -219,6 +255,8 @@ class SharedDoAService:
                 self._cache.speech_detected = bool(speech_detected)
                 if angle_rad is not None:
                     self._cache.last_known_angle_rad = angle_rad
+                    if speech_detected:
+                        self._cache.last_speech_angle_rad = angle_rad
                 self._cache.success_count += 1
                 self._backoff_s = 0.0
             else:
@@ -291,6 +329,8 @@ class SharedDoAService:
                     cache.last_error = None
                     if angle_f is not None:
                         cache.last_known_angle_rad = angle_f
+                        if speech:
+                            cache.last_speech_angle_rad = angle_f
                     cache.success_count += 1
                     self._backoff_s = 0.0
                     return

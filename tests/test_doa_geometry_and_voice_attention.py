@@ -1,0 +1,118 @@
+"""Hardware-free DoA convention + wake-phrase attention dry-run tests."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from reachy_mini_conversation_app.attention.doa_geometry import (
+    DOA_FRONT_RAD,
+    DOA_LEFT_RAD,
+    DOA_RIGHT_RAD,
+    doa_bin,
+    doa_degrees,
+    proposed_gaze_payload,
+    world_yaw_from_doa,
+)
+from reachy_mini_conversation_app.attention.doa_observation_service import (
+    SharedDoAService,
+    reset_shared_doa_services_for_tests,
+)
+from reachy_mini_conversation_app.attention.voice_attention import (
+    VoiceAttentionBridge,
+    match_attention_phrase,
+)
+
+
+@pytest.fixture(autouse=True)
+def _reset() -> None:
+    reset_shared_doa_services_for_tests()
+    yield
+    reset_shared_doa_services_for_tests()
+
+
+def test_sdk_angle_bins_left_center_right() -> None:
+    assert doa_bin(DOA_LEFT_RAD) == "LEFT"
+    assert doa_bin(DOA_FRONT_RAD) == "CENTER"
+    assert doa_bin(DOA_RIGHT_RAD) == "RIGHT"
+    assert doa_degrees(DOA_FRONT_RAD) == pytest.approx(90.0)
+
+
+def test_world_yaw_uses_head_rotation() -> None:
+    # Identity head pose: front DoA → [1,0,0] → world yaw ≈ 0 (atan2(0,1)).
+    eye = np.eye(4)
+    assert world_yaw_from_doa(DOA_FRONT_RAD, eye) == pytest.approx(0.0, abs=1e-6)
+    # Left DoA → [0,1,0] → +π/2; right → [0,-1,0] → −π/2.
+    assert world_yaw_from_doa(DOA_LEFT_RAD, eye) == pytest.approx(math.pi / 2, abs=1e-6)
+    assert world_yaw_from_doa(DOA_RIGHT_RAD, eye) == pytest.approx(-math.pi / 2, abs=1e-6)
+
+
+def test_quiet_proposed_gaze_not_ready() -> None:
+    g = proposed_gaze_payload(angle_rad=0.2, speech_detected=False, status="LIVE")
+    assert g["ready_for_motor"] is False
+    assert g["proposed_world_yaw_rad"] is None
+    assert g["speech_detected"] is False
+
+
+def test_phrase_matching_strong_and_context() -> None:
+    assert match_attention_phrase("Hey Reachy, how are you?") is not None
+    assert match_attention_phrase("Hey Reachy, how are you?").strength == "strong"
+    assert match_attention_phrase("Reachy") is not None
+    assert match_attention_phrase("Hi") is not None
+    assert match_attention_phrase("Hi").strength == "context"
+    assert match_attention_phrase("the weather is nice") is None
+    # Avoid naive substring: "breachyard" should not match as whole-word Reachy alone in strong list —
+    # pattern \breachy\b would match inside? "breachyard" has "reachy" as substring with word chars around —
+    # \breachy\b should NOT match "breachyard".
+    assert match_attention_phrase("breachyard") is None
+
+
+def test_voice_attention_offscreen_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    svc = SharedDoAService("http://127.0.0.1:9/api/state/doa")
+    svc.inject_for_tests(angle_rad=0.2, speech_detected=True, ok=True)
+    obs = svc.snapshot()
+    bridge = VoiceAttentionBridge()
+    event = bridge.observe_transcript(
+        "Hey Reachy!",
+        doa_obs=obs,
+        visible_track_ids=[],
+        head_pose_4x4=np.eye(4),
+        idle=True,
+    )
+    assert event is not None
+    assert event.target_kind == "offscreen_voice"
+    assert event.doa_fresh_for_speech is True
+    assert event.doa_bin == "LEFT"
+    assert event.proposed_world_yaw_rad is not None
+
+
+def test_stale_doa_does_not_create_offscreen_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
+    svc = SharedDoAService("http://127.0.0.1:9/api/state/doa", stale_after_s=0.2)
+    svc.inject_for_tests(
+        angle_rad=0.2,
+        speech_detected=True,
+        ok=True,
+        received_mono=__import__("time").monotonic() - 2.0,
+    )
+    obs = svc.snapshot()
+    assert obs.status == "STALE"
+    bridge = VoiceAttentionBridge()
+    event = bridge.observe_transcript("Hey Reachy", doa_obs=obs, visible_track_ids=[])
+    assert event is not None
+    assert event.target_kind == "none"
+    assert event.doa_fresh_for_speech is False
+
+
+def test_diagnostics_mark_historical_speech_not_current() -> None:
+    svc = SharedDoAService("http://127.0.0.1:9/api/state/doa")
+    svc.inject_for_tests(angle_rad=1.0, speech_detected=True, ok=True)
+    svc.inject_for_tests(angle_rad=1.0, speech_detected=False, ok=True)
+    diag = svc.snapshot().diagnostics()
+    assert diag["speech_detected"] is False
+    assert diag["last_speech_is_current"] is False
+    assert diag["last_speech_angle_rad"] == pytest.approx(1.0)
+    assert diag["localization_confidence"] is None

@@ -261,6 +261,9 @@ class PeopleGaze:
         self._attention = GroupAttention()
         self._multiparty = MultipartyAttentionPolicy()
         self._speaker_adapter = SpeakerEvidenceAdapter()
+        from reachy_mini_conversation_app.attention.voice_attention import VoiceAttentionBridge
+
+        self._voice_attention = VoiceAttentionBridge()
         self._last_multiparty: dict[str, object] | None = None
         export_dir = Path(os.environ.get("REACHY_MINI_ATTENTION_DRYRUN_DIR", "/tmp/reachy_attention_dryrun"))
         self._multiparty_dryrun = AttentionDryRunLog(
@@ -660,6 +663,7 @@ class PeopleGaze:
         """Handle a greeting, self-introduction, and this identified person's speech note."""
         if self._movement_manager is not None and re.search(r"\b(?:hi|hey|hello)[, ]+reachy\b", text, re.IGNORECASE):
             self._movement_manager.request_face_search()
+        self._observe_voice_attention(text)
         introduction = None
         for clause in re.split(r"[.,;!?]|\s+and\s+", text, flags=re.IGNORECASE):
             introduction = _INTRODUCTION.search(clause.strip())
@@ -795,6 +799,63 @@ class PeopleGaze:
             with self._audio_lock:
                 self._pending_audio = None
         logger.debug("Received transcript for local identity context")
+
+    def _observe_voice_attention(self, text: str) -> None:
+        """Dry-run wake-phrase × fresh DoA × face association (motors never commanded here)."""
+        try:
+            from reachy_mini_conversation_app.attention.voice_attention import voice_attention_enabled
+
+            if not voice_attention_enabled():
+                return
+            doa_obs = None
+            try:
+                doa_obs = self._preview._doa_hint.observation()
+            except Exception:
+                doa_obs = None
+            if doa_obs is None:
+                return
+            visible = [
+                track.id
+                for track in self.tracks()
+                if track.visible and time.monotonic() - track.last_seen < 0.5
+            ]
+            head = None
+            if self._robot is not None:
+                try:
+                    pose = self._robot.get_current_head_pose()
+                    if pose is not None:
+                        head = np.asarray(pose, dtype=np.float64)
+                except Exception:
+                    head = None
+            # Prefer DoA-associated face when ASD overlay already fused one.
+            best = None
+            asd = getattr(self._preview, "_asd_overlay", {}) or {}
+            active = asd.get("active_ids") or []
+            if isinstance(active, list) and active:
+                try:
+                    cand = int(active[0])
+                    if cand in visible:
+                        best = cand
+                except (TypeError, ValueError):
+                    best = None
+            event = self._voice_attention.observe_transcript(
+                text,
+                doa_obs=doa_obs,
+                visible_track_ids=visible,
+                best_track_id=best,
+                head_pose_4x4=head,
+                idle=not self._responding,
+            )
+            self._preview.set_voice_attention(self._voice_attention.state.snapshot())
+            if event is not None:
+                logger.info(
+                    "Voice attention dry-run: %s → %s (%s)",
+                    event.recognized_phrase,
+                    event.target_kind,
+                    event.reason,
+                )
+        except Exception:
+            logger.debug("Voice attention observe skipped", exc_info=True)
 
     def begin_speech(self) -> None:
         """Begin a bounded in-memory audio capture for local voice matching."""
@@ -2936,6 +2997,11 @@ class _FacePreview:
         self._asd_fuser = ActiveSpeakerFuser()
         # Interval/timeout from REACHY_MINI_DOA_POLL_HZ / REACHY_MINI_DOA_HTTP_TIMEOUT_S.
         self._doa_hint = DoAHintPoller(doa_url)
+        self._voice_attention_overlay: dict[str, object] = {
+            "enabled": False,
+            "motors": "off",
+            "last_event": None,
+        }
         self._asd_overlay: dict[str, object] = {
             "state": "silence",
             "speech_detected_raw": False,
@@ -2954,6 +3020,10 @@ class _FacePreview:
     def set_multiparty_dryrun_log(self, log: AttentionDryRunLog | None) -> None:
         """Attach dry-run attention recorder for /attention_dryrun.* export routes."""
         self._multiparty_dryrun_log = log
+
+    def set_voice_attention(self, payload: dict[str, object] | None) -> None:
+        """Publish wake-phrase × DoA dry-run snapshot into overlay.json."""
+        self._voice_attention_overlay = dict(payload or {"enabled": False, "motors": "off"})
 
     def set_vision_source(self, source: str) -> None:
         self._vision_source = source
@@ -3065,9 +3135,27 @@ class _FacePreview:
             # Phase A shared-DoA diagnostics (LIVE / STALE / UNAVAILABLE).
             try:
                 obs = self._doa_hint.observation()
-                asd_overlay["doa"] = obs.diagnostics()
+                doa_diag = obs.diagnostics()
+                # Enrich proposed gaze with current head pose when available.
+                try:
+                    from reachy_mini_conversation_app.attention.doa_geometry import (
+                        proposed_gaze_payload,
+                    )
+
+                    head = None
+                    # Face preview has no robot handle; world yaw filled by PeopleGaze voice path.
+                    doa_diag["proposed_gaze"] = proposed_gaze_payload(
+                        angle_rad=doa_diag.get("fresh_angle_rad"),  # type: ignore[arg-type]
+                        speech_detected=bool(doa_diag.get("speech_detected")),
+                        status=str(doa_diag.get("status") or "UNAVAILABLE"),
+                        head_pose_4x4=head,
+                    )
+                except Exception:
+                    pass
+                asd_overlay["doa"] = doa_diag
             except Exception:  # noqa: BLE001 — diagnostics must never break overlay
                 asd_overlay["doa"] = {"status": "UNAVAILABLE", "last_error": "diagnostics_failed"}
+            asd_overlay["voice_attention"] = dict(self._voice_attention_overlay)
         except Exception as exc:  # noqa: BLE001 — never break overlay publish
             logger.debug("ASD overlay fuse skipped: %s", exc)
             asd_overlay = dict(self._asd_overlay)
@@ -3371,10 +3459,17 @@ pollOverlay();
     <div id="asdState">speaking: —</div>
     <div class="stat"><span>Neural ASD</span><b id="neural">unavailable</b></div>
     <div class="stat"><span>Speech raw / held</span><b id="speech">—</b></div>
+    <h1 style="margin-top:14px;font-size:13px">Sound direction</h1>
+    <p class="muted" style="font-size:11px;margin:0 0 6px">ReSpeaker / XVF3800 · 0°=LEFT · 90°=FRONT · 180°=RIGHT · head-relative</p>
+    <canvas id="doaCompass" width="280" height="160" style="width:100%;background:#0f141b;border:1px solid #334155;border-radius:6px"></canvas>
+    <pre id="doaConsole" class="muted" style="font:11px/1.35 ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:8px 0;min-height:5.5em;background:#0f141b;padding:8px;border-radius:6px;border:1px solid #1c2530">waiting for DoA…</pre>
     <div class="stat"><span>DoA status</span><b id="doaStatus">—</b></div>
-    <div class="stat"><span>DoA fresh / last-known</span><b id="doaAngles">—</b></div>
+    <div class="stat"><span>DoA rad / deg / bin</span><b id="doaAngles">—</b></div>
     <div class="stat"><span>DoA age / latency</span><b id="doaAge">—</b></div>
     <div class="stat"><span>DoA polls ok/fail/timeout</span><b id="doaCounts">—</b></div>
+    <div class="stat"><span>Last speech angle</span><b id="doaLastSpeech">—</b></div>
+    <div class="stat"><span>Proposed gaze yaw</span><b id="doaGaze">—</b></div>
+    <div class="stat"><span>Voice attention</span><b id="voiceAttn">off</b></div>
     <div class="stat"><span>DoA cal</span><b id="doacal">—</b></div>
     <div class="stat"><span>ASD state</span><b id="asd">—</b></div>
     <div class="stat"><span>Backend</span><b id="backend">—</b></div>
@@ -3609,17 +3704,20 @@ function drawOverlay(data) {{
   const doaAnglesEl = document.getElementById("doaAngles");
   if (doaAnglesEl) {{
     const fresh = doa.fresh_angle_rad;
-    const known = doa.last_known_angle_rad;
-    const fmt = (v) => v == null ? "—" : (Number(v).toFixed(3) + " rad");
-    doaAnglesEl.textContent = fmt(fresh) + " / " + fmt(known)
+    const deg = doa.fresh_angle_deg;
+    const bin = doa.direction_bin || "?";
+    const fmtR = (v) => v == null ? "—" : (Number(v).toFixed(3) + " rad");
+    const fmtD = (v) => v == null ? "—" : (Number(v).toFixed(1) + "°");
+    doaAnglesEl.textContent = fmtR(fresh) + " / " + fmtD(deg) + " / " + bin
       + (doa.speech_detected ? " · SPEAK" : " · quiet");
   }}
   const doaAgeEl = document.getElementById("doaAge");
   if (doaAgeEl) {{
-    const age = doa.observation_age_s;
+    const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms
+      : (doa.observation_age_s != null ? Math.round(Number(doa.observation_age_s) * 1000) : null);
     const lat = doa.poll_latency_ms != null ? doa.poll_latency_ms : asd.doa_latency_ms;
     doaAgeEl.textContent =
-      (age == null ? "—" : (Number(age).toFixed(2) + " s"))
+      (ageMs == null ? "—" : (Number(ageMs) + " ms"))
       + " / "
       + (lat == null ? "—" : (Number(lat).toFixed(0) + " ms"));
   }}
@@ -3631,6 +3729,87 @@ function drawOverlay(data) {{
       + (doa.poll_timeout_count ?? 0)
       + " (to=" + (doa.timeout_rate ?? 0) + ")"
       + (doa.polling ? " · polling" : " · stopped");
+  }}
+  const lastSp = document.getElementById("doaLastSpeech");
+  if (lastSp) {{
+    const hist = doa.last_speech_angle_rad;
+    const histDeg = doa.last_speech_angle_deg;
+    if (hist == null) lastSp.textContent = "—";
+    else {{
+      lastSp.textContent = Number(hist).toFixed(3) + " rad (" + Number(histDeg).toFixed(1) + "°)"
+        + (doa.last_speech_is_current ? " · current" : " · historical only");
+      lastSp.style.color = doa.last_speech_is_current ? "#3dd68c" : "#9aa7b8";
+    }}
+  }}
+  const gazeEl = document.getElementById("doaGaze");
+  if (gazeEl) {{
+    const g = doa.proposed_gaze || {{}};
+    const yw = g.proposed_world_yaw_rad != null ? g.proposed_world_yaw_rad : g.proposed_head_relative_rad;
+    const yd = g.proposed_world_yaw_deg != null ? g.proposed_world_yaw_deg : g.proposed_head_relative_deg;
+    if (yw == null) gazeEl.textContent = "— (" + (g.reason || "n/a") + ")";
+    else gazeEl.textContent = Number(yw).toFixed(3) + " rad (" + Number(yd).toFixed(1) + "°) · " + (g.reason || "");
+  }}
+  const va = asd.voice_attention || {{}};
+  const vaEl = document.getElementById("voiceAttn");
+  if (vaEl) {{
+    const ev = va.last_event;
+    if (!va.enabled) vaEl.textContent = "flag off";
+    else if (!ev) vaEl.textContent = "listening (dry-run)";
+    else vaEl.textContent = (ev.recognized_phrase || "?") + " → " + (ev.target_kind || "?");
+  }}
+  const cons = document.getElementById("doaConsole");
+  if (cons) {{
+    const fresh = doa.fresh_angle_rad;
+    const deg = doa.fresh_angle_deg;
+    const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms : "—";
+    if (doa.speech_detected && doaStatus === "LIVE" && fresh != null) {{
+      cons.textContent =
+        "SPEECH DETECTED\\n"
+        + "DoA: " + Number(fresh).toFixed(3) + " rad\\n"
+        + "Angle: " + Number(deg).toFixed(1) + "°\\n"
+        + "Direction: " + (doa.direction_bin || "?") + "\\n"
+        + "Age: " + ageMs + " ms\\n"
+        + "Source: " + (doa.source_label || "Robot microphone array");
+      cons.style.color = "#3dd68c";
+    }} else {{
+      const hist = doa.last_speech_angle_rad;
+      cons.textContent =
+        (doaStatus === "LIVE" ? "QUIET" : doaStatus) + "\\n"
+        + "Fresh DoA: " + (fresh == null ? "—" : (Number(fresh).toFixed(3) + " rad")) + "\\n"
+        + "Last speech (historical): "
+        + (hist == null ? "—" : (Number(hist).toFixed(3) + " rad / " + Number(doa.last_speech_angle_deg).toFixed(1) + "°")) + "\\n"
+        + "Age: " + ageMs + " ms · conf: n/a (daemon field absent)\\n"
+        + "Source: " + (doa.source_label || "Robot microphone array");
+      cons.style.color = "#9aa7b8";
+    }}
+  }}
+  const compass = document.getElementById("doaCompass");
+  if (compass) {{
+    const cctx = compass.getContext("2d");
+    const W = compass.width, H = compass.height;
+    cctx.clearRect(0, 0, W, H);
+    const cx = W / 2, cy = H - 18, R = Math.min(W, H) * 0.55;
+    cctx.strokeStyle = "#334155"; cctx.lineWidth = 2;
+    cctx.beginPath(); cctx.arc(cx, cy, R, Math.PI, 0); cctx.stroke();
+    cctx.fillStyle = "#9aa7b8"; cctx.font = "11px sans-serif";
+    cctx.fillText("LEFT 0°", 8, cy - 4);
+    cctx.fillText("FRONT 90°", cx - 28, cy - R - 6);
+    cctx.fillText("RIGHT 180°", W - 70, cy - 4);
+    const drawNeedle = (rad, color, historical) => {{
+      if (rad == null || !Number.isFinite(Number(rad))) return;
+      // SDK: 0=left … π=right on upper semicircle → screen angle from +X.
+      const t = Math.PI - Number(rad);
+      const x = cx + Math.cos(t) * (R - 8);
+      const y = cy - Math.sin(t) * (R - 8);
+      cctx.strokeStyle = color; cctx.fillStyle = color; cctx.lineWidth = historical ? 2 : 3;
+      cctx.beginPath(); cctx.moveTo(cx, cy); cctx.lineTo(x, y); cctx.stroke();
+      cctx.beginPath(); cctx.arc(x, y, historical ? 3 : 5, 0, Math.PI * 2); cctx.fill();
+    }};
+    // Historical last-speech (dim) then current live speech (bright).
+    if (!doa.last_speech_is_current) drawNeedle(doa.last_speech_angle_rad, "#4b5563", true);
+    if (doaStatus === "LIVE" && doa.speech_detected) drawNeedle(doa.fresh_angle_rad, "#3dd68c", false);
+    else if (doaStatus === "LIVE" && doa.fresh_angle_rad != null) drawNeedle(doa.fresh_angle_rad, "#f0a060", false);
+    cctx.fillStyle = "#e8eef7"; cctx.beginPath(); cctx.arc(cx, cy, 4, 0, Math.PI * 2); cctx.fill();
   }}
   const cal = asd.doa_calibrated_rad;
   document.getElementById("doacal").textContent = cal == null
