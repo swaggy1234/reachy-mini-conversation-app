@@ -68,31 +68,47 @@ class AttentionSnapshot:
 
 
 class SoundDirectionReader:
-    """Read microphone direction in world coordinates without commanding motion."""
+    """Read microphone direction in world coordinates without commanding motion.
+
+    Phase A: reads the process-local shared DoA cache (no second HTTP poller).
+    Only LIVE observations with ``speech_detected`` produce a yaw — STALE /
+    UNAVAILABLE / silence never trigger an attention switch.
+    """
 
     def __init__(self, robot: ReachyMini) -> None:
-        """Reuse an HTTP connection to the robot's public sound-direction endpoint."""
+        """Attach to the shared DoA service for this robot's daemon URL."""
+        from reachy_mini_conversation_app.attention.doa_observation_service import (
+            get_shared_doa_service,
+        )
+
         self.robot = robot
         self.url = f"http://{robot.client.host}:{robot.client.port}/api/state/doa"
+        # Kept for test compatibility; network I/O is owned by SharedDoAService.
         self.client = requests.Session()
         self.last_error_at = -60.0
+        self._service = get_shared_doa_service(self.url)
+        self._service.acquire()
+        self._closed = False
 
     def __call__(self) -> float | None:
-        """Return a world yaw only when the microphone reports speech."""
+        """Return a world yaw only when LIVE DoA reports speech."""
         try:
-            response = self.client.get(self.url, timeout=0.3)
-            response.raise_for_status()
-            reading = response.json()
-            if not isinstance(reading, dict) or reading.get("speech_detected") is not True:
+            obs = self._service.snapshot()
+            if obs.status != "LIVE":
+                if obs.last_error and (time.monotonic() - self.last_error_at >= 30):
+                    logger.warning("Sound direction unavailable: %s", obs.last_error)
+                    self.last_error_at = time.monotonic()
                 return None
-            angle = float(reading["angle"])
+            if not obs.speech_detected or obs.angle_rad is None:
+                return None
+            angle = float(obs.angle_rad)
             if not math.isfinite(angle):
                 return None
             direction = self.robot.get_current_head_pose()[:3, :3] @ np.array(
                 [math.sin(angle), math.cos(angle), 0.0]
             )
             return math.atan2(float(direction[1]), float(direction[0]))
-        except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
             now = time.monotonic()
             if now - self.last_error_at >= 30:
                 logger.warning("Sound direction unavailable: %s", exc)
@@ -100,7 +116,14 @@ class SoundDirectionReader:
             return None
 
     def close(self) -> None:
-        """Release the HTTP connection after the polling worker stops."""
+        """Release the shared-service ref after the polling worker stops."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._service.release()
+        except Exception:
+            pass
         self.client.close()
 
 

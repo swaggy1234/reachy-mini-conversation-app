@@ -346,7 +346,11 @@ def _face_bearing_rad(u: float) -> float:
 
 @dataclass
 class DoAHint:
-    """Latest raw daemon DoA sample (head frame; not world-yaw)."""
+    """Latest raw daemon DoA sample (head frame; not world-yaw).
+
+    Compatibility facade over ``attention.doa_observation_service``.
+    ``ok`` means LIVE only — never treat STALE retained bearings as current.
+    """
 
     angle_rad: float | None = None
     speech_detected: bool = False
@@ -357,78 +361,55 @@ class DoAHint:
 
 
 class DoAHintPoller:
-    """Background GET ``/api/state/doa`` — no media, no motors, no torch.
+    """Compatibility wrapper around the process-local shared DoA service.
 
-    Keeps Face Insight speaking flags cheap (~5 Hz) without a second WebRTC
-    consumer or LR-ASD on the production path.
+    Does not open a second HTTP poller when ``SoundDirectionReader`` (or another
+    consumer) already holds a ref on the same URL. Phase A of
+    ``docs/MEDIA_AUDIO_VIDEO_DECOUPLING_AUDIT.md``.
     """
 
     def __init__(
         self,
         url: str,
         *,
-        interval_s: float = 0.2,
-        timeout_s: float = 0.25,
+        interval_s: float | None = None,
+        timeout_s: float | None = None,
     ) -> None:
+        from reachy_mini_conversation_app.attention.doa_observation_service import (
+            get_shared_doa_service,
+        )
+
         self.url = url.rstrip("/")
-        self.interval_s = max(0.1, float(interval_s))
-        self.timeout_s = max(0.1, float(timeout_s))
-        self._lock = threading.Lock()
-        self._hint = DoAHint()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
+        # Optional overrides kept for callers/tests; shared service also reads env.
+        kwargs: dict[str, float] = {}
+        if interval_s is not None and interval_s > 0:
+            kwargs["poll_hz"] = 1.0 / float(interval_s)
+        if timeout_s is not None:
+            kwargs["timeout_s"] = float(timeout_s)
+        self._service = get_shared_doa_service(self.url, **kwargs)
+        self.interval_s = self._service.interval_s
+        self.timeout_s = self._service.timeout_s
+        self._acquired = False
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
+        if self._acquired:
             return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop,
-            name="doa-hint-poller",
-            daemon=True,
-        )
-        self._thread.start()
+        self._service.acquire()
+        self._acquired = True
 
     def stop(self) -> None:
-        self._stop.set()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=1.0)
-        self._thread = None
+        if not self._acquired:
+            return
+        self._service.release()
+        self._acquired = False
 
     def snapshot(self) -> DoAHint:
-        with self._lock:
-            return DoAHint(
-                angle_rad=self._hint.angle_rad,
-                speech_detected=self._hint.speech_detected,
-                ok=self._hint.ok,
-                latency_ms=self._hint.latency_ms,
-                error=self._hint.error,
-                updated_at=self._hint.updated_at,
-            )
+        from reachy_mini_conversation_app.attention.doa_observation_service import (
+            observation_to_hint,
+        )
 
-    def _loop(self) -> None:
-        import json
-        import urllib.request
+        return observation_to_hint(self._service.snapshot())
 
-        while not self._stop.is_set():
-            t0 = time.perf_counter()
-            hint = DoAHint(updated_at=time.monotonic())
-            try:
-                req = urllib.request.Request(self.url, method="GET")
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
-                hint.latency_ms = (time.perf_counter() - t0) * 1000.0
-                if isinstance(raw, dict):
-                    angle = raw.get("angle")
-                    hint.angle_rad = float(angle) if angle is not None else None
-                    hint.speech_detected = bool(raw.get("speech_detected"))
-                    hint.ok = True
-                else:
-                    hint.error = "doa_null"
-            except Exception as exc:  # noqa: BLE001 — surface in overlay only
-                hint.latency_ms = (time.perf_counter() - t0) * 1000.0
-                hint.error = str(exc)
-            with self._lock:
-                self._hint = hint
-            self._stop.wait(self.interval_s)
+    def observation(self):
+        """Full Phase A observation (status, freshness, counters)."""
+        return self._service.snapshot()

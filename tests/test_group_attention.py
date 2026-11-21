@@ -226,15 +226,21 @@ def test_forgetting_person_revokes_pending_memory_tools(tmp_path: Path, monkeypa
 
 def test_sound_bearing_uses_head_rotation_and_speech_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     """Microphone front follows the measured head yaw, not a fixed world direction."""
+    from reachy_mini_conversation_app.attention.doa_observation_service import (
+        reset_shared_doa_services_for_tests,
+    )
+
+    reset_shared_doa_services_for_tests()
     robot = MagicMock()
+    robot.client.host = "127.0.0.1"
+    robot.client.port = 8000
     robot.get_current_head_pose.return_value = create_head_pose(yaw=0.4, degrees=False)
     reader = SoundDirectionReader(robot)
-    response = MagicMock()
-    response.json.return_value = {"angle": math.pi / 2, "speech_detected": True}
-    monkeypatch.setattr(reader.client, "get", lambda *args, **kwargs: response)
     try:
+        reader._service.inject_for_tests(angle_rad=math.pi / 2, speech_detected=True, ok=True)
         assert reader() == pytest.approx(0.4)
-        response.json.return_value = {"angle": math.pi / 2, "speech_detected": False}
+        reader._service.inject_for_tests(angle_rad=math.pi / 2, speech_detected=False, ok=True)
         assert reader() is None
     finally:
         reader.close()
+        reset_shared_doa_services_for_tests()

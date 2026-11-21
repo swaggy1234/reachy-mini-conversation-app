@@ -474,13 +474,20 @@ class PeopleGaze:
             return track.identity_name
 
     def _poll_direction(self) -> None:
+        import os
+
+        try:
+            poll_hz = max(0.5, float(os.environ.get("REACHY_MINI_DOA_POLL_HZ", "4.0")))
+        except ValueError:
+            poll_hz = 4.0
+        interval = 1.0 / poll_hz
         while not self._stop.is_set():
             try:
                 yaw = self._sound_reader() if self._sound_reader is not None else None
                 self.observe_sound_direction(yaw, time.monotonic())
             except Exception:
                 logger.warning("Speaker direction polling failed", exc_info=True)
-            self._stop.wait(0.1)
+            self._stop.wait(interval)
 
     def observe_sound_direction(self, yaw: float | None, now: float) -> None:
         """Associate a current microphone bearing with a visible face."""
@@ -2927,7 +2934,8 @@ class _FacePreview:
         # Lightweight DoA→face speaking hint (no LR-ASD / no second WebRTC).
         doa_url = f"http://{self._camera_host}:8000/api/state/doa"
         self._asd_fuser = ActiveSpeakerFuser()
-        self._doa_hint = DoAHintPoller(doa_url, interval_s=0.2, timeout_s=0.25)
+        # Interval/timeout from REACHY_MINI_DOA_POLL_HZ / REACHY_MINI_DOA_HTTP_TIMEOUT_S.
+        self._doa_hint = DoAHintPoller(doa_url)
         self._asd_overlay: dict[str, object] = {
             "state": "silence",
             "speech_detected_raw": False,
@@ -3054,6 +3062,12 @@ class _FacePreview:
                 "doa_error": hint.error,
                 "doa_latency_ms": round(hint.latency_ms, 1),
             }
+            # Phase A shared-DoA diagnostics (LIVE / STALE / UNAVAILABLE).
+            try:
+                obs = self._doa_hint.observation()
+                asd_overlay["doa"] = obs.diagnostics()
+            except Exception:  # noqa: BLE001 — diagnostics must never break overlay
+                asd_overlay["doa"] = {"status": "UNAVAILABLE", "last_error": "diagnostics_failed"}
         except Exception as exc:  # noqa: BLE001 — never break overlay publish
             logger.debug("ASD overlay fuse skipped: %s", exc)
             asd_overlay = dict(self._asd_overlay)
@@ -3357,6 +3371,10 @@ pollOverlay();
     <div id="asdState">speaking: —</div>
     <div class="stat"><span>Neural ASD</span><b id="neural">unavailable</b></div>
     <div class="stat"><span>Speech raw / held</span><b id="speech">—</b></div>
+    <div class="stat"><span>DoA status</span><b id="doaStatus">—</b></div>
+    <div class="stat"><span>DoA fresh / last-known</span><b id="doaAngles">—</b></div>
+    <div class="stat"><span>DoA age / latency</span><b id="doaAge">—</b></div>
+    <div class="stat"><span>DoA polls ok/fail/timeout</span><b id="doaCounts">—</b></div>
     <div class="stat"><span>DoA cal</span><b id="doacal">—</b></div>
     <div class="stat"><span>ASD state</span><b id="asd">—</b></div>
     <div class="stat"><span>Backend</span><b id="backend">—</b></div>
@@ -3580,6 +3598,40 @@ function drawOverlay(data) {{
   document.getElementById("speech").textContent =
     (speechRaw == null ? "—" : String(speechRaw)) + " / " +
     (speechHeld == null ? "—" : String(speechHeld));
+  const doa = asd.doa || {{}};
+  const doaStatus = doa.status || (asd.doa_ok ? "LIVE" : "UNAVAILABLE");
+  const doaStatusEl = document.getElementById("doaStatus");
+  if (doaStatusEl) {{
+    const err = doa.last_error || asd.doa_error || "";
+    doaStatusEl.textContent = doaStatus + (err ? (" · " + err) : "");
+    doaStatusEl.style.color = doaStatus === "LIVE" ? "#3dd68c" : (doaStatus === "STALE" ? "#f0a060" : "#e35d6a");
+  }}
+  const doaAnglesEl = document.getElementById("doaAngles");
+  if (doaAnglesEl) {{
+    const fresh = doa.fresh_angle_rad;
+    const known = doa.last_known_angle_rad;
+    const fmt = (v) => v == null ? "—" : (Number(v).toFixed(3) + " rad");
+    doaAnglesEl.textContent = fmt(fresh) + " / " + fmt(known)
+      + (doa.speech_detected ? " · SPEAK" : " · quiet");
+  }}
+  const doaAgeEl = document.getElementById("doaAge");
+  if (doaAgeEl) {{
+    const age = doa.observation_age_s;
+    const lat = doa.poll_latency_ms != null ? doa.poll_latency_ms : asd.doa_latency_ms;
+    doaAgeEl.textContent =
+      (age == null ? "—" : (Number(age).toFixed(2) + " s"))
+      + " / "
+      + (lat == null ? "—" : (Number(lat).toFixed(0) + " ms"));
+  }}
+  const doaCountsEl = document.getElementById("doaCounts");
+  if (doaCountsEl) {{
+    doaCountsEl.textContent =
+      (doa.poll_success_count ?? 0) + " / "
+      + (doa.poll_failure_count ?? 0) + " / "
+      + (doa.poll_timeout_count ?? 0)
+      + " (to=" + (doa.timeout_rate ?? 0) + ")"
+      + (doa.polling ? " · polling" : " · stopped");
+  }}
   const cal = asd.doa_calibrated_rad;
   document.getElementById("doacal").textContent = cal == null
     ? "—"

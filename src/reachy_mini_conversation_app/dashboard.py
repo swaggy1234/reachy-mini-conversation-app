@@ -113,6 +113,7 @@ def _dashboard_html(*, camera_host: str) -> bytes:
       <tbody id="tracks-body"><tr><td colspan="6" class="empty">No tracks yet</td></tr></tbody>
     </table>
     <div id="attention" class="note"></div>
+    <div id="doaDiag" class="note" style="margin-top:8px;white-space:pre-wrap"></div>
     <div id="multiparty" class="note" style="margin-top:8px;white-space:pre-wrap"></div>
     <form id="enroll-form" style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:end">
       <label>Track <input type="text" id="enroll-track" value="1" style="width:64px"/></label>
@@ -306,6 +307,7 @@ async function tick() {
     if (overlayRes.ok) {
       overlay = await overlayRes.json();
       drawCamOverlay(overlay);
+      renderDoA(overlay.asd || {});
       renderMultiparty(overlay.multiparty || {});
     }
     const cam = (tracks.camera || diag.camera || {});
@@ -342,6 +344,27 @@ function renderTracks(data) {
   const a = data.attention || {};
   document.getElementById("attention").textContent =
     `state=${a.state || "?"} speaker=${a.speaker_id ?? "none"} addressee=${a.addressee_id ?? "none"} gaze=${a.gaze_target_id ?? "none"} attribution=${a.speaker_attribution || "unavailable"} reason=${a.reason || ""}`;
+}
+
+function renderDoA(asd) {
+  const el = document.getElementById("doaDiag");
+  if (!el) return;
+  const d = (asd && asd.doa) || {};
+  if (!d.status && asd.doa_ok == null) {
+    el.textContent = "DoA: waiting for shared observation diagnostics…";
+    return;
+  }
+  const status = d.status || (asd.doa_ok ? "LIVE" : "UNAVAILABLE");
+  const fresh = d.fresh_angle_rad;
+  const known = d.last_known_angle_rad;
+  const fmt = (v) => v == null ? "—" : Number(v).toFixed(3) + " rad";
+  el.textContent =
+    `DoA status=${status} speech=${d.speech_detected ? "yes" : "no"} frame=${d.coordinate_frame || "robot_head_relative"}\\n`
+    + `fresh=${fmt(fresh)} last_known=${fmt(known)} age=${d.observation_age_s ?? "—"}s latency=${d.poll_latency_ms ?? asd.doa_latency_ms ?? "—"}ms\\n`
+    + `polls ok/fail/timeout=${d.poll_success_count ?? 0}/${d.poll_failure_count ?? 0}/${d.poll_timeout_count ?? 0}`
+    + ` timeout_rate=${d.timeout_rate ?? 0} polling=${!!d.polling} in_flight=${!!d.in_flight}\\n`
+    + `last_error=${d.last_error || asd.doa_error || "none"}`;
+  el.className = "note " + (status === "LIVE" ? "ok" : (status === "STALE" ? "warn" : "bad"));
 }
 
 function renderMultiparty(mp) {
