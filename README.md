@@ -556,3 +556,72 @@ receive a stable group-orientation proposal without a geometric target.
    completion and cancel signals, and validate angular deadband and existing emergency
    stop behavior offline. Review separate approvals for social turns, glances, nods,
    and offscreen orientation. Start with supervised single-axis trials.
+
+## PARCS Lab visitor host
+
+The default-off host uses the existing Hugging Face realtime session for speech,
+turn-taking, context and generation. Its `parcs_lookup` tool ranks a reviewed
+local corpus with a weighted inverted index, returns up to three passages with
+source URLs, and can return `insufficient_evidence`. The snapshot is maintained
+in `parcs/corpus.json` and has no automatic refresh. Sources were reviewed on November 30, 2026. The corpus covers the
+[official lab website](https://parcslab.fyi/), [research](https://parcslab.fyi/research/),
+[team](https://parcslab.fyi/team/), [news](https://parcslab.fyi/news/) and selected
+linked papers. Review feeds and time-sensitive facts before a public visit.
+
+```mermaid
+flowchart LR
+    K["Official PARCS source snapshot"] --> I["Local index and parcs_lookup"]
+    I --> H["Existing HF realtime session"]
+    H --> P["Existing console audio player"]
+    H --> O["Host controller and interaction orchestrator"]
+    P --> O
+    E["Existing speaker evidence adapter"] --> O
+    O --> S["Existing social-attention policy in shadow"]
+    S --> D["Face Insight diagnostics and offline timeline"]
+    G["Existing gaze arbitration"] --> M["Existing MovementManager"]
+```
+
+`PARCSHostController` owns visit depth, presentation progress, question,
+audience, addressee, playback state and bounded conversation history.
+`InteractionOrchestrator` consumes the existing VAD, transcript, and player
+submission signals. It forwards group and addressee context to the existing
+social policy, whose dwell, evidence persistence, deadband and cooldown still
+apply. Stale or direction-only evidence cannot link a question to a face.
+Barge-in flushes the existing player, discards late audio for the interrupted
+response and invalidates its pending social acknowledgement. The new decisions
+appear in shadow diagnostics. Existing gaze arbitration remains the sole source
+of physical targets.
+
+For a future approved run, opt in with `REACHY_MINI_PARCS_HOST=1`. Use the
+existing console JSON-RPC endpoint, method `parcs.control`, with
+`{"action":"standard"}` for a standard introduction. Other actions are
+`short`, `detailed`, `qa`, `resume`, `close`, and `stop`. The operator sends
+these commands. The model gets a read-only retrieval tool and ordinary
+conversation context. Dance, sweep, and other direct motion tools are withheld
+in host mode.
+
+### Offline visitor replay
+
+From the conversation-app checkout:
+
+```bash
+.venv/bin/python -m reachy_mini_conversation_app.simulation.parcs_demo
+```
+
+The replay runs the existing crowd simulator without serving a port. It includes
+three supported questioners, an interruption, a passerby, a question without
+source evidence, resumption, a topic-boundary glance and operator stop. The JSON
+records spoken fixtures, cited passages, simulated player events, host state and
+shadow gaze decisions on one clock.
+
+### Before live activation
+
+Verify that the selected local launch provides the existing mic and speaker
+transport. Browser-only `no_media` cannot drive the console speaker. The source
+code records first and last buffer submission to the existing SDK player. The SDK
+path provides no confirmation of when sound leaves the speaker, so physical
+playback completion needs instrumentation and supervised validation before gaze
+is synchronized to audible segment boundaries. Test interruption, retrieval
+quality, real speaker attribution, operator stop and false-positive tool calls
+in an approved shadow session. Physical group gaze remains a separate future
+motion-owner integration and approval.

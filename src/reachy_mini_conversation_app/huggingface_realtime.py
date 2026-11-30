@@ -5,6 +5,7 @@ import base64
 import random
 import asyncio
 import logging
+from collections import deque
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
 
 import httpx
@@ -26,6 +27,7 @@ from openai.types.realtime import (
 from websockets.exceptions import ConnectionClosedError
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 
+from reachy_mini_conversation_app.parcs.host import HOST_MOTION_TOOLS, InteractionOrchestrator, host_enabled, host_instructions
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import (
     HF_LOCAL_CONNECTION_MODE,
@@ -129,6 +131,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         super().__init__()
 
         self.deps = deps
+        if host_enabled() and deps.parcs_host is None:
+            deps.parcs_host = InteractionOrchestrator()
+        self._parcs_response_id: str | None = None
+        self._parcs_interrupted_ids: deque[str] = deque(maxlen=32)
 
         self.client: AsyncOpenAI
         self.connection: "AsyncRealtimeConnection | None" = None
@@ -220,11 +226,36 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
         return fallback
 
+    def _session_instructions(self) -> str:
+        instructions = get_session_instructions(self.instance_path)
+        host = self.deps.parcs_host
+        return instructions if host is None else instructions + host_instructions(host)
+
+    def interrupt_parcs_playback(self) -> None:
+        """Discard late audio and boundaries from the interrupted response."""
+        if self.deps.parcs_host is None:
+            return
+        if self._parcs_response_id is not None:
+            self._parcs_interrupted_ids.append(self._parcs_response_id)
+        self.deps.parcs_host.interrupt(time.monotonic())
+
+    async def stop_parcs_response(self) -> None:
+        """Cancel queued and active output for an operator-stopped visit."""
+        while not self._pending_responses.empty():
+            self._pending_responses.get_nowait()
+        self._in_flight_tool_calls.clear()
+        self._tool_batch_needs_response = False
+        if self.connection is not None and not self._response_done_event.is_set():
+            try:
+                await self.connection.response.cancel()
+            except Exception:
+                logger.debug("PARCS response cancellation was unavailable", exc_info=True)
+
     def _get_session_config(self, tool_specs: list[ToolSpec]) -> RealtimeSessionCreateRequestParam:
         """Return the Hugging Face OpenAI-compatible session config."""
         return RealtimeSessionCreateRequestParam(
             type="realtime",
-            instructions=get_session_instructions(self.instance_path),
+            instructions=self._session_instructions(),
             audio=RealtimeAudioConfigParam(
                 input=RealtimeAudioConfigInputParam(
                     # The OpenAI SDK type only includes 24 kHz PCM, but the HF
@@ -300,7 +331,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             await self.connection.session.update(
                 session=RealtimeSessionCreateRequestParam(
                     type="realtime",
-                    instructions=get_session_instructions(self.instance_path),
+                    instructions=self._session_instructions(),
                 ),
             )
         except Exception:
@@ -315,7 +346,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             if self.deps.people is None:
                 continue
             try:
-                instructions = get_session_instructions(self.instance_path)
+                instructions = self._session_instructions()
                 if instructions != last_instructions and await self._refresh_people_instructions():
                     last_instructions = instructions
             except Exception:
@@ -326,7 +357,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         previous_profile = config.REACHY_MINI_CUSTOM_PROFILE
         set_custom_profile(profile)
         try:
-            instructions = get_session_instructions(self.instance_path)
+            instructions = self._session_instructions()
             voice = self.get_current_voice()
             core_tools.initialize_tools(force=True)
         except Exception as exc:
@@ -486,7 +517,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt the model to open the conversation once the session is ready."""
-        if self._startup_greeting_sent or not self.connection:
+        if self._startup_greeting_sent or not self.connection or self.deps.parcs_host is not None:
             return
 
         greeting_prompt = get_session_greeting_prompt().strip()
@@ -636,7 +667,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
 
         try:
-            send_result_to_model = not completed_tool.is_idle_tool_call
+            host = self.deps.parcs_host
+            host_stopped = host is not None and host.stopped
+            send_result_to_model = not completed_tool.is_idle_tool_call and not host_stopped
             if send_result_to_model:
                 self._mark_activity("tool_result_ready")
             model_result_submitted = False
@@ -731,6 +764,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
         tool_specs = get_tool_specs()
+        if self.deps.parcs_host is not None:
+            tool_specs = [tool for tool in tool_specs if tool["name"] not in HOST_MOTION_TOOLS]
         logger.info(
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
@@ -777,6 +812,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
                         self._mark_activity("user_speech_started")
+                        if self.deps.parcs_host is not None:
+                            self.deps.parcs_host.user_started(time.monotonic())
+                            self.interrupt_parcs_playback()
                         if self.deps.people is not None:
                             # Barge-in: cancel SPEAKING immediately (do not wait for YOLO).
                             self.deps.people.notify_response_interrupted()
@@ -791,12 +829,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     if event.type == "input_audio_buffer.speech_stopped":
                         self._mark_activity("user_speech_stopped")
+                        if self.deps.parcs_host is not None:
+                            self.deps.parcs_host.user_finished()
                         self.deps.movement_manager.set_listening(False)
                         if self.deps.people is not None:
                             self.deps.people.end_speech()
                         logger.debug("User speech stopped - server will auto-commit with VAD")
 
                     if event.type == "response.output_audio.done":
+                        if self.deps.parcs_host is not None:
+                            if event.response_id in self._parcs_interrupted_ids:
+                                continue
+                            await self.output_queue.put(AdditionalOutputs({"parcs_audio_boundary": True}))
                         # Prefer this over response.done: audio may still play after response.done.
                         self.deps.movement_manager.set_speaking(False)
                         if self.deps.people is not None:
@@ -810,6 +854,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("response text done: %s", event.text)
 
                     if event.type == "response.created":
+                        if self.deps.parcs_host is not None:
+                            self._parcs_response_id = event.response.id
                         if self.deps.people is not None and event.response.id is not None:
                             self._response_memory_turns[event.response.id] = self.deps.people.turn_id
                             while len(self._response_memory_turns) > 32:
@@ -874,6 +920,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._in_flight_tool_calls.clear()
                         self._tool_batch_needs_response = False
 
+                        if self.deps.parcs_host is not None:
+                            self.deps.parcs_host.question(transcript, time.monotonic())
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
                         if self.deps.people is not None:
@@ -882,6 +930,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
+                        if self.deps.parcs_host is not None:
+                            if event.response_id in self._parcs_interrupted_ids:
+                                continue
+                            self.deps.parcs_host.generated(event.transcript or "", time.monotonic())
                         self._mark_activity("assistant_transcript_done")
                         logger.debug(f"Assistant transcript: {event.transcript}")
                         await self.output_queue.put(
@@ -891,6 +943,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta":
+                        if self.deps.parcs_host is not None and (
+                            self.deps.parcs_host.stopped or event.response_id in self._parcs_interrupted_ids
+                        ):
+                            continue
                         decoded_pcm_bytes = base64.b64decode(event.delta)
                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(1, -1)
                         self._mark_activity("assistant_audio_delta")

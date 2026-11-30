@@ -364,6 +364,7 @@ def run(
         voice_enabled=getattr(args, "voice_identification", False),
     )
     deps.people = people
+    people.parcs_host = deps.parcs_host
     people.start()
     # Re-assert after tracker start in case a tool/startup race cleared it.
     if _enable_head_tracking:

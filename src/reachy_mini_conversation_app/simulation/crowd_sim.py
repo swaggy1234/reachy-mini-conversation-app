@@ -22,6 +22,7 @@ import random
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
 from reachy_mini_conversation_app.attention.speaker_evidence_adapter import SpeakerEvidenceAdapter
 from reachy_mini_conversation_app.multiparty_attention import (
@@ -409,6 +410,7 @@ class CrowdSimulator:
     conversation_state: ConversationState = "IDLE"
     addressee_id: int | None = None
     responding: bool = False
+    interaction: InteractionOrchestrator | None = None
     offscreen_request: bool = False
     explicit_target: int | None = None
     audience: str = "speaker"
@@ -671,6 +673,10 @@ class CrowdSimulator:
         self._advance_walks()
         visible_people = self._perception_visible()
         evidence, detected, verified = self._evidence(visible_people)
+        host_context = (
+            self.interaction.attention(evidence, now=self.t, speech_active=bool(self.gt_speakers))
+            if self.interaction is not None else None
+        )
         previous = self.adapter._last_gaze
         dwell_before = self.adapter.dwell_s(self.t)
         decision = self.adapter.decide(
@@ -757,10 +763,18 @@ class CrowdSimulator:
             notes=f"noise_seed={self.noise.seed}",
             social=self.adapter.social.advance(
                 now=self.t, people=visible_people, speaker=evidence,
-                conversation_state=self.conversation_state, addressee_id=self.addressee_id,
-                responding=self.responding, speech_active=bool(self.gt_speakers),
+                conversation_state=(
+                    self.conversation_state if host_context is None
+                    else "SPEAKING" if host_context.responding else "LISTENING"
+                ),
+                addressee_id=self.addressee_id if host_context is None else host_context.addressee_id,
+                responding=self.responding if host_context is None else host_context.responding,
+                speech_active=bool(self.gt_speakers),
                 offscreen_request=self.offscreen_request,
-                explicit_target=self.explicit_target,
+                explicit_target=self.explicit_target if host_context is None else None,
+                group_addressed=host_context is not None and host_context.group_addressed,
+                allow_glance=host_context is None or host_context.allow_glance,
+                topic_boundary=host_context is not None and host_context.topic_boundary,
             ).snapshot(),
         )
         self.frames.append(frame)

@@ -129,6 +129,9 @@ class SocialAttentionPolicy:
         offscreen_request: bool = False,
         explicit_target: int | None = None,
         motion_busy: bool = False,
+        group_addressed: bool = False,
+        allow_glance: bool = True,
+        topic_boundary: bool = False,
         verified_people: Mapping[int, int] | None = None,
         world_bearings: Mapping[int, float] | None = None,
     ) -> SocialAttentionDecision:
@@ -232,6 +235,7 @@ class SocialAttentionPolicy:
 
         glance_allowed = (
             cfg.glances
+            and allow_glance
             and group
             and self._primary in stable
             and explicit is None
@@ -254,7 +258,7 @@ class SocialAttentionPolicy:
                 for key in stable - {self._primary}
                 if self._people[key].glanced is None and now - self._people[key].first_seen <= cfg.arrival + cfg.dwell
             ]
-            candidates = arrivals or (sorted(engaged - {self._primary}) if turn_ended else [])
+            candidates = arrivals or (sorted(engaged - {self._primary}) if turn_ended or topic_boundary else [])
             primary_bearing = world_bearings.get(self._primary) if self._primary is not None else None
             candidates = [
                 key
@@ -265,12 +269,18 @@ class SocialAttentionPolicy:
             ]
             if candidates:
                 self._glance = min(candidates, key=lambda key: (self._people[key].first_seen, key))
-                self._glance_reason = "stable_arrival" if arrivals else "side_participant_at_turn_end"
+                self._glance_reason = (
+                    "stable_arrival" if arrivals
+                    else "engaged_participant_at_topic_boundary" if topic_boundary
+                    else "side_participant_at_turn_end"
+                )
                 self._glance_until, self._last_glance = now + cfg.glance_duration, now
                 self._people[self._glance].glanced = now
         if self._glance is not None:
             mode = "acknowledge_arrival" if self._glance_reason == "stable_arrival" else "glance_side_participant"
             intent, reason = "glance", self._glance_reason
+        elif group and group_addressed and mode not in {"turn_transition", "temporary_face_loss", "uncertain"}:
+            mode, intent, reason = "group_speaking", "attend_group", "group_address"
         elif group and self._primary is None and mode == "group_idle":
             intent = "attend_group"
         rows = tuple(

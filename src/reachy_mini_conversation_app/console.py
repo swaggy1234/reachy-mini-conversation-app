@@ -40,6 +40,7 @@ from reachy_mini_conversation_app.config import (
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
 from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
+from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 from reachy_mini_conversation_app.tools.core_tools import initialize_tools
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
 from reachy_mini_conversation_app.personality_routes import (
@@ -594,6 +595,22 @@ class LocalStream:
             rpc.broadcast_threadsafe("conversation.turn", {"state": "listening", "reason": "interrupted"})
             return {"ok": True}
 
+        @rpc.method("parcs.control")  # type: ignore[untyped-decorator]
+        async def _rpc_parcs_control(params: dict[str, object]) -> dict[str, object]:
+            handler = self.handler
+            host = getattr(getattr(handler, "deps", None), "parcs_host", None)
+            if not isinstance(host, InteractionOrchestrator) or not handler._is_connected():
+                raise JsonRpcError("PARCS Host is inactive", reason="not_running")
+            action = str(params.get("action") or "")
+            if not host.control(action, time.monotonic()):
+                raise JsonRpcError("Unsupported PARCS Host transition", reason="invalid_action", code=-32602)
+            self.clear_audio_queue()
+            await handler.stop_parcs_response()
+            await handler._refresh_people_instructions()
+            if action in {"short", "standard", "detailed", "resume", "close"}:
+                await handler.say(f"[Operator request] PARCS visit action: {action}.")
+            return host.snapshot()
+
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
@@ -856,6 +873,8 @@ class LocalStream:
         daemon to drop audio already queued for the speaker). Falls back to the
         deprecated ``clear_output_buffer()`` only for older SDKs.
         """
+        if isinstance(getattr(getattr(self.handler, "deps", None), "parcs_host", None), InteractionOrchestrator):
+            self.handler.interrupt_parcs_playback()
         logger.info("User intervention: flushing player queue")
         audio = getattr(self._robot.media, "audio", None)
         if audio is not None:
@@ -954,8 +973,12 @@ class LocalStream:
             except asyncio.TimeoutError:
                 continue
 
+            host = getattr(getattr(handler, "deps", None), "parcs_host", None)
             if isinstance(handler_output, AdditionalOutputs):
                 for msg in handler_output.args:
+                    if isinstance(host, InteractionOrchestrator) and msg.get("parcs_audio_boundary"):
+                        host.audio_boundary(time.monotonic())
+                        continue
                     content = msg.get("content", "")
                     if isinstance(content, str):
                         logger.info(
@@ -986,6 +1009,8 @@ class LocalStream:
                 # no_media / browser-only video: no WebRTC speaker path
                 if getattr(self._robot.media, "audio", None) is not None:
                     self._robot.media.push_audio_sample(audio_frame)
+                    if isinstance(host, InteractionOrchestrator):
+                        host.audio_submitted(time.monotonic())
                     self._emit_level("assistant", audio_frame)
 
             else:

@@ -76,6 +76,7 @@ from reachy_mini_conversation_app.active_speaker_doa import (
     DoAHintPoller,
 )
 from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
+from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, host_enabled
 from reachy_mini_conversation_app.multiparty_attention import (
     AttentionDryRunLog,
     MultipartyAttentionPolicy,
@@ -281,6 +282,7 @@ class PeopleGaze:
         self._bearings_at = 0.0
         self._attention = GroupAttention()
         self._multiparty = MultipartyAttentionPolicy()
+        self.parcs_host: InteractionOrchestrator | None = None
         self._social_attention = (
             SocialAttentionPolicy(
                 SocialConfig(
@@ -289,7 +291,7 @@ class PeopleGaze:
                     backchannels=os.getenv("REACHY_MINI_SOCIAL_BACKCHANNELS") == "1",
                 )
             )
-            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1"
+            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1" or host_enabled()
             else None
         )
         self._social_offscreen_until = 0.0
@@ -2350,15 +2352,27 @@ class PeopleGaze:
             social_policy = self._social_attention
             social = None
             if social_policy is not None:
+                host_context = (
+                    self.parcs_host.attention(evidence, now=now, speech_active=evidence_packet.speech_active)
+                    if self.parcs_host is not None else None
+                )
                 social = social_policy.advance(
                     now=now,
                     people=mp_people,
                     speaker=evidence,
-                    conversation_state=raw_state,
-                    addressee_id=getattr(attention_hud, "addressee_id", None),
-                    responding=self._responding,
+                    conversation_state=(
+                        raw_state if host_context is None else "SPEAKING" if host_context.responding else "LISTENING"
+                    ),
+                    addressee_id=(
+                        getattr(attention_hud, "addressee_id", None)
+                        if host_context is None else host_context.addressee_id
+                    ),
+                    responding=self._responding if host_context is None else host_context.responding,
+                    group_addressed=host_context is not None and host_context.group_addressed,
+                    allow_glance=host_context is None or host_context.allow_glance,
+                    topic_boundary=host_context is not None and host_context.topic_boundary,
                     speech_active=evidence_packet.speech_active,
-                    explicit_target=addressee_track,
+                    explicit_target=addressee_track if host_context is None else None,
                     offscreen_request=now < self._social_offscreen_until,
                     verified_people={track.id: track.identity_id for track in visible if track.identity_id is not None},
                     world_bearings=dict(self._bearings) if now - self._bearings_at <= 0.6 else None,

@@ -1,0 +1,82 @@
+[
+  {
+    "id": "overview",
+    "title": "People and Robot Collaborative Systems Lab",
+    "url": "https://parcslab.fyi/",
+    "topic": "overview",
+    "terms": "mission introduction overview what lab PARCS Northeastern",
+    "text": "PARCS Lab at Northeastern University investigates how robots and intelligent systems can collaborate to provide useful real-world services. Its methods include design research, studies of human behavior, and technical development."
+  },
+  {
+    "id": "handoffs",
+    "title": "Sequential Human Interaction with Multiple-Robots",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "multi-robot",
+    "terms": "multi robot multiple robots relay coordination task handoff transition second robot",
+    "text": "The lab studies interactions that move from one robot to another. Its work includes classifying interaction patterns, designing robot-to-robot communication and strategies for joining an existing interaction, and field deployment."
+  },
+  {
+    "id": "collaboration",
+    "title": "Algorithms and Systems in Multi-Robot Human-Robot Interaction",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "multi-robot",
+    "terms": "multi robot multiple robots algorithms reinforcement learning constraints collaboration",
+    "text": "The lab explores incorporating human instructions and constraints into multi-agent reinforcement learning. It also collaborates with RIVeR lab on methods for a second robot to join an assistive arm during a task that requires two hands."
+  },
+  {
+    "id": "join",
+    "title": "JOIN paper",
+    "url": "https://arxiv.org/abs/2606.11151",
+    "topic": "multi-robot",
+    "terms": "JOIN paper ISRR bimanual bi manual assistive manipulation arm grasp arms second robot",
+    "text": "JOIN studies how a second robot can join an assistive arm for bimanual manipulation. The paper describes a method grounded in the first robot's existing grasp."
+  },
+  {
+    "id": "home",
+    "title": "At-Home Technologies for Aging in Place",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "aging-in-place",
+    "terms": "home older adults elderly seniors aging privacy sensors display AI CARING",
+    "text": "With AI-CARING collaborators, PARCS is developing an always-on home display that supports older adults. Privacy-preserving sensors provide information about the home state. The lab describes long-term evaluation as ongoing."
+  },
+  {
+    "id": "deployment",
+    "title": "Tools for real-world HRI research",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "deployment",
+    "terms": "public field deployment checklist safety real world evaluation",
+    "text": "The lab helped develop an expert-informed public deployment checklist to identify issues researchers may encounter when evaluating robots around people in real settings."
+  },
+  {
+    "id": "team",
+    "title": "PARCS Lab team",
+    "url": "https://parcslab.fyi/team/",
+    "topic": "team",
+    "terms": "team lead professor faculty principal investigator PI Zhi Tan director leads",
+    "text": "The lab's team page lists Zhi Tan as principal investigator and includes doctoral, master's, and undergraduate researchers and alumni."
+  },
+  {
+    "id": "news",
+    "title": "PARCS Lab news, August 2026",
+    "url": "https://parcslab.fyi/news/",
+    "topic": "news",
+    "terms": "news announcement 2026 NSF REU undergraduate summer site AI robotics at home",
+    "text": "In August 2026, the lab announced an NSF award for a three-year AI & Robotics at Home REU site at Northeastern. The announcement identifies Ariel Hamlin as co-principal investigator. The announcement does not give application deadlines."
+  },
+  {
+    "id": "reminders",
+    "title": "Authoring Personalized Context-Aware Smart Home Reminders",
+    "url": "https://arxiv.org/abs/2605.23085",
+    "topic": "aging-in-place",
+    "terms": "reminders stove everyday language smart home natural language time activity sensors",
+    "text": "This preprint studies how people can specify smart-home reminders in everyday language. Its system turns spoken or written requests into rules built from time, activities, sensors, and home state."
+  },
+  {
+    "id": "mavic",
+    "title": "Robust Instruction Compliance in Cooperative Multi-Agent Reinforcement Learning",
+    "url": "https://arxiv.org/abs/2605.12655",
+    "topic": "multi-robot",
+    "terms": "MAVIC instruction compliance reinforcement learning cooperative multi agent policy interruption",
+    "text": "The authors propose MAVIC, a learning method designed to help cooperating agents respond to changing instructions while preserving performance on their original task. The evidence is from cooperative multi-agent environments."
+  }
+]
