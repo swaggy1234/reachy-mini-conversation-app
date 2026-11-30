@@ -75,7 +75,12 @@ from reachy_mini_conversation_app.active_speaker_doa import (
     ActiveSpeakerFuser,
     DoAHintPoller,
 )
-from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
+from reachy_mini_conversation_app.attention.group_gaze import GlanceLease, group_gaze_enabled, select_group_gaze
+from reachy_mini_conversation_app.attention.social_attention import (
+    SocialAttentionDecision,
+    SocialConfig,
+    SocialAttentionPolicy,
+)
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, host_enabled
 from reachy_mini_conversation_app.multiparty_attention import (
     AttentionDryRunLog,
@@ -202,12 +207,20 @@ class _TrackingSink(Protocol):
     def request_face_search(self) -> None:
         """Request one scan without moving from the perception thread."""
 
+    def group_gaze_motion_busy(self) -> bool:
+        """Report a higher-priority gesture."""
+
+    def cancel_group_glance(self) -> None:
+        """Cancel a temporary group gaze target."""
+
     def update_tracking_faces(
         self,
         faces: list[tuple[int, float, float]],
         timestamp: float,
         captured_head: NDArray[np.float64] | None = None,
         preferred_person: int | None = None,
+        *,
+        group_glance: GlanceLease | None = None,
     ) -> None:
         """Accept stable person ids and image centers from the detector thread."""
 
@@ -283,6 +296,7 @@ class PeopleGaze:
         self._attention = GroupAttention()
         self._multiparty = MultipartyAttentionPolicy()
         self.parcs_host: InteractionOrchestrator | None = None
+        self._group_gaze_enabled = group_gaze_enabled()
         self._social_attention = (
             SocialAttentionPolicy(
                 SocialConfig(
@@ -291,7 +305,7 @@ class PeopleGaze:
                     backchannels=os.getenv("REACHY_MINI_SOCIAL_BACKCHANNELS") == "1",
                 )
             )
-            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1" or host_enabled()
+            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1" or host_enabled() or self._group_gaze_enabled
             else None
         )
         self._social_offscreen_until = 0.0
@@ -1009,6 +1023,7 @@ class PeopleGaze:
         mm = self._movement_manager
         actions: list[str] = []
         self._voice_orient_single_shot_done = True
+        self.cancel_group_glance()
         if mm is None:
             return {"ok": False, "actions": actions, "error": "no_movement_manager"}
         try:
@@ -1438,8 +1453,14 @@ class PeopleGaze:
         except Exception:
             pass
 
+    def cancel_group_glance(self) -> None:
+        """Cancel a temporary gaze without changing the dialogue state."""
+        if self._group_gaze_enabled and self._movement_manager is not None:
+            self._movement_manager.cancel_group_glance()
+
     def notify_response_interrupted(self) -> None:
         """User barge-in or response cancellation while Reachy was speaking."""
+        self.cancel_group_glance()
         with self._lock:
             self._responding = False
         self._attention.on_response_cancelled()
@@ -2350,13 +2371,14 @@ class PeopleGaze:
                 frame_id=int(result.frame_id),
             )
             social_policy = self._social_attention
-            social = None
+            social_decision: SocialAttentionDecision | None = None
+            host_context = None
             if social_policy is not None:
                 host_context = (
                     self.parcs_host.attention(evidence, now=now, speech_active=evidence_packet.speech_active)
                     if self.parcs_host is not None else None
                 )
-                social = social_policy.advance(
+                social_decision = social_policy.advance(
                     now=now,
                     people=mp_people,
                     speaker=evidence,
@@ -2369,6 +2391,11 @@ class PeopleGaze:
                     ),
                     responding=self._responding if host_context is None else host_context.responding,
                     group_addressed=host_context is not None and host_context.group_addressed,
+                    motion_busy=(
+                        self._group_gaze_enabled
+                        and self._movement_manager is not None
+                        and self._movement_manager.group_gaze_motion_busy()
+                    ),
                     allow_glance=host_context is None or host_context.allow_glance,
                     topic_boundary=host_context is not None and host_context.topic_boundary,
                     speech_active=evidence_packet.speech_active,
@@ -2376,9 +2403,9 @@ class PeopleGaze:
                     offscreen_request=now < self._social_offscreen_until,
                     verified_people={track.id: track.identity_id for track in visible if track.identity_id is not None},
                     world_bearings=dict(self._bearings) if now - self._bearings_at <= 0.6 else None,
-                ).snapshot()
+                )
             self._last_multiparty = {
-                "social": social,
+                "social": None if social_decision is None else social_decision.snapshot(),
                 "enabled": use_multiparty,
                 "applied": False,
                 "dry_run": True,
@@ -2415,11 +2442,11 @@ class PeopleGaze:
                 "events": self._multiparty_dryrun.recent(25),
                 "metrics": self._multiparty_dryrun.metrics_snapshot(),
             }
-            if use_multiparty and mp.gaze_track_id is not None:
+            if use_multiparty and not self._group_gaze_enabled and mp.gaze_track_id is not None:
                 preferred = mp.gaze_track_id
                 self._last_multiparty["applied"] = True
                 self._last_multiparty["dry_run"] = False
-            elif use_multiparty and mp.gaze_track_id is None and len(visible) == 0:
+            elif use_multiparty and not self._group_gaze_enabled and mp.gaze_track_id is None and len(visible) == 0:
                 preferred = None
                 self._last_multiparty["applied"] = True
                 self._last_multiparty["dry_run"] = False
@@ -2435,7 +2462,7 @@ class PeopleGaze:
         # Stale boxes make the head thrash — skip motor updates, keep last good aim.
         detections_are_stale = (time.monotonic() - float(result.captured_at)) > _STALE_DETECT_SECONDS
 
-        if self._movement_manager is not None and not skip_motor and not detections_are_stale:
+        if self._movement_manager is not None and (not skip_motor or self._group_gaze_enabled) and not detections_are_stale:
             height, width = frame.shape[:2]
             min_area = float(width * height) * _MIN_FACE_AREA_FRAC
             # Clipped YOLO boxes (y≈0 / x≈0) still publish aims. When a face is
@@ -2469,11 +2496,34 @@ class PeopleGaze:
                     t for t in ranked if t.id != preferred
                 ]
             faces = [pt for track in ranked if (pt := _aim_point(track)) is not None]
-            if faces:
+            # Coasting tracks remain visible in the UI, but their pixels belong to an older pose.
+            fresh_face_ids = {track.id for track in visible if track.last_seen >= now}
+            group = select_group_gaze(
+                social_decision,
+                visible_ids,
+                {face[0] for face in faces} & fresh_face_ids,
+                now=time.monotonic(),
+                enabled=self._group_gaze_enabled,
+                allow_glance=host_context is None or host_context.allow_glance,
+                audible_boundary_confirmed=False,
+            )
+            if group.owns_gaze:
+                self._last_multiparty["social_actuation"] = {"target": group.target, "reason": group.reason}
+                self._last_multiparty["actual_gaze_track_id"] = group.target
+                faces = [face for face in faces if face[0] == group.target]
+                preferred = group.target
+                if group.target is None:
+                    self._movement_manager.cancel_group_glance()
+            if faces and (not skip_motor or group.owns_gaze):
                 with self._tracking_publish_lock:
-                    self._movement_manager.update_tracking_faces(
-                        faces, observed_at, result.head_pose, preferred_person=preferred
-                    )
+                    if group.glance is None:
+                        self._movement_manager.update_tracking_faces(
+                            faces, observed_at, result.head_pose, preferred_person=preferred
+                        )
+                    else:
+                        self._movement_manager.update_tracking_faces(
+                            faces, observed_at, result.head_pose, preferred_person=preferred, group_glance=group.glance
+                        )
                 self._metrics.tracking_publishes += 1
         with self._overlay_lock:
             self._overlay = OverlayDetections(
@@ -4171,7 +4221,8 @@ function drawOverlay(data) {{
   const mp = data.multiparty || {{}};
   const social = mp.social;
   document.getElementById("socialAttention").textContent = social ? [
-    social.mode + " · " + social.intent + " · " + social.motor_status,
+    social.mode + " · " + social.intent + " · " +
+      (mp.social_actuation ? "adapter: " + mp.social_actuation.reason : social.motor_status),
     "Primary " + (social.primary ?? "—") + " · glance " + (social.glance ?? "—"),
     social.reason + " · dwell " + social.remaining_dwell.toFixed(1) + "s",
     ...social.people.map(p => "#" + p.track_id + " " + p.role + " · " + p.evidence),

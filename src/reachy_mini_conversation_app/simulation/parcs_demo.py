@@ -50,6 +50,8 @@ def run_demo() -> list[dict[str, object]]:
         SimEvent(4.9, "speak", {"ids": [], "mode": "none"}),
         SimEvent(8.5, "speak", {"ids": [2], "mode": "voice"}),
         SimEvent(9.9, "speak", {"ids": [], "mode": "none"}),
+        SimEvent(10.6, "hide", {"id": 2}),
+        SimEvent(10.9, "show", {"id": 2}),
         SimEvent(11.0, "enter", {"id": 4, "x": 1130}),
         SimEvent(11.5, "leave", {"id": 4}),
         SimEvent(13.5, "speak", {"ids": [3], "mode": "voice"}),
@@ -88,6 +90,8 @@ def run_demo() -> list[dict[str, object]]:
         gaze = {
             key: frame.social[key] for key in ("mode", "intent", "primary", "glance", "reason", "movement_eligible")
         }
+        gaze["adapter_target"] = frame.group_selection["target"]
+        gaze["adapter_reason"] = frame.group_selection["reason"]
         signature = tuple(gaze.values())
         if events or signature != previous_gaze or now in {11.0, 11.5}:
             timeline.append(

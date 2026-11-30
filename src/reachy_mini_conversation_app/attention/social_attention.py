@@ -71,6 +71,8 @@ class SocialAttentionDecision:
     backchannel: str | None = None
     movement_eligible: bool = False
     motor_status: str = "dry-run"
+    glance_started: float | None = None
+    glance_expires: float | None = None
 
     def snapshot(self) -> dict[str, object]:
         """Serialize the proposal for diagnostics."""
@@ -270,8 +272,10 @@ class SocialAttentionPolicy:
             if candidates:
                 self._glance = min(candidates, key=lambda key: (self._people[key].first_seen, key))
                 self._glance_reason = (
-                    "stable_arrival" if arrivals
-                    else "engaged_participant_at_topic_boundary" if topic_boundary
+                    "stable_arrival"
+                    if arrivals
+                    else "engaged_participant_at_topic_boundary"
+                    if topic_boundary
                     else "side_participant_at_turn_end"
                 )
                 self._glance_until, self._last_glance = now + cfg.glance_duration, now
@@ -318,7 +322,17 @@ class SocialAttentionPolicy:
             and mode not in {"turn_transition", "offscreen_voice_request"},
         )
         decision = SocialAttentionDecision(
-            now, mode, self._primary, self._glance, intent, reason, remaining, rows, nod
+            now,
+            mode,
+            self._primary,
+            self._glance,
+            intent,
+            reason,
+            remaining,
+            rows,
+            nod,
+            glance_started=self._last_glance if self._glance is not None else None,
+            glance_expires=self._glance_until if self._glance is not None else None,
         )
         signature = (decision.primary, decision.glance, decision.intent, decision.reason)
         if self.last is None or signature != (self.last.primary, self.last.glance, self.last.intent, self.last.reason):

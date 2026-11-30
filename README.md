@@ -514,7 +514,7 @@ Enable the diagnostics on a future local startup with
 setting already selects behavior inside GroupAttention. The two shadow-only options,
 `REACHY_MINI_SOCIAL_GLANCES=1` and `REACHY_MINI_SOCIAL_BACKCHANNELS=1`, expose additional
 proposals. Their defaults are off. The offline simulator enables both to exercise the full
-proposal repertoire. Social decisions have no motor consumer.
+proposal repertoire. The separate, default-off group gaze adapter is described below.
 
 ### Research and tuning
 
@@ -612,7 +612,7 @@ The replay runs the existing crowd simulator without serving a port. It includes
 three supported questioners, an interruption, a passerby, a question without
 source evidence, resumption, a topic-boundary glance and operator stop. The JSON
 records spoken fixtures, cited passages, simulated player events, host state and
-shadow gaze decisions on one clock.
+shadow gaze decisions and offline adapter selections on one clock.
 
 ### Before live activation
 
@@ -623,5 +623,46 @@ path provides no confirmation of when sound leaves the speaker, so physical
 playback completion needs instrumentation and supervised validation before gaze
 is synchronized to audible segment boundaries. Test interruption, retrieval
 quality, real speaker attribution, operator stop and false-positive tool calls
-in an approved shadow session. Physical group gaze remains a separate future
-motion-owner integration and approval.
+in an approved shadow session. Physical group gaze requires a separate approval.
+
+## Group gaze adapter and hardware validation
+
+`REACHY_MINI_SOCIAL_ATTENTION_MOTORS=0` is the default. The opt-in adapter
+uses the same calibrated tracking publication as single-person gaze. With
+group authority, it offers MovementManager one fresh face aim. GroupAttention
+and the older multiparty preference cannot also choose a target for that
+publication. A true singleton returns to the original face-centering path.
+A temporarily lost primary suppresses other face aims while the existing
+controller settles. The adapter accepts neither offscreen turns nor nods.
+
+An eligible glance keeps the primary in social state and carries a deadline
+to MovementManager. Gestures have priority, the existing STOP MOTION and
+barge-in paths invalidate leases, and expired leases stay expired even if
+the camera stalls. A glance uses the same head axes and limits and does not
+request body assistance. The next fresh observation restores the primary.
+The 10-person case is verified with synthetic tracks. Physical detection and
+tracking quality at that crowd size depend on framing, lighting and occlusion.
+
+PARCS supplies group or intended-addressee context while audio is being
+submitted through the real player. Topic-boundary glances require confirmed
+audible completion for physical selection. The simulator provides a simulated
+completion signal. Until the live speaker exposes equivalent feedback, those
+glances remain shadow-only. Other eligible glances additionally require
+`REACHY_MINI_SOCIAL_GLANCES=1`.
+
+After explicit approval, use a supervised session in this order. Start with
+glances and offscreen voice turns off, keep the STOP MOTION control in reach,
+and review the timeline after each stage.
+
+1. **One person.** Compare startup, ordinary centering, and brief face loss
+   to the default-off baseline before introducing anyone else.
+2. **Two people.** Establish one partner and check that a silent second face,
+   ambient audio and brief occlusion leave the primary stable.
+3. **Speaker handoff.** Take turns and verify that sustained evidence causes
+   one smooth switch. Include an ambiguous or overlapping turn and verify hold.
+4. **Three-person presentation.** Verify group hold and response addressees.
+   Test a controlled temporary acknowledgement only after its gate has been
+   separately approved and the audible boundary has been instrumented.
+5. **Full PARCS visit.** Include follow-up, passerby, unknown question,
+   interruption, return to group and operator stop. Compare actual behavior
+   against the annotated speech and gaze events before extending to larger groups.

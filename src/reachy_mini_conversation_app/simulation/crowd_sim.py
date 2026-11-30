@@ -23,6 +23,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
 from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
 from reachy_mini_conversation_app.attention.speaker_evidence_adapter import SpeakerEvidenceAdapter
 from reachy_mini_conversation_app.multiparty_attention import (
@@ -122,6 +123,7 @@ class SimFrame:
     silence: bool
     notes: str = ""
     social: dict[str, object] = field(default_factory=dict)
+    group_selection: dict[str, object] = field(default_factory=dict)
 
 
 class IsolatedAttentionAdapter:
@@ -185,16 +187,16 @@ def _layout(n: int, width: float = 1280.0) -> list[tuple[float, float]]:
 
 
 def build_people(n: int, *, named: bool = False) -> list[SimPerson]:
-    labels = ["A", "B", "C", "D", "E", "F"]
     positions = _layout(n)
     people: list[SimPerson] = []
     for i, (x, y) in enumerate(positions):
         tid = i + 1
-        name = f"Person{labels[i]}" if named else None
+        label = chr(ord("A") + i) if i < 26 else str(tid)
+        name = f"Person{label}" if named else None
         people.append(
             SimPerson(
                 track_id=tid,
-                label=labels[i],
+                label=label,
                 x=x,
                 y=y,
                 identity_name=name,
@@ -737,6 +739,29 @@ class CrowdSimulator:
                     "is_addressee": p.track_id == self.addressee_id,
                 }
             )
+        social = self.adapter.social.advance(
+            now=self.t,
+            people=visible_people,
+            speaker=evidence,
+            conversation_state=(
+                self.conversation_state if host_context is None
+                else "SPEAKING" if host_context.responding else "LISTENING"
+            ),
+            addressee_id=self.addressee_id if host_context is None else host_context.addressee_id,
+            responding=self.responding if host_context is None else host_context.responding,
+            speech_active=bool(self.gt_speakers),
+            offscreen_request=self.offscreen_request,
+            explicit_target=self.explicit_target if host_context is None else None,
+            group_addressed=host_context is not None and host_context.group_addressed,
+            allow_glance=host_context is None or host_context.allow_glance,
+            topic_boundary=host_context is not None and host_context.topic_boundary,
+        )
+        ids = {person.track_id for person in visible_people}
+        group = select_group_gaze(
+            social, ids, ids, now=self.t, enabled=True,
+            allow_glance=host_context is None or host_context.allow_glance,
+            audible_boundary_confirmed=True,
+        )
         frame = SimFrame(
             t=round(self.t, 3),
             step=self.step_i,
@@ -761,21 +786,8 @@ class CrowdSimulator:
             unknown_speaker_hold=unknown_hold,
             silence=silence,
             notes=f"noise_seed={self.noise.seed}",
-            social=self.adapter.social.advance(
-                now=self.t, people=visible_people, speaker=evidence,
-                conversation_state=(
-                    self.conversation_state if host_context is None
-                    else "SPEAKING" if host_context.responding else "LISTENING"
-                ),
-                addressee_id=self.addressee_id if host_context is None else host_context.addressee_id,
-                responding=self.responding if host_context is None else host_context.responding,
-                speech_active=bool(self.gt_speakers),
-                offscreen_request=self.offscreen_request,
-                explicit_target=self.explicit_target if host_context is None else None,
-                group_addressed=host_context is not None and host_context.group_addressed,
-                allow_glance=host_context is None or host_context.allow_glance,
-                topic_boundary=host_context is not None and host_context.topic_boundary,
-            ).snapshot(),
+            social=social.snapshot(),
+            group_selection={"target": group.target, "reason": group.reason, "owns_gaze": group.owns_gaze},
         )
         self.frames.append(frame)
         self._prev_proposed = decision.gaze_track_id

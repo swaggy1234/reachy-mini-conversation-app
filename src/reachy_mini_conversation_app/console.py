@@ -873,8 +873,11 @@ class LocalStream:
         daemon to drop audio already queued for the speaker). Falls back to the
         deprecated ``clear_output_buffer()`` only for older SDKs.
         """
-        if isinstance(getattr(getattr(self.handler, "deps", None), "parcs_host", None), InteractionOrchestrator):
+        deps = getattr(self.handler, "deps", None)
+        if isinstance(getattr(deps, "parcs_host", None), InteractionOrchestrator):
             self.handler.interrupt_parcs_playback()
+            if deps.people is not None:
+                deps.people.cancel_group_glance()
         logger.info("User intervention: flushing player queue")
         audio = getattr(self._robot.media, "audio", None)
         if audio is not None:

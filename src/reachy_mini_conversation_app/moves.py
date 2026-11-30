@@ -40,6 +40,7 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import linear_pose_interpolation
+from reachy_mini_conversation_app.attention.group_gaze import GlanceLease
 from reachy_mini_conversation_app.head_control import TrackingAxis, TrackingSettings
 
 
@@ -201,6 +202,8 @@ class MovementManager:
         self._tracking_seen = 0.0
         self._tracking_generation = 0
         self._tracking_active = False
+        self._group_glance: GlanceLease | None = None
+        self._group_glance_cancelled_at = float("-inf")
         self._tracking_applied_person: int | None = None
         self._gaze_mode = "holding"
         self._settle_until = 0.0
@@ -402,6 +405,7 @@ class MovementManager:
             self._voice_orient_deadline = now + hold
             self._voice_orient_turn_active = True
             self._tracking_observation = (pid, yaw_c, pitch_c, now)
+            self._group_glance = None
         self.state.update_activity()
         result["published"] = True
         result["decision"] = "published_step"
@@ -429,12 +433,27 @@ class MovementManager:
             if self._tracking_person == self._voice_orient_person_id:
                 self._tracking_person = None
 
+    def group_gaze_motion_busy(self) -> bool:
+        """Report higher-priority gesture ownership without touching the robot."""
+        move = self.state.current_move
+        return move is not None and not isinstance(move, BreathingMove)
+
+    def cancel_group_glance(self) -> None:
+        """Invalidate an active glance and reject any late aim from that glance."""
+        with self._status_lock:
+            self._group_glance_cancelled_at = time.monotonic()
+            if self._group_glance is not None:
+                self._group_glance = None
+                self._tracking_observation = None
+
     def update_tracking_faces(
         self,
         faces: list[tuple[int, float, float]],
         timestamp: float,
         captured_head: NDArray[np.float64] | None = None,
         preferred_person: int | None = None,
+        *,
+        group_glance: GlanceLease | None = None,
     ) -> None:
         """Publish a calibrated aim from the detector thread without commanding motion."""
         with self._status_lock:
@@ -473,7 +492,14 @@ class MovementManager:
         published = time.monotonic()
         fresh_at = published if 0 <= published - timestamp < 5 else timestamp
         with self._status_lock:
+            if group_glance is not None and (
+                group_glance.started <= self._group_glance_cancelled_at
+                or published >= group_glance.expires
+                or self.group_gaze_motion_busy()
+            ):
+                return
             if self._head_tracking and self._tracking_generation == generation:
+                self._group_glance = group_glance
                 self._tracking_person = person
                 self._tracking_seen = timestamp
                 self._tracking_observation = (person, yaw, pitch, fresh_at)
@@ -569,6 +595,8 @@ class MovementManager:
             with self._status_lock:
                 self._head_tracking = enabled
                 self._tracking_generation += 1
+                self._group_glance = None
+                self._group_glance_cancelled_at = current_time
                 self._tracking_observation = None
                 self._tracking_person = None
                 self._clear_voice_orient_locked()
@@ -753,6 +781,7 @@ class MovementManager:
         self._tracking_tick = now
         with self._status_lock:
             observation = self._tracking_observation
+            group_glance = self._group_glance
             voice_deadline = self._voice_orient_deadline
             voice_pid = self._voice_orient_person_id
         voice_hold = (
@@ -773,6 +802,7 @@ class MovementManager:
             voice_hold = False
         fresh = (
             observation is not None
+            and (group_glance is None or now < group_glance.expires)
             and self._tracking_resume_after <= observation[3] <= now
             and (
                 now - observation[3] <= self.tracking_settings.stale_after
@@ -822,7 +852,7 @@ class MovementManager:
             # Head yaw is world-relative: rotating the base beneath it relieves
             # neck twist without rotating the camera away from the face.
             neck_yaw = yaw - self._tracking_body.position
-            if yaw_target is None:
+            if yaw_target is None or (fresh and group_glance is not None):
                 self._base_assisting = False
             elif abs(neck_yaw) >= math.radians(20):
                 self._base_assisting = True
