@@ -396,6 +396,12 @@ function renderMultiparty(mp) {
     + `reason=${mp.reason || ""} suppress=${mp.suppressed_reason || "none"}\\n`
     + `speaker_src=${src} verified=${!!mp.speaker_verified} speaker=${mp.speaker_track_id ?? "—"} addressee=${mp.addressee_track_id ?? "—"}\\n`
     + `switches=${metrics.proposed_switch_count ?? 0} avg_dwell=${metrics.avg_dwell_before_switch_s ?? "—"} latency_ms=${metrics.avg_observation_latency_ms ?? mp.observation_latency_ms ?? "—"}\\n`
+    + (mp.social ? (
+      `Research shadow: ${mp.social.mode} · ${mp.social.intent} · ${mp.social.motor_status}\\n`
+      + `primary=${mp.social.primary ?? "—"} glance=${mp.social.glance ?? "—"} `
+      + `dwell=${mp.social.remaining_dwell.toFixed(1)}s reason=${mp.social.reason}\\n`
+      + mp.social.people.map(p => `#${p.track_id} ${p.role} · ${p.evidence}`).join("\\n") + "\\n"
+    ) : "")
     + (rows || "no people")
     + (events ? ("\\n--- events ---\\n" + events) : "");
 }

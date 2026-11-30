@@ -202,8 +202,9 @@ function render(snap){
   document.getElementById('acc').textContent=m.correct_speaker_gaze_proportion==null?'—':m.correct_speaker_gaze_proportion;
   document.getElementById('lat').textContent=m.switch_latency_avg_s==null?'—':(m.switch_latency_avg_s+'s');
   document.getElementById('unk').textContent=m.unknown_hold_rate==null?'—':m.unknown_hold_rate;
-  const switches=(snap.timeline||[]).filter(e=>e.kind==='gaze_switch'||e.kind==='gaze_switch_suppressed'||e.kind==='speaker_turn').slice(-14).reverse();
+  const switches=(snap.timeline||[]).filter(e=>e.kind==='gaze_switch'||e.kind==='gaze_switch_suppressed'||e.kind==='speaker_turn'||e.kind==='social_attention').slice(-14).reverse();
   document.getElementById('log').textContent=switches.map(e=>{
+    if(e.kind==='social_attention') return `t=${e.t} SOCIAL ${e.mode} primary=${e.primary??'—'} glance=${e.glance??'—'} ${e.reason}`;
     if(e.kind==='speaker_turn') return `t=${e.t} SPEAK gt=[${(e.gt_speakers||[]).join(',')}] det=${e.detected??'—'} ver=${e.verified??'—'}`;
     if(e.kind==='gaze_switch_suppressed') return `t=${e.t} SUP ${e.reason||''}`;
     return `t=${e.t} SW ${e.from??'—'}→${e.to??'—'} dwell=${e.dwell_before_s??'—'} ${e.reason||''}`;

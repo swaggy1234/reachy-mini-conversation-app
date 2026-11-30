@@ -22,6 +22,7 @@ import random
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
 from reachy_mini_conversation_app.attention.speaker_evidence_adapter import SpeakerEvidenceAdapter
 from reachy_mini_conversation_app.multiparty_attention import (
     ConversationState,
@@ -119,6 +120,7 @@ class SimFrame:
     unknown_speaker_hold: bool
     silence: bool
     notes: str = ""
+    social: dict[str, object] = field(default_factory=dict)
 
 
 class IsolatedAttentionAdapter:
@@ -126,11 +128,13 @@ class IsolatedAttentionAdapter:
 
     def __init__(self, policy: MultipartyAttentionPolicy | None = None) -> None:
         self.policy = policy or MultipartyAttentionPolicy()
+        self.social = SocialAttentionPolicy(SocialConfig(glances=True, backchannels=True))
         self._gaze_since_t: float | None = None
         self._last_gaze: int | None = None
 
     def reset(self) -> None:
         self.policy = MultipartyAttentionPolicy()
+        self.social = SocialAttentionPolicy(self.social.config)
         self._gaze_since_t = None
         self._last_gaze = None
 
@@ -202,6 +206,36 @@ def build_people(n: int, *, named: bool = False) -> list[SimPerson]:
 def scenario_catalog() -> dict[str, list[SimEvent]]:
     """Deterministic scenario scripts (time in simulated seconds)."""
     return {
+        "social_single_to_group_reply": [
+            SimEvent(0.0, "spawn", {"n": 1}),
+            SimEvent(1.0, "speak", {"ids": [1], "mode": "voice"}),
+            SimEvent(4.0, "enter", {"id": 2, "x": 900}),
+            SimEvent(6.0, "speak", {"ids": [], "mode": "none"}),
+            SimEvent(6.0, "addressee", {"id": 1}),
+            SimEvent(6.0, "state", {"state": "SPEAKING"}),
+            SimEvent(7.0, "addressee", {"id": 2, "explicit": True}),
+            SimEvent(9.0, "end"),
+        ],
+        "social_arrival_and_occlusion": [
+            SimEvent(0.0, "spawn", {"n": 2}),
+            SimEvent(0.0, "state", {"state": "LISTENING"}),
+            SimEvent(0.4, "speak", {"ids": [1], "mode": "voice"}),
+            SimEvent(3.8, "enter", {"id": 3, "x": 850}),
+            SimEvent(4.0, "enter", {"id": 4, "x": 1100}),
+            SimEvent(4.5, "leave", {"id": 4}),
+            SimEvent(6.0, "hide", {"id": 1}),
+            SimEvent(6.5, "show", {"id": 1}),
+            SimEvent(9.0, "end"),
+        ],
+        "social_uncertain_and_offscreen": [
+            SimEvent(0.0, "spawn", {"n": 5}),
+            SimEvent(0.4, "speak", {"ids": [1], "mode": "voice"}),
+            SimEvent(4.0, "speak", {"ids": [2, 3], "mode": "doa_uncertain"}),
+            SimEvent(6.0, "speak", {"ids": [], "mode": "none"}),
+            SimEvent(6.1, "offscreen_request"),
+            SimEvent(7.1, "offscreen_request", {"active": False}),
+            SimEvent(8.0, "end"),
+        ],
         "n2_natural_alt": [
             SimEvent(0.0, "spawn", {"n": 2}),
             SimEvent(0.0, "state", {"state": "LISTENING"}),
@@ -375,6 +409,8 @@ class CrowdSimulator:
     conversation_state: ConversationState = "IDLE"
     addressee_id: int | None = None
     responding: bool = False
+    offscreen_request: bool = False
+    explicit_target: int | None = None
     audience: str = "speaker"
     frames: list[SimFrame] = field(default_factory=list)
     noise: PerceptionNoise = field(default_factory=PerceptionNoise)
@@ -409,6 +445,8 @@ class CrowdSimulator:
         self.conversation_state = "IDLE"
         self.addressee_id = None
         self.responding = False
+        self.offscreen_request = False
+        self.explicit_target = None
         self.audience = "speaker"
         self.frames = []
         self.noise = PerceptionNoise(seed=self.seed)
@@ -431,7 +469,9 @@ class CrowdSimulator:
     def _apply_event(self, ev: SimEvent) -> None:
         kind = ev.kind
         p = ev.payload
-        if kind == "noise":
+        if kind == "offscreen_request":
+            self.offscreen_request = bool(p.get("active", True))
+        elif kind == "noise":
             self.noise = PerceptionNoise(
                 seed=int(p.get("seed", self.seed)),
                 coord_noise_px=float(p.get("coord_noise_px", 0.0)),
@@ -448,6 +488,7 @@ class CrowdSimulator:
             self.conversation_state = p.get("state", "IDLE")  # type: ignore[assignment]
         elif kind == "addressee":
             self.addressee_id = int(p["id"]) if p.get("id") is not None else None
+            self.explicit_target = self.addressee_id if p.get("explicit") else None
         elif kind == "speak":
             ids = [int(i) for i in p.get("ids", [])]
             self.gt_speakers = set(ids)
@@ -714,6 +755,13 @@ class CrowdSimulator:
             unknown_speaker_hold=unknown_hold,
             silence=silence,
             notes=f"noise_seed={self.noise.seed}",
+            social=self.adapter.social.advance(
+                now=self.t, people=visible_people, speaker=evidence,
+                conversation_state=self.conversation_state, addressee_id=self.addressee_id,
+                responding=self.responding, speech_active=bool(self.gt_speakers),
+                offscreen_request=self.offscreen_request,
+                explicit_target=self.explicit_target,
+            ).snapshot(),
         )
         self.frames.append(frame)
         self._prev_proposed = decision.gaze_track_id
@@ -778,7 +826,12 @@ def build_timeline(frames: list[SimFrame]) -> list[dict[str, Any]]:
     prev_gt: tuple[int, ...] | None = None
     prev_gaze: int | None = None
     gaze_start = frames[0].t
+    previous_social: tuple[object, ...] | None = None
     for f in frames:
+        signature = tuple(f.social.get(key) for key in ("mode", "primary", "glance", "reason"))
+        if signature != previous_social and f.social:
+            events.append({"t": f.t, "kind": "social_attention", **f.social})
+            previous_social = signature
         gt = tuple(f.gt_speakers)
         if gt != prev_gt:
             events.append(

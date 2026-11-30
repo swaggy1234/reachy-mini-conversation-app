@@ -482,3 +482,77 @@ Apache 2.0
 This private repository includes `data/guest_profiles.sqlite3`, an explicitly requested snapshot of local face profiles, face vectors, saved facts, and conversation notes. It contains personal data and is retained in Git history. Runtime changes do not automatically update this snapshot.
 
 To restore it, stop the app, back up the destination database, and copy the snapshot to `guest_profiles.sqlite3` inside the app's instance directory. The current Mac launcher uses `cache/reachy-instance/`. Restart with that same instance directory. Model downloads and credentials are not part of this snapshot.
+
+## Research social attention (offline and shadow)
+
+```mermaid
+flowchart LR
+    P["Existing face tracker and identity"] --> E["Existing SpeakerEvidenceAdapter"]
+    A["Existing SharedDoAService and speech evidence"] --> E
+    A --> V["Existing DoAHistoryBuffer and VoiceAttentionBridge"]
+    E --> G["Existing GroupAttention and multiparty policy"]
+    G --> M["Existing MovementManager and head_control"]
+    V --> O["Existing independent voice-orient gate"]
+    O --> M
+    E --> S["New social attention policy and scheduler"]
+    V --> S
+    D["Existing dialogue state and explicit addressee"] --> G
+    D --> S
+    C["Existing isolated crowd simulator"] --> S
+    S --> U["Face Insight diagnostics and simulated timeline"]
+```
+
+`attention/social_attention.py` owns transient participant roles, dwell and speaker hysteresis,
+glance scheduling, and visual backchannel proposals. `people.py` passes the existing
+speaker adapter output, dialogue state and a short-lived copy of approved-to-propose
+offscreen voice events to this policy. The shadow receives the latest observation at
+most every 200 ms. It does not schedule catch-up ticks. The production gaze selection
+and the existing VoiceAttentionBridge motor gate continue through their existing paths.
+
+Enable the diagnostics on a future local startup with
+`REACHY_MINI_SOCIAL_ATTENTION_SHADOW=1`. The existing `REACHY_MINI_SOCIAL_ATTENTION`
+setting already selects behavior inside GroupAttention. The two shadow-only options,
+`REACHY_MINI_SOCIAL_GLANCES=1` and `REACHY_MINI_SOCIAL_BACKCHANNELS=1`, expose additional
+proposals. Their defaults are off. The offline simulator enables both to exercise the full
+proposal repertoire. Social decisions have no motor consumer.
+
+### Research and tuning
+
+- Oertel et al. motivate estimated speaker, attentive participant, side participant, and
+  bystander roles, temporal stability and context-dependent visual feedback. Their
+  experiment used human-marked feedback opportunities. Here, a quiet turn ending is
+  a conservative substitute for a nod proposal. Reachy has no precise eye-gaze
+  observations in this policy. [Oertel et al., especially §4.4 and §5.4](https://www.frontiersin.org/journals/robotics-and-ai/articles/10.3389/frobt.2021.555913/full)
+- Furhat separates the conversation partner from a momentary glance and supports
+  group attention and head-motion slack. Reachy preserves the partner across glances
+  and suppresses glance proposals when fresh bearings are within six degrees. Any
+  future physical deadband belongs in the existing motion arbitration path.
+  [Furhat users and attention](https://docs.furhat.io/skill-development/reference/users)
+- REP-155 motivates treating a face track, persistent identity and voice evidence as
+  separate records. This policy keys on transient tracks. Speaker and role inference
+  use temporal speech support or explicit address. A visible face can remain a
+  bystander. [REP-155](https://reps.openrobotics.org/rep-0155/)
+
+The timings in `SocialConfig` are engineering starting points. Three seconds of primary
+dwell and 0.6 seconds of continuous speaker support suppress short competing claims.
+An arrival needs 0.8 seconds of visibility, can receive one 0.6-second glance, and shares a
+four-second glance cooldown. The one-second loss grace matches the existing face coast.
+Participation history expires after 45 seconds. DoA alone cannot assert a speaker,
+and overlapping audio depends on upstream ambiguity reporting. Quiet unengaged groups
+receive a stable group-orientation proposal without a geometric target.
+
+### Validation before physical activation
+
+1. Replay the existing crowd simulator catalog and `social_arrival_and_occlusion`,
+   `social_uncertain_and_offscreen` and `social_single_to_group_reply` scenarios. Review social events alongside the
+   simulator's baseline gaze timeline.
+2. In a separately approved maintenance window, enable shadow diagnostics and record
+   scripted sessions with two, three and five people. Include long turns, overlapping
+   speech, bystanders, arrivals, brief occlusion and explicitly addressed replies.
+3. Compare primary target continuity, supported-switch latency, mistaken glances,
+   face-loss recovery, and missed acknowledgements against annotated observations.
+   Verify how often speech evidence is ambiguous before tuning dwell or persistence.
+4. Before any physical test, integrate a single motion-owner adapter, connect actual
+   completion and cancel signals, and validate angular deadband and existing emergency
+   stop behavior offline. Review separate approvals for social turns, glances, nods,
+   and offscreen orientation. Start with supervised single-axis trials.

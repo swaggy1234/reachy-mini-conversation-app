@@ -75,6 +75,7 @@ from reachy_mini_conversation_app.active_speaker_doa import (
     ActiveSpeakerFuser,
     DoAHintPoller,
 )
+from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
 from reachy_mini_conversation_app.multiparty_attention import (
     AttentionDryRunLog,
     MultipartyAttentionPolicy,
@@ -280,6 +281,18 @@ class PeopleGaze:
         self._bearings_at = 0.0
         self._attention = GroupAttention()
         self._multiparty = MultipartyAttentionPolicy()
+        self._social_attention = (
+            SocialAttentionPolicy(
+                SocialConfig(
+                    loss_grace=_COAST_MISS_SECONDS,
+                    glances=os.getenv("REACHY_MINI_SOCIAL_GLANCES") == "1",
+                    backchannels=os.getenv("REACHY_MINI_SOCIAL_BACKCHANNELS") == "1",
+                )
+            )
+            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1"
+            else None
+        )
+        self._social_offscreen_until = 0.0
         self._speaker_adapter = SpeakerEvidenceAdapter()
         from reachy_mini_conversation_app.attention.voice_attention import VoiceAttentionBridge
 
@@ -899,6 +912,8 @@ class PeopleGaze:
                 else f"{event.proposed_world_yaw_rad:.3f}",
                 "armed" if voice_orient_motors_enabled() else "off",
             )
+            if event.target_kind == "offscreen_voice" and event.doa_fresh_for_speech:
+                self._social_offscreen_until = time.monotonic() + 1.0
             self._maybe_apply_voice_orient(event, head_pose_4x4=head)
         except Exception:
             logger.debug("Voice attention observe skipped", exc_info=True)
@@ -2332,7 +2347,24 @@ class PeopleGaze:
                 observation_latency_ms=obs_latency_ms,
                 frame_id=int(result.frame_id),
             )
+            social_policy = self._social_attention
+            social = None
+            if social_policy is not None:
+                social = social_policy.advance(
+                    now=now,
+                    people=mp_people,
+                    speaker=evidence,
+                    conversation_state=raw_state,
+                    addressee_id=getattr(attention_hud, "addressee_id", None),
+                    responding=self._responding,
+                    speech_active=evidence_packet.speech_active,
+                    explicit_target=addressee_track,
+                    offscreen_request=now < self._social_offscreen_until,
+                    verified_people={track.id: track.identity_id for track in visible if track.identity_id is not None},
+                    world_bearings=dict(self._bearings) if now - self._bearings_at <= 0.6 else None,
+                ).snapshot()
             self._last_multiparty = {
+                "social": social,
                 "enabled": use_multiparty,
                 "applied": False,
                 "dry_run": True,
@@ -3733,6 +3765,7 @@ pollOverlay();
       <div class="stat"><span>ACTUAL / PROPOSED</span><b id="mpActual">— / —</b></div>
       <div class="stat"><span>Reason</span><b id="mpWhy">—</b></div>
       <div class="stat"><span>Speaker src</span><b id="mpSpkSrc">none</b></div>
+      <pre id="socialAttention" class="muted"></pre>
       <div id="mpPeople" class="muted">No multiparty rows yet</div>
       <div id="mpEvents" class="muted" style="max-height:120px;overflow:auto;font-size:11px;white-space:pre-wrap">No events yet</div>
       <p class="muted" style="font-size:11px">Export: <a href="/attention_dryrun.json" target="_blank">JSON</a> · <a href="/attention_dryrun.jsonl" target="_blank">JSONL</a></p>
@@ -4122,6 +4155,13 @@ function drawOverlay(data) {{
   }}
   const asd = data.asd || {{}};
   const mp = data.multiparty || {{}};
+  const social = mp.social;
+  document.getElementById("socialAttention").textContent = social ? [
+    social.mode + " · " + social.intent + " · " + social.motor_status,
+    "Primary " + (social.primary ?? "—") + " · glance " + (social.glance ?? "—"),
+    social.reason + " · dwell " + social.remaining_dwell.toFixed(1) + "s",
+    ...social.people.map(p => "#" + p.track_id + " " + p.role + " · " + p.evidence),
+  ].join("\\n") : "Research policy shadow is off";
   const names = (asd.active_names && asd.active_names.length)
     ? asd.active_names.join(", ")
     : "—";
@@ -4513,8 +4553,8 @@ document.getElementById("enroll").onclick = async () => {{
                     if path == "/mic_pcm":
                         # Independent of /vision_frame — never blocks CV.
                         from reachy_mini_conversation_app.audio.browser_robot_audio import (
-                            browser_robot_audio_enabled,
                             get_browser_audio_slot,
+                            browser_robot_audio_enabled,
                         )
 
                         if not browser_robot_audio_enabled():
