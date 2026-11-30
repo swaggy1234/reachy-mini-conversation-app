@@ -13,6 +13,7 @@ verified speaker identity.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -326,8 +327,13 @@ class SharedDoAService:
                 except (TypeError, ValueError):
                     angle_f = None
                     error = "doa_bad_angle"
+                if angle_f is None or not 0 <= angle_f <= math.pi + 1e-6 or isinstance(angle, bool):
+                    error = "doa_bad_angle"
+                if type(payload.get("speech_detected")) is not bool:
+                    error = "doa_bad_speech_flag"
                 if error is None:
-                    speech = bool(payload.get("speech_detected"))
+                    angle_f = min(math.pi, angle_f)
+                    speech = payload["speech_detected"]
                     # Daemon does not currently expose a source timestamp.
                     source_ts = payload.get("timestamp")
                     try:

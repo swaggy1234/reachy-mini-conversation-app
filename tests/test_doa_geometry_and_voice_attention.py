@@ -109,7 +109,7 @@ def test_voice_attention_offscreen_dry_run(monkeypatch: pytest.MonkeyPatch) -> N
     )
     assert event is not None
     assert event.target_kind == "offscreen_voice"
-    assert event.doa_fresh_for_speech is True
+    assert event.doa_fresh_for_speech is False  # no VAD interval in this diagnostic-only fixture
     assert event.doa_bin == "LEFT"
     assert event.proposed_world_yaw_rad is not None
 

@@ -75,6 +75,8 @@ from reachy_mini_conversation_app.active_speaker_doa import (
     ActiveSpeakerFuser,
     DoAHintPoller,
 )
+from reachy_mini_conversation_app.attention.doa_history import get_doa_history
+from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
 from reachy_mini_conversation_app.attention.group_gaze import GlanceLease, group_gaze_enabled, select_group_gaze
 from reachy_mini_conversation_app.attention.social_attention import (
     SocialAttentionDecision,
@@ -313,6 +315,10 @@ class PeopleGaze:
         from reachy_mini_conversation_app.attention.voice_attention import VoiceAttentionBridge
 
         self._voice_attention = VoiceAttentionBridge()
+        self._doa_head_start: NDArray[np.float64] | None = None
+        self._doa_head_end: NDArray[np.float64] | None = None
+        self._doa_self_speech_until = 0.0
+        self._doa_shadow: dict[str, object] = {}
         # Supervised test: after one successful voice step, block further voice turns
         # until process restart (prevents automatic second attempts).
         self._voice_orient_single_shot_done = False
@@ -854,6 +860,12 @@ class PeopleGaze:
                 self._pending_audio = None
         logger.debug("Received transcript for local identity context")
 
+    def _doa_recent_frame_pose(self) -> NDArray[np.float64] | None:
+        frame = self._frame_slot.latest()
+        if frame is not None and 0 <= time.monotonic() - frame.captured_at <= 0.45:
+            return frame.head_pose
+        return None
+
     def _observe_voice_attention(self, text: str) -> None:
         """Wake-phrase × speech-interval DoA → attention event (motors gated)."""
         try:
@@ -862,6 +874,31 @@ class PeopleGaze:
                 voice_orient_motors_enabled,
             )
 
+            state = self._voice_attention.state
+            now = time.monotonic()
+            end = state.speech_end_mono
+            with self._lock:
+                bearings = dict(self._bearings) if end is not None and abs(self._bearings_at - end) <= 0.45 else {}
+                responding = self._responding
+                scene = (self._last_multiparty or {}).get("evidence_scene")
+            self_speech = responding or (
+                state.speech_start_mono is not None and state.speech_start_mono <= self._doa_self_speech_until
+            )
+            overlapping = scene in {"overlap", "overlapping_speech"}
+            self._doa_shadow = assess_interval(
+                get_doa_history(),
+                start=state.speech_start_mono,
+                end=end,
+                now=now,
+                head_at_start=self._doa_head_start,
+                head_at_end=self._doa_head_end,
+                bearings=bearings,
+                self_speech=self_speech,
+                overlapping=overlapping,
+            )
+            social = self._social_attention.last if self._social_attention is not None else None
+            self._doa_shadow["social_primary"] = None if social is None else social.primary
+            self._preview.set_doa_shadow(self._doa_shadow)
             # Always stash latest words for HUD; full attention only when flagged.
             try:
                 self._voice_attention.state.last_transcript = (text or "").strip() or None
@@ -882,27 +919,10 @@ class PeopleGaze:
                 for track in self.tracks()
                 if track.visible and time.monotonic() - track.last_seen < 0.5
             ]
-            head = None
-            if self._robot is not None:
-                try:
-                    pose = self._robot.get_current_head_pose()
-                    if pose is not None:
-                        head = np.asarray(pose, dtype=np.float64)
-                except Exception:
-                    head = None
-            # Prefer DoA-associated face when ASD overlay already fused one.
-            best = None
-            asd = getattr(self._preview, "_asd_overlay", {}) or {}
-            active = asd.get("active_ids") or []
-            if isinstance(active, list) and active:
-                try:
-                    cand = int(active[0])
-                    if cand in visible:
-                        best = cand
-                except (TypeError, ValueError):
-                    best = None
-            with self._lock:
-                responding = self._responding
+            # Only use a measured, stable interval pose for a world-relative voice proposal.
+            head = self._doa_head_end if "world_yaw_rad" in self._doa_shadow else None
+            candidate = self._doa_shadow.get("candidate_track_id")
+            best = candidate if isinstance(candidate, int) else None
             event = self._voice_attention.observe_transcript(
                 text,
                 doa_obs=doa_obs,
@@ -910,7 +930,7 @@ class PeopleGaze:
                 best_track_id=best,
                 head_pose_4x4=head,
                 idle=not responding,
-                assistant_speaking=responding,
+                assistant_speaking=self_speech or overlapping,
             )
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
             if event is None:
@@ -1049,6 +1069,10 @@ class PeopleGaze:
         self._attention.on_user_speech_started()
         try:
             self._voice_attention.mark_speech_started()
+            self._doa_head_start = self._doa_recent_frame_pose()
+            self._doa_head_end = None
+            self._preview._vad_speech = True
+            self._preview.set_voice_attention(self._voice_attention.state.snapshot())
         except Exception:
             pass
         if self._identity_store is None:
@@ -1124,6 +1148,9 @@ class PeopleGaze:
         self._attention.on_user_speech_stopped()
         try:
             self._voice_attention.mark_speech_stopped()
+            self._doa_head_end = self._doa_recent_frame_pose()
+            self._preview._vad_speech = False
+            self._preview.set_voice_attention(self._voice_attention.state.snapshot())
         except Exception:
             pass
         if self._identity_store is None:
@@ -1425,6 +1452,7 @@ class PeopleGaze:
         with self._lock:
             was = self._responding
             self._responding = responding
+            self._preview._assistant_speaking = responding
         if responding and not was:
             self._attention.on_assistant_response_started()
         # Mute browser-bridge mic while Reachy is speaking to avoid wake loops.
@@ -1443,6 +1471,7 @@ class PeopleGaze:
         """Assistant audio finished (response.output_audio.done)."""
         with self._lock:
             self._responding = False
+            self._preview._assistant_speaking = False
         self._attention.on_assistant_audio_done()
         try:
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
@@ -1462,7 +1491,10 @@ class PeopleGaze:
         """User barge-in or response cancellation while Reachy was speaking."""
         self.cancel_group_glance()
         with self._lock:
+            if self._responding:
+                self._doa_self_speech_until = time.monotonic() + 1.0
             self._responding = False
+            self._preview._assistant_speaking = False
         self._attention.on_response_cancelled()
         try:
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
@@ -2219,7 +2251,6 @@ class PeopleGaze:
             speech_gate = bool(hint.speech_detected) if hint.ok else False
             if self._speech_active:
                 speech_gate = True
-            self._preview._vad_speech = bool(self._speech_active)
             fused = self._preview._asd_fuser.fuse(
                 tracks=fuse_tracks,
                 width=width_i,
@@ -3329,6 +3360,10 @@ class _FacePreview:
         """Attach dry-run attention recorder for /attention_dryrun.* export routes."""
         self._multiparty_dryrun_log = log
 
+    def set_doa_shadow(self, payload: dict[str, object]) -> None:
+        """Store interval-only acoustic diagnostics for the overlay."""
+        self._doa_shadow = payload
+
     def set_voice_attention(self, payload: dict[str, object] | None) -> None:
         """Publish wake-phrase × DoA dry-run snapshot into overlay.json."""
         self._voice_attention_overlay = dict(payload or {"enabled": False, "motors": "off"})
@@ -3423,6 +3458,8 @@ class _FacePreview:
             asd_overlay: dict[str, object] = {
                 "state": state,
                 "speech_detected_raw": fused.speech_detected_raw,
+                "vad_speech": self._vad_speech,
+                "assistant_speaking": getattr(self, "_assistant_speaking", False),
                 "speech_detected_held": fused.speech_detected_held,
                 "doa_angle_rad": fused.doa_angle,
                 "doa_calibrated_rad": fused.doa_calibrated,
@@ -3444,6 +3481,13 @@ class _FacePreview:
             try:
                 obs = self._doa_hint.observation()
                 doa_diag = obs.diagnostics()
+                stamp = time.monotonic()
+                doa_diag["history"] = [
+                    {"age_s": round(stamp - sample.mono_ts, 3), "angle_rad": sample.angle_rad,
+                     "speech_detected": sample.speech_detected, "status": sample.status}
+                    for sample in get_doa_history().samples_in_window(stamp - 3, stamp)
+                ]
+                doa_diag["interval_shadow"] = getattr(self, "_doa_shadow", {})
                 # Enrich proposed gaze with current head pose when available.
                 try:
                     from reachy_mini_conversation_app.attention.doa_geometry import (
@@ -4307,6 +4351,16 @@ function drawOverlay(data) {{
     if (!va.enabled) vaEl.textContent = "flag off";
     else if (!ev) vaEl.textContent = "listening (dry-run)";
     else vaEl.textContent = (ev.recognized_phrase || "?") + " → " + (ev.target_kind || "?");
+    const d = doa.interval_shadow || {{}};
+    if (d.reason) vaEl.textContent += " · " + d.reason + " · face " + (d.candidate_track_id ?? "—")
+      + " · world yaw " + (d.world_yaw_rad == null ? "—" : (d.world_yaw_rad * 180 / Math.PI).toFixed(1) + "°")
+      + " · head yaw " + (d.head_relative_yaw_rad == null ? "—" : (d.head_relative_yaw_rad * 180 / Math.PI).toFixed(1) + "°")
+      + " · " + (d.speech_flag_count ?? 0) + "/" + (d.sample_count ?? 0) + " flagged · shadow"
+      + " · primary " + (d.social_primary ?? "—");
+    const recent = (doa.history || []).slice(-6).filter(s => s.angle_rad != null);
+    if (recent.length) vaEl.textContent += " · recent " + recent.map(s =>
+      (s.angle_rad * 180 / Math.PI).toFixed(0) + "°" + (s.speech_detected ? "*" : "")
+    ).join(", ");
   }}
   const mic = asd.robot_mic || {{}};
   const micEl = document.getElementById("robotMic");

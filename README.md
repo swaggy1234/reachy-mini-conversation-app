@@ -666,3 +666,60 @@ and review the timeline after each stage.
 5. **Full PARCS visit.** Include follow-up, passerby, unknown question,
    interruption, return to group and operator stop. Compare actual behavior
    against the annotated speech and gaze events before extending to larger groups.
+
+## Read-only voice localization calibration
+
+The wireless daemon reads the ReSpeaker XVF3800's `DOA_VALUE_RADIANS` over USB
+on a demand-driven background thread, with a nominal 100 ms wait between
+reads in the installed SDK. `GET /api/state/doa` serves its cached angle and
+firmware speech bit. The endpoint supplies no hardware sample timestamp or
+confidence. Repeated identical replies can be a steady angle or repeated
+cache reads. The app's shared REST poller defaults to 4 Hz, so a sufficiently
+short firmware speech pulse can fall between application samples. The
+isolated sound dashboard makes separate REST requests to the same cache.
+Browser PCM, server VAD, and transcription are independent of the array bit.
+
+The application history uses local monotonic receipt time and the VAD
+event window. The shadow interval analysis combines a finalized transcript,
+a recent closed VAD interval, consistent directions, and near-interval face
+bearings. It suppresses a face claim if the head changed orientation between
+the measured interval endpoints, the match is ambiguous, or the turn overlaps
+assistant speech or known overlapping speech. A stable angle without the
+firmware bit can produce a labeled diagnostic candidate. That candidate
+does not verify a speaker, change the social policy's primary target, or
+authorize motion. Face Insight reports the candidate alongside its current
+social target and the raw DoA history. The voice-orient gate continues to
+require independent approval and firmware-corroborated interval evidence.
+
+From the conversation-app directory, with an already stationary head:
+
+```bash
+.venv/bin/python tools/capture_doa.py --host 192.168.1.141 \
+  --condition all --hz 8 --seconds 12 --output /tmp/reachy-doa-calibration.json
+```
+
+At each prompt, set up the labeled condition first and press Enter to start
+the window. Use the same room, distance (for example one metre), and speaking
+volume. Keep the camera and audio setup fixed. Discard any window where the
+recorded head pose changes.
+
+1. **Silence:** no human speech or robot playback for the entire window.
+2. **Front, left, right:** stand at 0°, 90° left, and 90° right of the head's
+   forward direction respectively. Repeat the same two-to-three-second
+   phrase in each window, with a pause between repetitions.
+3. **Moving:** speak while walking on the same radius from left through
+   front to right. Check ordering and lag, rather than using one median.
+4. **Robot only:** capture already available, approved robot playback while
+   the room stays silent. Skip this condition with a separate `--condition`
+   invocation for the other windows if playback is unavailable.
+5. Repeat a position with short phrases for the VAD-window coverage check.
+   For an additional face-association check, use two visible volunteers at
+   approximately ±25° and have them take turns. Ground-truth positions are
+   known by the operator.
+
+The report includes valid polls, firmware speech percentage, median and
+spread on flagged polls, error from the expected fixed-angle reference,
+poll gaps, and short VAD-window coverage when the overlay exposes it.
+Firmware sample age is unknown. The current local browser-only launch may
+lack mic PCM/STT and output playback. The raw daemon capture still works in
+that launch. Report missing VAD or playback separately.

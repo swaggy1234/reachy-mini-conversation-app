@@ -87,7 +87,7 @@ def correlate_doa_for_speech_interval(
     Without VAD start/stop marks, only a short arrival-time window is used so
     delayed-transcript lookback cannot resurrect unrelated stale DoA.
     """
-    has_vad = speech_start_mono is not None or speech_end_mono is not None
+    has_vad = speech_start_mono is not None and speech_end_mono is not None
     if require_vad_marks and not has_vad:
         return {
             "ok": False,
@@ -100,31 +100,27 @@ def correlate_doa_for_speech_interval(
             "window_end_mono": None,
             "transcript_lag_s": None,
         }
-    end = float(speech_end_mono) if speech_end_mono is not None else float(transcript_mono)
-    if speech_start_mono is not None:
-        start = float(speech_start_mono)
-    elif has_vad:
-        start = end - max_lookback_s
-    else:
-        # No VAD marks: refuse wide lookback; caller may use LIVE arrival fallback.
-        start = float(transcript_mono) - min(0.75, max_lookback_s)
-    # Clamp: do not look further back than max_lookback from transcript arrival.
-    start = max(start, float(transcript_mono) - max_lookback_s)
-    end = min(end, float(transcript_mono) + pad_after_s)
-    if end < start:
-        start, end = end, start
-    window = history.samples_in_window(start - pad_before_s, end + pad_after_s)
+    end = float(speech_end_mono) if has_vad else float(transcript_mono)
+    start = float(speech_start_mono) if has_vad else end - min(0.75, max_lookback_s)
+    now = float(transcript_mono)
+    if not (start <= end <= now and end >= now - max_lookback_s):
+        return {
+            "ok": False, "reason": "expired_or_invalid_speech_interval",
+            "sample_count": 0, "speech_sample_count": 0,
+        }
+    start = max(start, now - max_lookback_s)
+    window = history.samples_in_window(start - pad_before_s, min(now, end + pad_after_s))
     speech_samples = [
-        s
-        for s in window
-        if s.speech_detected and s.angle_rad is not None and math.isfinite(float(s.angle_rad))
+        s for s in window
+        if s.status == "LIVE" and start <= s.mono_ts <= end
+        and s.speech_detected and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
     ]
     if not speech_samples:
         # Fall back: any LIVE angle in window (still from the utterance span).
         live_angles = [
             s
             for s in window
-            if s.status == "LIVE" and s.angle_rad is not None and math.isfinite(float(s.angle_rad))
+            if s.status == "LIVE" and start <= s.mono_ts <= end and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
         ]
         if not live_angles:
             return {

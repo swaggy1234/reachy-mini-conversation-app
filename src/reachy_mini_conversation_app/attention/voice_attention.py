@@ -259,8 +259,9 @@ class VoiceAttentionBridge:
         correlated_ok = bool(correlation.get("ok"))
         correlated_angle = correlation.get("angle_rad")
         correlated_speech = bool(correlation.get("speech_detected"))
-        weak = bool(correlation.get("weak"))
+        weak = bool(correlation.get("weak")) or start is None or end is None
 
+        arrival_only = False
         if correlated_ok and isinstance(correlated_angle, (int, float)) and math.isfinite(float(correlated_angle)):
             angle: float | None = float(correlated_angle)
             speech_flag = correlated_speech or (not weak and live_speech_flag)
@@ -270,10 +271,11 @@ class VoiceAttentionBridge:
             # Fallback: instantaneous LIVE observation (legacy path).
             angle = float(live_angle) if isinstance(live_angle, (int, float)) else None
             speech_flag = live_speech_flag
-            fresh = status == "LIVE" and speech_flag and angle is not None and age <= self.max_doa_age_s
+            arrival_only = status == "LIVE" and speech_flag and angle is not None and age <= self.max_doa_age_s
+            fresh = False
             corr_reason = str(correlation.get("reason") or "arrival_time_fallback")
-            if fresh:
-                corr_reason = "live_doa_at_transcript_arrival"
+            if arrival_only:
+                corr_reason += ":arrival_only_diagnostic"
 
         if speech_flag and angle is not None:
             self.state.last_speech_angle_rad = float(angle)
@@ -290,7 +292,7 @@ class VoiceAttentionBridge:
         )
 
         visible = list(visible_track_ids or [])
-        track_id = best_track_id if best_track_id in visible else (visible[0] if len(visible) == 1 else None)
+        track_id = best_track_id if best_track_id in visible else None
         addressed = match.strength in {"strong", "name_only"}
         if fresh and track_id is not None:
             kind: TargetKind = "visible_face"
@@ -307,6 +309,10 @@ class VoiceAttentionBridge:
             conf = 0.45 if match.strength == "strong" else 0.35
             if kind != "visible_face":
                 track_id = None
+        elif addressed and arrival_only and not visible:
+            kind = "offscreen_voice"
+            reason = "wake_phrase+weak_arrival_doa"
+            conf = 0.25
         elif addressed and not fresh:
             kind = "none"
             reason = "wake_phrase_but_doa_stale_or_unrelated"
