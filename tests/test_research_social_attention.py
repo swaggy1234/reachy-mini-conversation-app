@@ -128,3 +128,14 @@ def test_simulated_reply_keeps_the_explicit_addressee():
     assert any(event["mode"] == "single_person" and event["primary"] == 1 for event in events)
     assert any(event["mode"] == "group_speaking" and event["primary"] == 1 for event in events)
     assert any(event["reason"] == "explicit_target" and event["primary"] == 2 for event in events)
+
+
+def test_camera_stall_does_not_turn_the_partner_into_a_new_arrival():
+    """No frames for 2 s (camera stall) is not the person leaving: the partner is kept on reacquisition."""
+    policy = SocialAttentionPolicy()
+    for tick in range(15):
+        decision = _step(policy, tick, ids=(1,))
+    assert decision.primary == 1
+    # Ticks 15..24 (2 s): no advance calls at all, as when no camera frames arrive.
+    decision = _step(policy, 25, ids=(1,))
+    assert decision.primary == 1 and decision.intent == "attend"

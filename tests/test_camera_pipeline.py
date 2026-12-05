@@ -86,9 +86,9 @@ def test_stale_yolo_result_does_not_publish_aims(monkeypatch: pytest.MonkeyPatch
 
 
 def test_preview_raw_and_annotated_share_sdk_frame() -> None:
-    from reachy_mini_conversation_app.people import _FacePreview
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    preview = _FacePreview()
+    preview = FacePreview()
     image = np.full((48, 64, 3), 40, dtype=np.uint8)
     preview.publish(image, [], frame_id=7, captured_at=time.monotonic())
     raw = preview.jpeg_snapshot(annotated=False)
@@ -102,9 +102,9 @@ def test_preview_raw_and_annotated_share_sdk_frame() -> None:
 
 def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REACHY_MINI_PREVIEW_MODE", raising=False)
-    from reachy_mini_conversation_app.people import _FacePreview
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    preview = _FacePreview()
+    preview = FacePreview()
     html = preview._page_html().decode("utf-8")
     assert preview._preview_mode == "h264"
     assert "GstWebRTCAPI" in html
@@ -120,19 +120,23 @@ def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.
 
 def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
-    from reachy_mini_conversation_app.people import _FacePreview
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    html = _FacePreview()._page_html().decode("utf-8")
+    html = FacePreview()._page_html().decode("utf-8")
     assert 'src="/raw.mjpg"' in html
     assert "GstWebRTCAPI" not in html
+    for mode in ("off", "face", "voice", "social", "shadow"):
+        assert f'<option value="{mode}">' in html
+    assert 'id="offscreenVoice"' in html
 
 
 def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
     import json
 
-    from reachy_mini_conversation_app.people import PersonTrack, _FacePreview
+    from reachy_mini_conversation_app.camera_pipeline import PersonTrack
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    preview = _FacePreview()
+    preview = FacePreview()
     image = np.full((720, 1280, 3), 40, dtype=np.uint8)
     now = time.monotonic()
     track = PersonTrack(
@@ -147,9 +151,11 @@ def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
         missed_frames=0,
         visible=True,
         state="visible",
+        provisional=False,
         identity_name="sraghvi",
         identity_id=1,
     )
+    preview.set_vision_source("sdk_get_frame")
     preview.publish(image, [track], frame_id=9, captured_at=time.monotonic())
     payload = json.loads(preview._overlay_json.decode("utf-8"))
     assert payload["width"] == 1280
@@ -161,6 +167,8 @@ def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
 
 def test_yolo_uses_latest_frame_slot_not_second_get_frame(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     monkeypatch.setattr(
@@ -180,6 +188,8 @@ def test_yolo_uses_latest_frame_slot_not_second_get_frame(monkeypatch: pytest.Mo
 
 def test_yolo_worker_exception_releases_busy_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     tracker = PeopleGaze(robot, MagicMock())
@@ -198,8 +208,37 @@ def test_yolo_worker_exception_releases_busy_flag(monkeypatch: pytest.MonkeyPatc
     assert tracker._frame_slot.yolo_busy is False
 
 
+def test_frames_use_the_measured_pose_available_at_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A frame never borrows a later pose or a stale SDK cache entry."""
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot = MagicMock()
+    robot.client.head_pose_received = threading.Event()
+    robot.media.camera.calibration_only = False
+    robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
+    tracker = PeopleGaze(robot)
+    stamp = 10.0
+    monkeypatch.setattr("reachy_mini_conversation_app.people.time.monotonic", lambda: stamp)
+    initial_pose = np.eye(4)
+    subsequent_pose = initial_pose.copy()
+    subsequent_pose[0, 3] = 0.01
+    tracker._head_feedback.observe(9.95, initial_pose)
+    tracker._head_feedback.observe(10.01, subsequent_pose)
+
+    captured = tracker._capture_once()
+    assert captured is not None
+    np.testing.assert_array_equal(captured.head_pose, initial_pose)
+
+    stamp = 10.3
+    captured = tracker._capture_once()
+    assert captured is not None
+    assert captured.head_pose is None
+    robot.get_current_head_pose.assert_not_called()
+
+
 def test_clean_worker_shutdown_joins_threads(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = None
     monkeypatch.setattr("reachy_mini_conversation_app.people.warm_face_models", lambda: None)
     monkeypatch.setattr(
@@ -217,6 +256,8 @@ def test_clean_worker_shutdown_joins_threads(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_start_does_not_create_duplicate_camera_readers(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = None
     monkeypatch.setattr("reachy_mini_conversation_app.people.warm_face_models", lambda: None)
     monkeypatch.setattr(
@@ -251,14 +292,16 @@ def test_update_tracking_faces_not_called_concurrently(monkeypatch: pytest.Monke
 
     sink.update_tracking_faces.side_effect = slow_update
     tracker = PeopleGaze(robot, sink)
+    tracker.update([(8, 8, 52, 52, 0.9)])
 
     def once(frame_id: int) -> None:
         image = np.zeros((64, 64, 3), dtype=np.uint8)
+        captured_at = time.monotonic()
         result = DetectionResult(
             frame_id=frame_id,
-            captured_at=float(frame_id),
-            inferred_at=float(frame_id) + 0.01,
-            boxes=((10, 10, 20, 20, 0.9),),
+            captured_at=captured_at,
+            inferred_at=captured_at,
+            boxes=((8, 8, 52, 52, 0.9),),
             head_pose=None,
         )
         # Bypass sequencer so this test isolates the publish lock.
@@ -278,8 +321,8 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     sink = MagicMock()
     boxes_by_id = {
-        1: [(10, 10, 20, 20, 0.9)],
-        2: [(100, 100, 20, 20, 0.9)],
+        1: [(8, 8, 52, 52, 0.9)],
+        2: [(100, 100, 60, 60, 0.9)],
     }
 
     def detect(image: np.ndarray):
@@ -288,6 +331,7 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
 
     monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", detect)
     tracker = PeopleGaze(robot, sink)
+    tracker.update(boxes_by_id[2])
     now = time.monotonic()
     newer = CapturedFrame(
         frame_id=2,
@@ -304,7 +348,7 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
     tracker._infer_and_apply(newer)
     assert sink.update_tracking_faces.call_count == 1
     faces_newer = sink.update_tracking_faces.call_args.args[0]
-    assert faces_newer[0][1] == 110.0  # center of 100+20/2
+    assert faces_newer[0][1] == 130.0  # center of 100+60/2
 
     before = sink.update_tracking_faces.call_count
     tracker._infer_and_apply(older)
@@ -314,15 +358,18 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
 
 def test_camera_loop_does_not_republish_aims_without_new_yolo(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
-    robot.media.get_frame.return_value = np.zeros((32, 32, 3), dtype=np.uint8)
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
+    robot.media.get_frame.return_value = np.zeros((96, 96, 3), dtype=np.uint8)
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     sink = MagicMock()
     monkeypatch.setattr(
         "reachy_mini_conversation_app.people._detect_faces",
-        lambda frame: [(8, 8, 16, 16, 0.9)],
+        lambda frame: [(8, 8, 52, 52, 0.9)],
     )
     tracker = PeopleGaze(robot, sink)
-    tracker._step()
+    tracker._step()  # provisional
+    tracker._step()  # confirmed
     assert sink.update_tracking_faces.call_count == 1
     # Preview / capture only — no second aim publish.
     tracker._capture_once()
@@ -343,6 +390,8 @@ def test_camera_gap_triggers_hard_webrtc_recover(
     robot = MagicMock()
     media = robot.media
     camera = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    camera.calibration_only = False
     camera._loop = MagicMock()
     media.camera = camera
     media.audio = camera
@@ -363,13 +412,15 @@ def test_camera_gap_triggers_hard_webrtc_recover(
     media._init_webrtc.assert_called()
     media.start_recording.assert_called()
     media.start_playing.assert_called()
-    robot.enable_motors.assert_called()
-    sink.update_tracking_faces.assert_called_with([])
+    robot.enable_motors.assert_not_called()
+    sink.clear_tracking_aim.assert_called_once()
     assert media.camera is not camera or media._init_webrtc.called
 
 
 def test_camera_recover_respects_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = None
     robot.media._init_webrtc = MagicMock()
     tracker = PeopleGaze(robot, MagicMock())
@@ -378,3 +429,248 @@ def test_camera_recover_respects_cooldown(monkeypatch: pytest.MonkeyPatch) -> No
     tracker._capture_once()
     robot.media._init_webrtc.assert_not_called()
     robot.media.close.assert_not_called()
+
+
+def test_failed_signalling_rebuild_retries_with_no_camera_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Recover from a timed-out producer lookup after the old peer has closed."""
+    robot = MagicMock()
+    media = robot.media
+    old_camera, new_camera = MagicMock(), MagicMock()
+    old_camera.calibration_only = new_camera.calibration_only = False
+    media.camera = media.audio = old_camera
+    media.get_frame.return_value = None
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    monkeypatch.setenv("REACHY_MINI_CAMERA_HOST", "127.0.0.1")
+    clock = [12.0]
+    monkeypatch.setattr("reachy_mini_conversation_app.people.time.monotonic", lambda: clock[0])
+    tracker = PeopleGaze(robot, MagicMock())
+    tracker._last_capture_ok_at = 9.0
+
+    def connect(*args: object) -> None:
+        assert media.camera is media.audio is None
+        if media._init_webrtc.call_count == 1:
+            clock[0] += 10.0
+            raise TimeoutError("timed out while waiting for handshake response")
+        media.camera = media.audio = new_camera
+
+    media._init_webrtc.side_effect = connect
+    assert tracker._capture_once() is None
+    old_camera.close.assert_called_once()
+    assert media.camera is None
+
+    clock[0] += 2.9
+    assert tracker._capture_once() is None
+    media._init_webrtc.assert_called_once()
+    clock[0] += 0.2
+    assert tracker._capture_once() is None
+    assert media.camera is new_camera
+    assert media._init_webrtc.call_count == 2
+    old_camera.close.assert_called_once()
+
+    media.get_frame.return_value = np.zeros((16, 16, 3), dtype=np.uint8)
+    frame = tracker._capture_once()
+    assert frame is not None and frame.captured_at >= tracker._camera_recover_at
+
+
+def test_failed_peer_close_keeps_old_handles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed shutdown cannot result in two active SDK media peers."""
+    from reachy_mini_conversation_app.camera_pipeline import recover_sdk_webrtc
+
+    media = MagicMock()
+    camera = media.camera
+    media.audio = camera
+    camera.close.side_effect = RuntimeError("close failed")
+    monkeypatch.setenv("REACHY_MINI_CAMERA_HOST", "127.0.0.1")
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        recover_sdk_webrtc(media)
+
+    assert media.camera is media.audio is camera
+    media._init_webrtc.assert_not_called()
+
+
+def test_failed_peer_open_closes_partially_published_handles(monkeypatch):
+    """A retry must not inherit an SDK peer left behind by a failed open."""
+    from reachy_mini_conversation_app.camera_pipeline import recover_sdk_webrtc
+
+    media, old, partial = MagicMock(), MagicMock(), MagicMock()
+    media.camera = media.audio = old
+    monkeypatch.setenv("REACHY_MINI_CAMERA_HOST", "127.0.0.1")
+
+    def fail(*_args):
+        media.camera = media.audio = partial
+        raise RuntimeError("open failed")
+
+    media._init_webrtc.side_effect = fail
+    with pytest.raises(RuntimeError, match="open failed"):
+        recover_sdk_webrtc(media)
+    old.close.assert_called_once()
+    partial.close.assert_called_once()
+    assert media.camera is media.audio is None
+    assert media._init_webrtc.call_args.args[3] is old.camera_specs
+
+
+@pytest.mark.parametrize("recovers_on_same_peer", (True, False))
+def test_advancing_rtp_gets_one_video_keyframe_request_before_replacement(monkeypatch, recovers_on_same_peer):
+    """A video-only resync gets one chance with the existing camera and audio peer."""
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot = MagicMock()
+    peer = robot.media.camera
+    peer.calibration_only = False
+    robot.media.audio = peer
+    tracker = PeopleGaze(robot, MagicMock())
+    clock = [10.0]
+    monkeypatch.setattr("reachy_mini_conversation_app.people.time.monotonic", lambda: clock[0])
+    tracker._last_capture_ok_at = 7.8
+    monkeypatch.setattr(tracker._peer_health, "incoming_video_active", lambda now: True)
+    request = MagicMock(return_value=True)
+    rebuild = MagicMock(return_value=True)
+    monkeypatch.setattr("reachy_mini_conversation_app.people.request_sdk_video_keyframe", request)
+    monkeypatch.setattr("reachy_mini_conversation_app.people.recover_sdk_webrtc", rebuild)
+    robot.media.get_frame.return_value = None
+    tracker._capture_once()
+    clock[0] += 0.5
+    tracker._capture_once()
+    request.assert_called_once_with(peer)
+    rebuild.assert_not_called()
+    if recovers_on_same_peer:
+        robot.media.get_frame.return_value = np.zeros((16, 16, 3), dtype=np.uint8)
+        assert tracker._capture_once() is not None
+        assert tracker._camera_keyframe_requested_at is None
+    else:
+        clock[0] += 0.51
+        tracker._capture_once()
+        rebuild.assert_called_once_with(robot.media)
+    robot.client.disconnect.assert_not_called()
+
+
+def test_video_stall_invalidates_aim_without_replacing_active_audio(monkeypatch):
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot = MagicMock()
+    robot.media.camera.calibration_only = False
+    robot.media.get_frame.return_value = None
+    sink = MagicMock()
+    tracker = PeopleGaze(robot, sink)
+    tracker.parcs_host = InteractionOrchestrator()
+    tracker.parcs_host.question("What is PARCS Lab?", 1)
+    tracker.parcs_host.audio_submitted(2, duration_s=8)
+    tracker._last_capture_ok_at = time.monotonic() - 3.0
+    recover = MagicMock(return_value=True)
+    monkeypatch.setattr("reachy_mini_conversation_app.people.recover_sdk_webrtc", recover)
+    outgoing = MagicMock(return_value=True)
+    monkeypatch.setattr(tracker._peer_health, "outgoing_audio_active", outgoing)
+
+    tracker._capture_once()
+    sink.clear_tracking_aim.assert_called_once()
+    recover.assert_not_called()
+    assert tracker.parcs_host.snapshot()["playback"] == "submitted"
+
+    outgoing.return_value = False
+    tracker._capture_once()
+    recover.assert_called_once_with(robot.media)
+    sink.clear_tracking_aim.assert_called_once()
+
+
+def test_webrtc_stats_keep_unsupported_counters_unavailable():
+    from reachy_mini_conversation_app.webrtc_health import read_stats
+
+    class Structure(dict):
+        def n_fields(self):
+            return len(self)
+
+        def nth_field_name(self, index):
+            return list(self)[index]
+
+        def get_value(self, key):
+            return self[key]
+
+    output = read_stats(Structure({
+        "video": Structure({"type": "inbound-rtp", "codec-id": "codec", "packets-received": 432}),
+        "codec": Structure({"mime-type": "video/H264"}),
+        "audio": Structure({"type": "outbound-rtp", "kind": "audio", "packets-sent": 52}),
+        "remote": Structure({"type": "remote-inbound-rtp", "local-id": "audio", "packets-lost": 1}),
+        "transport": Structure({"type": "transport", "selected-candidate-pair-id": "pair"}),
+        "pair": Structure({"type": "candidate-pair", "current-round-trip-time": 0.04}),
+    }))
+    assert output["video_inbound"]["video"]["packets-received"] == 432
+    assert output["video_inbound"]["video"]["frames-decoded"] is None
+    assert output["audio_outbound"]["audio"]["packets-sent"] == 52
+    assert output["remote_audio_inbound"]["remote"]["packets-lost"] == 1
+    assert output["selected_candidates"]["pair"]["current-round-trip-time"] == 0.04
+
+
+def test_h264_trace_identifies_parameter_sets_and_idr():
+    from reachy_mini_conversation_app.webrtc_health import h264_nal_types
+
+    annex = bytes.fromhex("00000001676400000168770000016544")
+    assert h264_nal_types(annex, None) == {7, 8, 5}
+    avc = bytes.fromhex("000000026764000000026877000000026544")
+    assert h264_nal_types(avc, 4) == {7, 8, 5}
+    assert h264_nal_types(avc[:-1], 4) == set()
+
+
+def test_keyframe_is_requested_early_but_peer_replacement_keeps_its_timing(monkeypatch):
+    """A 0.6 s video gap asks for a keyframe; the peer is replaced only after the existing ~3 s."""
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot = MagicMock()
+    robot.media.camera.calibration_only = False
+    robot.media.audio = robot.media.camera
+    tracker = PeopleGaze(robot, MagicMock())
+    clock = [10.0]
+    monkeypatch.setattr("reachy_mini_conversation_app.people.time.monotonic", lambda: clock[0])
+    tracker._last_capture_ok_at = 9.3
+    monkeypatch.setattr(tracker._peer_health, "incoming_video_active", lambda now: True)
+    request = MagicMock(return_value=True)
+    rebuild = MagicMock(return_value=True)
+    monkeypatch.setattr("reachy_mini_conversation_app.people.request_sdk_video_keyframe", request)
+    monkeypatch.setattr("reachy_mini_conversation_app.people.recover_sdk_webrtc", rebuild)
+    robot.media.get_frame.return_value = None
+    tracker._capture_once()  # 0.7 s gap
+    request.assert_called_once_with(robot.media.camera)
+    for gap in (1.5, 2.2, 2.9):
+        clock[0] = 9.3 + gap
+        tracker._capture_once()
+        rebuild.assert_not_called()
+    clock[0] = 9.3 + 3.05
+    tracker._capture_once()
+    rebuild.assert_called_once_with(robot.media)
+
+
+def test_webrtc_recovery_keeps_camera_specs_after_a_failed_attempt():
+    """A failed reconnect leaves media.camera None; the retry must still pass the detected specs."""
+    from types import SimpleNamespace
+
+    from reachy_mini_conversation_app import camera_pipeline
+
+    specs = object()
+    calls = []
+
+    class Media:
+        _daemon_url = "http://robot:8000"
+
+        def __init__(self):
+            self.camera = SimpleNamespace(camera_specs=specs, close=lambda: None)
+            self.audio = None
+
+        def _init_webrtc(self, _level, _host, _port, camera_specs, _url):
+            calls.append(camera_specs)
+            if len(calls) == 1:
+                raise TimeoutError("signalling timed out")
+            self.camera = SimpleNamespace(camera_specs=camera_specs, close=lambda: None)
+
+    media = Media()
+    original = camera_pipeline._webrtc_signalling_host
+    camera_pipeline._webrtc_signalling_host = lambda _media: "robot"
+    try:
+        with pytest.raises(TimeoutError):
+            camera_pipeline.recover_sdk_webrtc(media)
+        assert media.camera is None
+        try:
+            camera_pipeline.recover_sdk_webrtc(media)
+        except Exception:
+            pass  # Later resume steps need a real SDK client; only the specs passed matter here.
+    finally:
+        camera_pipeline._webrtc_signalling_host = original
+    assert calls == [specs, specs]

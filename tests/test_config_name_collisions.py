@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -113,6 +114,29 @@ def test_refresh_runtime_config_reloads_hf_runtime_fields(monkeypatch: pytest.Mo
     config_mod.refresh_runtime_config_from_env()
 
     assert config_mod.config.HF_TOKEN == "hf-runtime-token"
+
+
+def test_saved_env_preserves_launch_media_and_gaze_but_loads_backend_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The two types of settings retain their own precedence."""
+    saved = tmp_path / ".env"
+    saved.write_text(
+        "REACHY_MINI_PREVIEW_MODE=h264\nREACHY_MINI_HEAD_TRACKING=1\n"
+        "REACHY_MINI_VOICE_ORIENT_MOTORS=1\nHF_REALTIME_CONNECTION_MODE=local\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    monkeypatch.setenv("REACHY_MINI_HEAD_TRACKING", "0")
+    monkeypatch.setenv("REACHY_MINI_VOICE_ORIENT_MOTORS", "0")
+    monkeypatch.setenv("HF_REALTIME_CONNECTION_MODE", "deployed")
+
+    config_mod.load_app_env(saved)
+
+    assert os.environ["REACHY_MINI_PREVIEW_MODE"] == "mjpeg"
+    assert os.environ["REACHY_MINI_HEAD_TRACKING"] == "0"
+    assert os.environ["REACHY_MINI_VOICE_ORIENT_MOTORS"] == "0"
+    assert os.environ["HF_REALTIME_CONNECTION_MODE"] == "local"
 
 
 @pytest.mark.parametrize(

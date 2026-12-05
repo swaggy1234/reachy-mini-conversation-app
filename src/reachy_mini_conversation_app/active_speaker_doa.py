@@ -18,7 +18,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from reachy_mini_conversation_app.attention.doa_observation_service import DoAObservation
 
 
 # Wireless cam intrinsics at 1280x720 (production calibration stub).
@@ -410,6 +413,6 @@ class DoAHintPoller:
 
         return observation_to_hint(self._service.snapshot())
 
-    def observation(self):
-        """Full Phase A observation (status, freshness, counters)."""
+    def observation(self) -> DoAObservation:
+        """Return the shared observation with status, freshness and counters."""
         return self._service.snapshot()

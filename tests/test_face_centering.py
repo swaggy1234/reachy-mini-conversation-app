@@ -29,6 +29,8 @@ def _pose(yaw: float = 0.0) -> np.ndarray:
 def test_capture_stamps_head_pose_before_yolo(monkeypatch: pytest.MonkeyPatch) -> None:
     """Capture-time pose must be what moves receives — not a later inference pose."""
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     capture_pose = _pose(0.1)
     later_pose = _pose(0.4)
     robot.media.get_frame.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
@@ -39,6 +41,7 @@ def test_capture_stamps_head_pose_before_yolo(monkeypatch: pytest.MonkeyPatch) -
         lambda frame: [(600, 300, 80, 100, 0.9)],
     )
     tracker = PeopleGaze(robot, sink)
+    tracker.update([(600, 300, 80, 100, 0.9)])
     captured = tracker._capture_once()
     assert captured is not None
     assert captured.head_pose is not None
@@ -142,6 +145,8 @@ def _pose_with_pitch(yaw: float, pitch: float) -> np.ndarray:
 
 def test_selected_face_stays_centered_with_two_faces(monkeypatch: pytest.MonkeyPatch) -> None:
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     sink = MagicMock()
@@ -151,6 +156,7 @@ def test_selected_face_stays_centered_with_two_faces(monkeypatch: pytest.MonkeyP
         lambda frame: boxes["one"],
     )
     tracker = PeopleGaze(robot, sink)
+    tracker._step()  # provisional
     # Establish person 1 alone as addressee first.
     tracker._step()
     assert sink.update_tracking_faces.call_args.kwargs["preferred_person"] == 1
@@ -158,6 +164,7 @@ def test_selected_face_stays_centered_with_two_faces(monkeypatch: pytest.MonkeyP
     boxes["one"] = [(200, 300, 80, 100, 0.9), (900, 300, 80, 100, 0.9)]
     sink.reset_mock()
     tracker._step()
+    tracker._step()  # confirm second visitor
     assert tracker._attention.snapshot().state == "GREETING"
     # Advance past greeting glance without republishing mid-glance identity thrash.
     now = time.monotonic()
@@ -201,6 +208,9 @@ def test_brief_miss_does_not_republish_stale_centers(monkeypatch: pytest.MonkeyP
         lambda frame: [(400, 300, 80, 100, 0.9)],
     )
     tracker = PeopleGaze(robot, sink)
+    tracker.update([(400, 300, 80, 100, 0.9)])
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     frame = CapturedFrame(
         frame_id=1,
         captured_at=time.monotonic(),
@@ -231,6 +241,8 @@ def test_social_off_matches_legacy_hold_for_single_face(monkeypatch: pytest.Monk
 def test_capture_pose_used_even_when_head_moves_during_yolo(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: post-inference get_current_head_pose must not replace capture pose."""
     robot = MagicMock()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
+    robot.media.camera.calibration_only = False
     poses = iter([_pose(0.05), _pose(0.55), _pose(0.55)])
     robot.media.get_frame.return_value = np.full((720, 1280, 3), 3, dtype=np.uint8)
     robot.get_current_head_pose.side_effect = lambda: next(poses)
@@ -242,6 +254,7 @@ def test_capture_pose_used_even_when_head_moves_during_yolo(monkeypatch: pytest.
 
     monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", slow_detect)
     tracker = PeopleGaze(robot, sink)
+    tracker.update([(640, 360, 80, 100, 0.9)])
     captured = tracker._capture_once()
     assert captured is not None
     before = captured.head_pose.copy()

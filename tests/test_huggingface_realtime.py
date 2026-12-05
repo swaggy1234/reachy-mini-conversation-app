@@ -148,6 +148,43 @@ def _plain_handler() -> HuggingFaceRealtimeHandler:
     return HuggingFaceRealtimeHandler(ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audio_arrives", (True, False))
+async def test_supervised_voice_cue_requires_submitted_and_drained_audio(monkeypatch, audio_arrives):
+    """The optional speaker diagnostic succeeds only when playback is submitted and drained."""
+    from types import SimpleNamespace
+
+    handler = _plain_handler()
+    clock = [10.0]
+    monkeypatch.setattr(hf_mod, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(handler, "_parcs_audio_ready", lambda now: True)
+    monkeypatch.setattr(handler, "_is_connected", lambda: True)
+    say = AsyncMock()
+    monkeypatch.setattr(handler, "say", say)
+
+    async def advance(_seconds):
+        clock[0] += 0.5
+        if audio_arrives and clock[0] == 10.5:
+            handler.note_sdk_playback(1.5)
+
+    monkeypatch.setattr(hf_mod, "asyncio", SimpleNamespace(sleep=advance))
+    assert await handler.play_supervised_voice_cue() is audio_arrives
+    say.assert_awaited_once()
+    assert clock[0] == (12.0 if audio_arrives else 13.0)
+
+
+def test_sdk_microphone_readiness_does_not_require_speaker_output():
+    handler = _plain_handler()
+    handler.connection = MagicMock()
+    audio = handler.deps.reachy_mini.media.audio
+    audio._appsrc = None
+    handler._last_sdk_mic_client = audio
+    handler._last_sdk_mic_at = 10.0
+    assert handler.sdk_microphone_ready(10.5)
+    assert not handler._parcs_audio_ready(10.5)
+    assert not handler.sdk_microphone_ready(11.01)
+
+
 def _session_handler(monkeypatch: Any, events: tuple[_FakeEvent, ...]) -> HuggingFaceRealtimeHandler:
     """Build a handler wired to a fake realtime client yielding `events`, ready to run a session."""
     monkeypatch.setattr(hf_mod, "get_session_instructions", lambda _instance_path=None: "test")
@@ -936,3 +973,208 @@ async def test_memory_tool_keeps_original_response_speaker_after_interruption(mo
     await handler._run_realtime_session()
     routine = start_tool.call_args.kwargs["tool_call_routine"]
     assert json.loads(routine.args_json_str)["_memory_turn"] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transcript", "flushes", "response_count"),
+    [
+        ("background conversation", 0, 0),
+        ("I heard someone say hey", 0, 0),
+        ("Hey!", 1, 0),
+        ("Hey Reachy, what does PARCS research?", 1, 1),
+    ],
+)
+async def test_parcs_tour_only_interrupts_on_a_leading_wake_phrase(
+    monkeypatch: Any, transcript: str, flushes: int, response_count: int
+) -> None:
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started", item_id="visitor"),
+            _FakeEvent("input_audio_buffer.speech_stopped", item_id="visitor"),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="visitor", transcript=transcript),
+        ),
+    )
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    host.control("standard", 0)
+    host.audio_submitted(0.1)
+    clear = handler._clear_queue = MagicMock()
+    request = AsyncMock()
+    monkeypatch.setattr(handler, "_safe_response_create", request)
+    vad = handler._get_session_config([])["audio"]["input"]["turn_detection"]
+    assert vad["interrupt_response"] is False and vad["create_response"] is False
+
+    await handler._run_realtime_session()
+
+    assert clear.call_count == flushes
+    assert request.await_count == response_count
+    assert (host.shadow_status()["last_interruption_mono"] is not None) == bool(flushes)
+
+
+@pytest.mark.asyncio
+async def test_parcs_voice_activation_generates_one_turn_for_a_duplicate_transcript(monkeypatch: Any) -> None:
+    from reachy_mini_conversation_app.parcs.host import HostState, InteractionOrchestrator
+
+    transcript = _FakeEvent(
+        "conversation.item.input_audio_transcription.completed",
+        transcript="What do you guys do here?",
+        item_id="same-turn",
+    )
+    handler = _session_handler(monkeypatch, (transcript, transcript))
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    request = AsyncMock()
+    monkeypatch.setattr(handler, "_safe_response_create", request)
+
+    await handler._run_realtime_session()
+
+    request.assert_awaited_once()
+    assert host.snapshot()["state"] == HostState.INTRO
+    assert len([event for event in host.snapshot()["history"] if event["event"] == "visitor_turn"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_parcs_accepts_an_ordinal_at_the_end_of_the_spoken_offer(monkeypatch: Any) -> None:
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    handler = _session_handler(monkeypatch, (
+        _FakeEvent("input_audio_buffer.speech_started", item_id="choice"),
+        _FakeEvent("input_audio_buffer.speech_stopped", item_id="choice"),
+        _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="choice", transcript="The second one"),
+    ))
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    host.control("short", 0)
+    now = hf_mod.time.monotonic()
+    host.audio_submitted(now, duration_s=0.25)
+    host.output_finished(now)
+    request = AsyncMock()
+    monkeypatch.setattr(handler, "_safe_response_create", request)
+    clear = handler._clear_queue = MagicMock()
+
+    await handler._run_realtime_session()
+
+    clear.assert_not_called()
+    request.assert_awaited_once()
+    assert host.snapshot()["topic"] == "aging-in-place"
+
+
+@pytest.mark.asyncio
+async def test_wake_observer_receives_original_transcript_before_parcs_filters(monkeypatch):
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    spoken = "Hey Richie, can you hear me?"
+    event = _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="wake", transcript=spoken)
+    handler = _session_handler(monkeypatch, (event, event))
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    handler.deps.people = people = MagicMock()
+    monkeypatch.setattr(host, "question", MagicMock(return_value=None))
+    await handler._run_realtime_session()
+    people.observe_voice_attention.assert_called_once_with(spoken)
+    people.hear.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_wake_correlates_doa_to_pcm_before_delayed_vad_events(monkeypatch: Any) -> None:
+    """A delayed VAD notification cannot clip earlier in-turn direction evidence."""
+    from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
+    from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    spoken = "Hi Richie, can you hear me?"
+    handler = _session_handler(monkeypatch, (
+        _FakeEvent("input_audio_buffer.speech_started", item_id="wake", audio_start_ms=0),
+        _FakeEvent("input_audio_buffer.speech_stopped", item_id="wake", audio_end_ms=800),
+        _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="wake", transcript=spoken),
+    ))
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    handler.deps.people = people = MagicMock()
+    monkeypatch.setattr(host, "question", MagicMock(return_value=None))
+    clock = [10.0]
+    monkeypatch.setattr(hf_mod.time, "monotonic", lambda: clock[0])
+
+    async def submit_audio() -> None:
+        for index in range(1, 41):
+            clock[0] = 10 + index / 50
+            await handler.receive((16000, np.zeros(320, dtype=np.int16)))
+        clock[0] = 11.0
+
+    monkeypatch.setattr(handler, "_send_startup_greeting_prompt", submit_audio)
+    await handler._run_realtime_session()
+    people.observe_voice_attention.assert_called_once_with(spoken, speech_window=(10.0, 10.8))
+    start, end = people.observe_voice_attention.call_args.kwargs["speech_window"]
+    history = DoAHistoryBuffer()
+    for stamp, flagged in ((10.18, True), (10.43, False), (10.68, False), (11.02, True)):
+        history.push(angle_rad=0.5, speech_detected=flagged, status="LIVE", mono_ts=stamp)
+
+    result = assess_interval(
+        history, start=start, end=end, now=11.1,
+        head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={},
+    )
+    assert result["speech_flag_count"] == 1
+    assert result["direction_sample_count"] == 3
+    assert result["reason"] == "no_matching_face"
+    assert result["world_yaw_rad"] > 0
+
+
+@pytest.mark.asyncio
+async def test_pcm_diagnostic_saves_only_armed_successful_submissions(monkeypatch: Any, tmp_path) -> None:
+    """The clip contains the exact successfully appended mono bytes."""
+    import json
+    import wave
+    import base64
+
+    tmp_path.chmod(0o700)
+    monkeypatch.setenv("REACHY_MINI_PCM_DIAGNOSTIC_DIR", str(tmp_path))
+    handler = _plain_handler()
+    accepted = AsyncMock(side_effect=[None, None, OSError("mock append failed")])
+    handler.connection = SimpleNamespace(input_audio_buffer=SimpleNamespace(append=accepted))
+    stereo = np.array([[1, 100], [-2, -100], [3, 101]], dtype=np.int16)
+
+    await handler.receive((16000, stereo))
+    assert not list(tmp_path.iterdir())
+    (tmp_path / "arm").touch()
+    assert handler._pcm_capture is not None
+    handler._pcm_capture.probe_at = 0.0
+    await handler.receive((16000, stereo))
+    await handler.receive((16000, stereo))
+    handler._pcm_capture.finish()
+
+    with wave.open(str(tmp_path / "submitted.wav"), "rb") as clip:
+        assert (clip.getframerate(), clip.getnchannels(), clip.getsampwidth()) == (16000, 1, 2)
+        assert clip.readframes(100) == base64.b64decode(accepted.await_args_list[1].kwargs["audio"])
+    index = json.loads((tmp_path / "submitted.json").read_text())
+    assert len(index["chunks"]) == 1
+    assert index["chunks"][0]["source_shape"] == [3, 2]
+    assert (tmp_path / "submitted.wav").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.asyncio
+async def test_parcs_reply_waits_for_offscreen_wake_handoff(monkeypatch: Any) -> None:
+    """Response creation cannot preempt a confirmed physical wake waiting for a frame."""
+    from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+
+    spoken = "Hey Richie"
+    event = _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="wake", transcript=spoken)
+    handler = _session_handler(monkeypatch, (event,))
+    host = handler.deps.parcs_host = InteractionOrchestrator()
+    handler.deps.people = people = MagicMock()
+    events: list[str] = []
+    people.observe_voice_attention.side_effect = lambda _: events.append("wake")
+    pending = iter((True, False))
+
+    def wake_seek_pending() -> bool:
+        awaiting_frame = next(pending)
+        events.append("wait" if awaiting_frame else "handoff")
+        return awaiting_frame
+
+    people.wake_seek_pending.side_effect = wake_seek_pending
+    monkeypatch.setattr(host, "question", MagicMock(return_value=True))
+
+    async def create_response() -> None:
+        events.append("reply")
+
+    monkeypatch.setattr(handler, "_safe_response_create", create_response)
+    await handler._run_realtime_session()
+    assert events == ["wake", "wait", "handoff", "reply"]

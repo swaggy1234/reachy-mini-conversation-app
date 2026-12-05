@@ -79,6 +79,7 @@ def test_existing_motion_owner_limits_and_cancels_glance(monkeypatch) -> None:
     lease = GlanceLease(4.01, 4.6)
     clock = [4.0]
     monkeypatch.setattr("reachy_mini_conversation_app.moves.time.monotonic", lambda: clock[0])
+    manager._now = lambda: clock[0]
     previous_velocity = 0.0
     primary = (1, 200.0, 200.0)
     side = (2, 400.0, 200.0)
@@ -128,6 +129,7 @@ def test_glance_deadline_and_gesture_priority_without_a_new_frame(monkeypatch) -
     manager._handle_command("set_head_tracking", True, 4.0)
     now = [4.59]
     monkeypatch.setattr("reachy_mini_conversation_app.moves.time.monotonic", lambda: now[0])
+    manager._now = lambda: now[0]
     side = (2, 400.0, 200.0)
     lease = GlanceLease(4.1, 4.6)
     manager.update_tracking_faces([side], now[0], preferred_person=2, group_glance=lease)
@@ -140,3 +142,45 @@ def test_glance_deadline_and_gesture_priority_without_a_new_frame(monkeypatch) -
     manager.update_tracking_faces([side], now[0], preferred_person=2, group_glance=GlanceLease(4.61, 5.0))
     assert manager._group_glance == lease
     robot.set_target.assert_not_called()
+
+
+def test_speaker_face_and_group_arrival_use_distinct_fresh_aims():
+    from reachy_mini_conversation_app.attention.group_gaze import GroupGazeSelection, selected_face_aim
+
+    faces = {1: (1, 120.0, 100.0), 2: (2, 400.0, 160.0)}
+    assert selected_face_aim(GroupGazeSelection(True, 1, "primary"), faces) == faces[1]
+    assert selected_face_aim(GroupGazeSelection(True, 1, "arrival_group_center"), faces) == (1, 260.0, 130.0)
+    assert selected_face_aim(GroupGazeSelection(True, 3, "primary"), faces) is None
+
+
+def test_voice_mode_waits_for_speaker_instead_of_following_single_visible_face():
+    from dataclasses import replace
+
+    decision = _decision(primary=1, glance=None, mode="single_person", reason="available_participant")
+    still = select_group_gaze(decision, {1}, {1}, now=4, enabled=True, allow_single=True, require_speech_face=True)
+    assert still.owns_gaze and still.target is None
+    assert still.reason == "waiting_for_supported_speaker_face"
+    engaged = replace(decision, speech_aim_track_id=1)
+    match = select_group_gaze(engaged, {1}, {1}, now=4, enabled=True, allow_single=True, require_speech_face=True)
+    assert match.target == 1
+    unavailable = select_group_gaze(engaged, {2}, {2}, now=4, enabled=True, allow_single=True, require_speech_face=True)
+    assert unavailable.owns_gaze and unavailable.target is None
+
+
+def test_group_selector_keeps_audio_orientation_separate_from_face_target():
+    from dataclasses import replace
+
+    decision = replace(
+        _decision(primary=None, glance=None), observation_at=4, audio_orientation_yaw_rad=.2,
+        interaction_state="AUDIO_SEEK",
+    )
+    options = dict(enabled=True, allow_single=True, require_speech_face=True, allow_audio_orientation=True)
+    staged = select_group_gaze(decision, set(), set(), now=4.1, **options)
+    assert staged.owns_gaze and staged.target is None and staged.orientation_yaw_rad == .2
+    assert select_group_gaze(decision, set(), set(), now=4.7, **options).orientation_yaw_rad is None
+    bystander = select_group_gaze(decision, {3}, {3}, now=4.1, **options)
+    assert bystander.target is None and bystander.orientation_yaw_rad == .2
+    acquired = replace(decision, primary=3, speech_aim_track_id=3, interaction_state="SPEAKER_ATTENTION",
+                       audio_orientation_yaw_rad=None)
+    result = select_group_gaze(acquired, {3}, {3}, now=4.1, **options)
+    assert result.target == 3 and result.orientation_yaw_rad is None

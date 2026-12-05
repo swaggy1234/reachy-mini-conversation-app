@@ -31,6 +31,7 @@ def _social_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_legacy_rollback_restores_left_right_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", "0")
+    monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     assert attention.legacy_mode is True
     visited = [
@@ -86,7 +87,8 @@ def test_high_confidence_speaker_can_interrupt_dwell() -> None:
     )
 
 
-def test_anti_oscillation_blocks_aba_without_strong_speaker() -> None:
+def test_anti_oscillation_blocks_aba_without_strong_speaker(monkeypatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     t0 = 10.0
     attention.on_assistant_response_started(t0)
@@ -136,7 +138,8 @@ def test_speaking_locks_named_recipient() -> None:
     assert attention.choose([1, 2, 3], 1.0 + MIN_DWELL_S, responding=True, speaker=1, audience="Ruby", addressee_track_id=2) == 2
 
 
-def test_group_scan_only_when_audience_group() -> None:
+def test_group_scan_only_when_audience_group(monkeypatch) -> None:
+    monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     attention.set_audience("group")
     attention.on_assistant_response_started(0.0)
@@ -253,3 +256,75 @@ def test_doa_observe_still_requires_consensus() -> None:
         result = attention.observe([(1, 0), (2, 0.7)], 0.68, 2 + tick / 10)
     assert result == 2
     assert math.isclose(attention.speaker_at, 2.2)
+
+
+def test_group_reply_holds_one_face_by_default(monkeypatch) -> None:
+    """A group response keeps the same gaze across multiple sweep intervals."""
+    monkeypatch.delenv("REACHY_MINI_GROUP_SWEEP", raising=False)
+    for legacy in ("0", "1"):
+        monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", legacy)
+        attention = GroupAttention()
+        attention.set_audience("group")
+        attention.on_assistant_response_started(0.0)
+        for tick in range(10):
+            assert attention.choose(
+                [1, 2, 3], tick * 4.0, responding=True, speaker=None, audience="group"
+            ) == 1
+
+
+@pytest.mark.parametrize("wake_bearing", [-.2, .2])
+def test_unified_attention_replay(wake_bearing):
+    from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy
+    from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence, VisiblePerson
+
+    policy = SocialAttentionPolicy()
+    unknown = SpeakerEvidence(None, "none", 0, False)
+    people = [VisiblePerson(i, (100 * i, 100), 9000) for i in (1, 2, 3)]
+    assert policy.advance(now=1, people=[], speaker=unknown).interaction_state == "IDLE_LISTENING"
+    background = policy.advance(now=1.3, people=[], speaker=unknown, speech_active=True)
+    assert background.interaction_state == "IDLE_LISTENING"
+    assert background.audio_orientation_yaw_rad is None
+    seek = policy.advance(now=1.6, people=[], speaker=unknown, audio_orientation_yaw_rad=wake_bearing)
+    assert seek.interaction_state == "AUDIO_SEEK" and seek.primary is None
+    policy.advance(now=2, people=people, speaker=unknown)
+    group = policy.advance(now=3, people=people, speaker=unknown)
+    assert group.interaction_state == "GROUP_ATTENTION"
+    assert group.audio_orientation_yaw_rad is None
+    verified = SpeakerEvidence(2, "voice", .9, True)
+    policy.advance(now=3.3, people=people, speaker=verified, speech_active=True)
+    policy.advance(now=3.65, people=people, speaker=verified, speech_active=True)
+    speaking = policy.advance(now=4, people=people, speaker=verified, speech_active=True)
+    assert speaking.interaction_state == "SPEAKER_ATTENTION" and speaking.primary == 2
+    assert speaking.confidence == .9
+    answering = policy.advance(now=4.3, people=people, speaker=unknown, responding=True, addressee_id=2)
+    assert answering.interaction_state == "CONVERSATIONAL_RESPONSE" and answering.primary == 2
+    lost = policy.advance(now=4.6, people=[], speaker=unknown)
+    assert lost.interaction_state == "RECOVERY"
+    assert policy.advance(now=6, people=[], speaker=unknown).interaction_state == "IDLE_LISTENING"
+
+
+def test_audio_to_face_handoff_waits_for_supported_caller():
+    from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
+    from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy
+    from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence, VisiblePerson
+
+    policy = SocialAttentionPolicy()
+    unknown = SpeakerEvidence(None, "none", 0, False)
+    faces = [VisiblePerson(1, (40, 100), 9000), VisiblePerson(2, (280, 100), 9000)]
+    seek = policy.advance(now=1, people=[], speaker=unknown, audio_orientation_yaw_rad=.2)
+    assert seek.interaction_state == "AUDIO_SEEK"
+    for now in (1.25, 1.5, 1.75, 2, 2.25):
+        waiting = policy.advance(now=now, people=faces[:1], speaker=unknown, acquiring_face=True)
+    assert waiting.interaction_state == "FACE_ACQUIRE"
+    assert waiting.primary is None
+    selection = select_group_gaze(waiting, {1}, {1}, now=2.25, enabled=True, allow_single=True)
+    assert selection.owns_gaze and selection.target is None
+    assert selection.reason == "waiting_for_caller_face"
+
+    for now in (2.5, 2.75, 3, 3.25, 3.5, 3.75, 4, 4.25):
+        acquired = policy.advance(
+            now=now, people=faces, speaker=unknown, acquiring_face=True, directional_target=2,
+        )
+    assert acquired.interaction_state == "SPEAKER_ATTENTION"
+    selection = select_group_gaze(acquired, {1, 2}, {1, 2}, now=4.25, enabled=True, allow_single=True)
+    assert selection.target == 2

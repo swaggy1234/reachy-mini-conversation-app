@@ -278,13 +278,15 @@ class SharedDoAService:
                 self._cache.failure_count += 1
 
     def _loop(self) -> None:
+        next_poll = time.monotonic() + self.interval_s
         while not self._stop.is_set():
-            wait_s = self.interval_s
+            wait_s = max(0.0, next_poll - time.monotonic())
             with self._lock:
                 if self._backoff_s > 0:
                     wait_s = max(wait_s, self._backoff_s)
             if self._stop.wait(wait_s):
                 break
+            next_poll = time.monotonic() + self.interval_s
             self._poll_once()
 
     def _poll_once(self) -> None:

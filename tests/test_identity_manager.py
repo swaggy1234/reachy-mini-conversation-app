@@ -247,3 +247,41 @@ def test_duplicate_frame_not_independent_vote() -> None:
     )
     assert out.rejected_reason == "duplicate_frame"
     assert out.snapshot.votes == 1
+
+
+@pytest.mark.parametrize("other_visitor_present", [False, True])
+def test_registry_conflict_can_request_confirmation_after_release(other_visitor_present: bool) -> None:
+    manager = IdentityManager(thresholds=_thresholds())
+    manager.assign_confirmed(1, appearance_generation=0, profile_id=7, name="Ada", source="test")
+    if other_visitor_present:
+        manager.assign_confirmed(2, appearance_generation=0, profile_id=8, name="Jo", source="test")
+    ranked = rank_profiles([(7, "Ada", 0.90)], _thresholds())
+
+    def observe(frame_id: int):
+        return manager.observe(manager.build_evidence(
+            track_id=3, appearance_generation=0, ranked=ranked, frame_id=frame_id,
+        ))
+
+    for frame in range(1, 5):
+        result = observe(frame)
+    assert result.snapshot.state == IdentityState.CONFLICTED
+    assert not result.queued_confirmation
+    assert manager.registry.owner(7) == 1
+
+    manager.release_track(1)
+    result = observe(5)
+    assert result.snapshot.state == IdentityState.AWAITING_CONFIRMATION
+    assert result.queued_confirmation
+    assert result.snapshot.confirmed_name is None
+    assert manager.registry.owner(7) == 3
+    assert manager.assign_confirmed(3, appearance_generation=0, profile_id=7, name="Ada", source="test").confirmed_name == "Ada"
+    manager.release_track(3)
+    for frame_id in range(6, 9):
+        returning = manager.observe(manager.build_evidence(
+            track_id=4, appearance_generation=0, ranked=ranked, frame_id=frame_id,
+        ))
+    assert returning.snapshot.state == IdentityState.AWAITING_CONFIRMATION
+    assert not manager.snapshot(3)
+    assert manager.registry.snapshot() == ({7: 4, 8: 2} if other_visitor_present else {7: 4})
+    if other_visitor_present:
+        assert manager.snapshot(2).confirmed_name == "Jo"

@@ -201,3 +201,23 @@ def test_isolated_adapter_reset() -> None:
     adapter._last_gaze = 9
     adapter.reset()
     assert adapter._last_gaze is None
+
+
+def test_departed_speaker_claim_expires_without_removing_social_loss_grace() -> None:
+    sim = CrowdSimulator(dt=0.1, seed=7)
+    sim.load("enter_leave")
+    sim.run_all()
+    departure = next(frame for frame in sim.frames if frame.t == 3.5)
+    assert departure.detected_speaker_id is None
+    assert departure.social["primary"] == 1
+    assert departure.group_selection["target"] is None
+    assert all(frame.detected_speaker_id is None for frame in sim.frames if frame.t >= 3.5)
+
+
+def test_temporary_occlusion_keeps_speech_ground_truth_but_hides_claim() -> None:
+    sim = CrowdSimulator(dt=0.1, seed=7)
+    sim.load("speaker_dropout")
+    sim.run_all()
+    hidden = next(frame for frame in sim.frames if frame.t == 2.0)
+    assert hidden.gt_speakers == [1]
+    assert hidden.detected_speaker_id is None

@@ -1,11 +1,13 @@
 """Launch the checkout with managed dependencies and persistent local storage."""
 
-import sys
+import argparse
+import os
 import shutil
 import sqlite3
-import argparse
 import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 
 def main() -> None:
@@ -14,8 +16,22 @@ def main() -> None:
     parser.add_argument("--host", help="Wireless robot hostname or IP; omit for SDK auto-detection")
     parser.add_argument("--restore-memory", action="store_true", help="Import the included personal data on first use")
     parser.add_argument("--voice", action="store_true", help="Install optional voice identity models")
+    parser.add_argument("--stationary", action="store_true", help="Run SDK media and feedback without motor commands")
+    parser.add_argument("--no-startup-motion", action="store_true", help="Skip wake and settling; start with gaze Off")
     parser.add_argument("--prepared", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    arm_marker = os.getenv("REACHY_MINI_SUPERVISED_VOICE_ARM_MARKER")
+    if arm_marker and (
+        not args.host or args.stationary or os.getenv("REACHY_MINI_SUPERVISED_SHADOW") == "1"
+        or os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER") or not Path(arm_marker).is_absolute()
+        or os.path.lexists(arm_marker)
+        or os.getenv("REACHY_MINI_BROWSER_ONLY_VIDEO", "0").strip().lower() not in {"0", "off", "no", "false", ""}
+    ):
+        parser.error("Supervised Follow Voice requires an explicit SDK host, a fresh absolute arm-marker path, and no stationary, shadow, browser-only or smoke-test launch lock")
+    if args.stationary and not args.host:
+        parser.error("--stationary requires an explicit robot host")
+    if args.no_startup_motion and (not args.host or arm_marker or os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER")):
+        parser.error("--no-startup-motion requires an explicit robot host and no supervised motion trial")
     root = Path(__file__).resolve().parent
     if not args.prepared:
         uv = shutil.which("uv")
@@ -60,12 +76,12 @@ def main() -> None:
     from reachy_mini_conversation_app.main import run
 
     settings = argparse.Namespace(
-        command=None, ui=True, no_camera=False, debug=False, robot_name=None, voice_identification=args.voice
+        command=None, ui=True, no_camera=False, debug=False, robot_name=None, voice_identification=args.voice,
+        stationary=args.stationary, no_startup_motion=args.no_startup_motion, supervised_voice_arm_marker=arm_marker,
     )
     if args.host:
         # Wireless robots always stream camera over WebRTC from the daemon — never a local Mac webcam.
         # Preview page at :8765 connects to the same robot signalling host for native H.264 video.
-        import os
         import time
 
         os.environ["REACHY_MINI_CAMERA_HOST"] = args.host
@@ -81,25 +97,20 @@ def main() -> None:
             return _media_init(self, *media_args, **media_kwargs)
 
         MediaManager.__init__ = _media_init_lan  # type: ignore[method-assign]
-        # Browser-only video (default): the :8765 H.264 page is the sole WebRTC
-        # consumer — same smooth path as the camera benchmarks. SDK webrtc would
-        # open a second peer and the robot dual-encodes, which freezes the stream.
-        # Tradeoff: robot mic/speaker WebRTC audio is unavailable in this mode;
-        # motors + head tracking still work. Set REACHY_MINI_BROWSER_ONLY_VIDEO=0
-        # to restore SDK media (choppier camera, full conversation audio).
-        browser_only = os.environ.get("REACHY_MINI_BROWSER_ONLY_VIDEO", "1").strip().lower() not in {
+        # Pick the media owner and its matching preview before opening a peer.
+        browser_only = os.environ.get("REACHY_MINI_BROWSER_ONLY_VIDEO", "0").strip().lower() not in {
             "0",
             "false",
             "no",
             "off",
         }
         media_backend = "no_media" if browser_only else "webrtc"
+        os.environ["REACHY_MINI_VISION_SOURCE"] = "browser" if browser_only else "sdk"
+        os.environ["REACHY_MINI_PREVIEW_MODE"] = "h264" if browser_only else "mjpeg"
         if browser_only:
-            os.environ.setdefault("REACHY_MINI_VISION_SOURCE", "browser")
-            os.environ.setdefault("REACHY_MINI_PREVIEW_MODE", "h264")
             os.environ.setdefault("REACHY_MINI_FACE_BACKEND", "insightface")
             os.environ.setdefault("REACHY_MINI_FACE_DETECTOR", "yolo")
-            os.environ.setdefault("REACHY_MINI_HEAD_TRACKING", "1")
+            os.environ.setdefault("REACHY_MINI_HEAD_TRACKING", "0")
             print(
                 "Browser-only video: smooth H.264 at :8765 feeds YOLO/InsightFace; "
                 "SDK WebRTC media disabled (no second encoder). "
@@ -107,11 +118,23 @@ def main() -> None:
                 flush=True,
             )
         # Signalling WS to :8443 is occasionally slow right after a prior client disconnects.
+        class NoStartupMotionReachyMini(ReachyMini):
+            def __init__(self, **kwargs: Any) -> None:
+                self._initializing = True
+                super().__init__(**kwargs)
+                self._initializing = False
+
+            def set_automatic_body_yaw(self, enabled: bool) -> None:
+                """Skip the SDK constructor's usual kinematics configuration write."""
+                if not self._initializing and not args.stationary:
+                    super().set_automatic_body_yaw(enabled)
+
+        robot_type = NoStartupMotionReachyMini if args.stationary or args.no_startup_motion or arm_marker else ReachyMini
         robot = None
         last_error: BaseException | None = None
         for attempt in range(1, 6):
             try:
-                robot = ReachyMini(
+                robot = robot_type(
                     connection_mode="network",
                     host=args.host,
                     media_backend=media_backend,

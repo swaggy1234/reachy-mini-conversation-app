@@ -5,14 +5,23 @@ queue of stale frames, and out-of-order results are rejected by frame ID.
 """
 
 from __future__ import annotations
-
-import threading
+import os
 import time
-from dataclasses import dataclass, field
-from typing import Any
+import logging
+import threading
+from typing import TYPE_CHECKING, Any
+from dataclasses import field, dataclass
+from urllib.parse import urlparse
 
 import numpy as np
 from numpy.typing import NDArray
+
+
+if TYPE_CHECKING:
+    from reachy_mini_conversation_app.active_speaker_doa import FuseResult
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -37,6 +46,35 @@ class DetectionResult:
 
 
 @dataclass
+class PersonTrack:
+    """One anonymous face track (physical continuity only — names live in IdentityManager)."""
+
+    id: int
+    bounding_box: tuple[int, int, int, int]
+    raw_center: tuple[float, float]
+    smoothed_center: tuple[float, float]
+    confidence: float | None
+    first_seen: float
+    last_seen: float
+    track_age: float
+    missed_frames: int
+    visible: bool
+    state: str
+    identity_name: str | None = None
+    identity_id: int | None = None
+    identity_similarity: float | None = None
+    identity_seen_at: float = 0.0
+    appearance_generation: int = 0
+    # Constant-velocity estimate (px/s) for association prediction.
+    velocity: tuple[float, float] = (0.0, 0.0)
+    # Consecutive matched detections; hide from overlay until confirmed.
+    hits: int = 1
+    provisional: bool = True
+    # InsightFace 5-point landmarks in full-frame coords (eyes / nose / mouth).
+    landmarks: list[list[float]] | None = None
+
+
+@dataclass
 class OverlayDetections:
     """Last accepted detections for preview / tracking consumers."""
 
@@ -44,6 +82,8 @@ class OverlayDetections:
     captured_at: float
     boxes: tuple[tuple[int, int, int, int, float], ...] = ()
     tracks_snapshot: tuple[Any, ...] = ()
+    speaker: FuseResult | None = None
+    multiparty: dict[str, object] | None = None
 
 
 class LatestFrameSlot:
@@ -203,3 +243,179 @@ class PipelineMetrics:
         self.stale_overlay_frames = 0
         self.stale_target_transitions = 0
         self._window_started = now
+
+
+def _webrtc_signalling_host(media: Any) -> str:
+    host = os.environ.get("REACHY_MINI_CAMERA_HOST", "").strip()
+    if host:
+        return host
+    for raw in (
+        getattr(media, "_daemon_url", ""),
+        getattr(getattr(media, "camera", None), "daemon_url", ""),
+    ):
+        if not raw:
+            continue
+        parsed = urlparse(str(raw))
+        if parsed.hostname:
+            return parsed.hostname
+    return ""
+
+
+def request_sdk_video_keyframe(camera: Any) -> bool:
+    """Request a keyframe on the existing receive branch without resetting the peer."""
+    pipeline = getattr(camera, "_pipeline_record", None)
+    if pipeline is None:
+        return False
+    try:
+        import gi
+
+        gi.require_version("Gst", "1.0")
+        gi.require_version("GstVideo", "1.0")
+        from gi.repository import Gst, GstVideo
+
+        elements = pipeline.iterate_recurse()
+        while True:
+            status, element = elements.next()
+            if status != Gst.IteratorResult.OK:
+                return False
+            factory = element.get_factory()
+            if factory is None or factory.get_name() != "rtph264depay":
+                continue
+            sink = element.get_static_pad("sink")
+            if sink is not None and sink.is_linked():
+                return bool(sink.push_event(GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)))
+    except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
+        logger.debug("SDK video keyframe request unavailable", exc_info=True)
+        return False
+
+
+def _shutdown_webrtc_client(camera: Any) -> None:
+    """Stop pipeline + GLib loop so hard reconnect does not leak peer sessions."""
+    if camera is None:
+        return
+    close = getattr(camera, "close", None)
+    if callable(close):
+        close()
+    bus = getattr(camera, "_bus_record", None)
+    if bus is not None:
+        bus.remove_watch()
+    loop = getattr(camera, "_loop", None)
+    if loop is not None:
+        loop.quit()
+    thread = getattr(camera, "_thread_bus_calls", None)
+    if isinstance(thread, threading.Thread):
+        thread.join(timeout=1.0)
+        if thread.is_alive():
+            raise RuntimeError("Previous SDK media loop did not exit")
+
+
+def _webrtc_latency_ms() -> int:
+    try:
+        return max(10, int(os.getenv("REACHY_MINI_WEBRTC_LATENCY_MS", "200")))
+    except ValueError:
+        return 200
+
+
+def configure_jitter_buffer(camera: Any) -> bool:
+    """Give the WebRTC jitter buffer room for Wi-Fi jitter.
+
+    SDK 1.11 sets ``webrtcbin.latency = 10`` ms on every pad. Over Wi-Fi, RTP packets later than that are
+    discarded as late (not counted as lost), the H.264 decoder loses its reference and emits nothing until
+    the next keyframe: multi-second video freezes while packets keep arriving with zero loss. A 200 ms
+    buffer (the GStreamer default) absorbs that jitter. Re-applied after the SDK's own per-pad setting.
+    """
+    latency = _webrtc_latency_ms()
+    original = getattr(camera, "_configure_webrtcbin", None)
+    if callable(original) and not getattr(original, "_jitter_wrapped", False):
+        def configure(webrtcsrc: Any) -> None:
+            original(webrtcsrc)
+            bin_ = getattr(camera, "_webrtcbin", None)
+            if bin_ is not None:
+                bin_.set_property("latency", latency)
+
+        configure._jitter_wrapped = True  # type: ignore[attr-defined]
+        camera._configure_webrtcbin = configure
+    webrtcbin = getattr(camera, "_webrtcbin", None)
+    if webrtcbin is None:
+        return False
+    webrtcbin.set_property("latency", latency)
+    logger.info("WebRTC jitter buffer latency set to %d ms (SDK default 10 ms drops late Wi-Fi packets)", latency)
+    return True
+
+
+def configure_latest_frame_video(camera: Any) -> bool:
+    """Make the SDK WebRTC video branch deliver only the newest frame.
+
+    SDK 1.11 builds ``queue → videoconvert → videoscale → videorate → appsink`` with a default
+    (non-leaky, ~1 s) queue and a clock-synchronised appsink. After a stall the backlog then plays out
+    in real time, so frames arrive late. A one-buffer leaky queue and ``sync=False`` drop stale frames.
+    """
+    appsink = getattr(camera, "_appsink_video", None)
+    pipeline = getattr(camera, "_pipeline_record", None)
+    if appsink is None or pipeline is None:
+        return False
+    appsink.set_property("sync", False)
+    configure_jitter_buffer(camera)
+
+    def latest_only(element: Any) -> None:
+        factory = element.get_factory() if hasattr(element, "get_factory") else None
+        # Only the SDK's unnamed video queue ("queueN"); never the named audio send queues.
+        if factory is not None and factory.get_name() == "queue" and element.get_name().startswith("queue"):
+            element.set_property("leaky", 2)  # Downstream: drop the oldest buffer.
+            element.set_property("max-size-buffers", 1)
+            element.set_property("max-size-bytes", 0)
+            element.set_property("max-size-time", 0)
+
+    # The SDK adds the video queue directly to this pipeline when the WebRTC pad appears.
+    for element in list(getattr(pipeline, "children", []) or []):
+        latest_only(element)
+    pipeline.connect("element-added", lambda _bin, element: latest_only(element))
+    logger.info("SDK video branch set to latest-frame delivery (leaky 1-buffer queue, appsink sync=False)")
+    return True
+
+
+def recover_sdk_webrtc(media: Any) -> bool:
+    """Rebuild the existing SDK media session after the acquisition watchdog allows it.
+
+    SDK 1.11 has no public in-place peer reinitialization API. Keep its
+    existing compatibility path here, alongside the camera boundary.
+    """
+    host = _webrtc_signalling_host(media)
+    camera = getattr(media, "camera", None)
+    if not host or not hasattr(media, "_init_webrtc"):
+        if camera is None or not hasattr(camera, "close") or not hasattr(camera, "open"):
+            return False
+        logger.warning("WebRTC camera fallback restart (pipeline NULL → PLAYING)")
+        camera.close()
+        camera.open()
+        return True
+    daemon_url = getattr(media, "_daemon_url", "") or f"http://{host}:8000"
+    logger.warning("WebRTC camera hard reconnect via signalling host %s", host)
+    # Keep the daemon-detected specs across attempts: a failed attempt leaves media.camera None, and the SDK
+    # would otherwise fall back to the Lite camera intrinsics on the retry.
+    camera_specs = getattr(camera, "camera_specs", None) or getattr(media, "_recovery_camera_specs", None)
+    if camera_specs is not None:
+        media._recovery_camera_specs = camera_specs
+    # Retain the handles if close raises, so a failed shutdown cannot open a second peer.
+    _shutdown_webrtc_client(camera)
+    media.camera = None
+    media.audio = None
+    try:
+        media._init_webrtc("INFO", host, 8443, camera_specs, daemon_url)
+    except Exception:
+        # The SDK publishes both handles before opening the pipeline. Close a
+        # partially opened replacement before another attempt can construct one.
+        _shutdown_webrtc_client(getattr(media, "camera", None))
+        media.camera = None
+        media.audio = None
+        raise
+    configure_latest_frame_video(getattr(media, "camera", None))
+    # Conversation audio shares this WebRTC client — resume after renegotiation.
+    for method_name in ("start_recording", "start_playing"):
+        method = getattr(media, method_name, None)
+        if callable(method):
+            try:
+                method()
+            except Exception:
+                logger.warning("%s after camera recover failed", method_name, exc_info=True)
+    return True

@@ -56,10 +56,11 @@ def voice_orient_motors_enabled() -> bool:
 # uses of the name "Richie" do not wake the robot.
 _ROBOT_NAME_ALIASES = (
     "reachy",
-    "riachi",
     "reachie",
     "reechy",
-    "richie",  # occasional STT for "Reachy" — address-phrase only
+    "riachi",
+    "richie",  # common STT for "Reachy" — address-phrase only ("Hey Richie")
+    "richey",
 )
 _ROBOT_NAME_RE = "(?:" + "|".join(re.escape(a) for a in _ROBOT_NAME_ALIASES) + ")"
 # Bare robot name without "Richie" (too common as a person name).
@@ -68,7 +69,8 @@ _BARE_ROBOT_NAME_RE = r"(?:reachy|riachi|reachie|reechy)"
 # Strong: clear address phrases. Name-only: bare Reachy/Riachi (not Richie).
 # Context: short greetings only when idle.
 _STRONG = (
-    rf"\b(?:hey|hi|hello)\s+{_ROBOT_NAME_RE}\b",
+    # Operator decision (2026-12-05): only "Hey Reachy" / "Hey Richie" (and spelling variants) wake it.
+    rf"\b(?:hey|hi|hello)[\s,]+{_ROBOT_NAME_RE}\b",
 )
 _NAME_ONLY = (
     rf"\b{_BARE_ROBOT_NAME_RE}\b",
@@ -76,6 +78,21 @@ _NAME_ONLY = (
 _CONTEXT = (
     r"^\s*(?:hi|hello|hey)[.!?]*\s*$",
 )
+
+
+_SHORT_UTTERANCE_WORDS = 3
+
+
+def short_utterance_wake_enabled() -> bool:
+    """Accept any short utterance (<= 3 words) as the wake while Follow Voice is listening."""
+    raw = os.environ.get("REACHY_MINI_WAKE_SHORT_UTTERANCE", "0").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def is_wake_phrase(text: str) -> bool:
+    """Return True only for an explicit "Hey Reachy" address phrase (or a verified STT alias)."""
+    lower = re.sub(r"\s+", " ", re.sub(r"[‘’´`]", "'", text or "")).strip().lower()
+    return any(re.search(pat, lower, flags=re.IGNORECASE) for pat in _STRONG)
 
 
 @dataclass(frozen=True)
@@ -107,10 +124,19 @@ def match_attention_phrase(text: str) -> PhraseMatch | None:
         m = re.search(pat, lower, flags=re.IGNORECASE)
         if m:
             return PhraseMatch(phrase=m.group(0), strength="name_only", pattern=pat)
+    if short_utterance_wake_enabled() and 1 <= len(re.findall(r"[a-z']+", lower)) <= _SHORT_UTTERANCE_WORDS:
+        # STT often mangles a lone "Hey Reachy" ("Perry Chi", "Here you go"); a short call-out while
+        # listening counts as the wake. Redirects during gaze tracking still need is_wake_phrase().
+        return PhraseMatch(phrase=normalized, strength="strong", pattern="short_utterance")
     for pat in _CONTEXT:
         m = re.search(pat, lower, flags=re.IGNORECASE)
         if m:
             return PhraseMatch(phrase=m.group(0), strength="context", pattern=pat)
+    if os.environ.get("REACHY_MINI_WAKE_ANY_SPEECH", "0").strip().lower() in {"1", "true", "yes", "on"} and re.search(
+        r"\w", lower,
+    ):
+        # Operator-selected demo mode: any recognized utterance acts as the wake phrase.
+        return PhraseMatch(phrase=normalized, strength="strong", pattern="any_speech")
     return None
 
 
@@ -220,6 +246,8 @@ class VoiceAttentionBridge:
         speech_start_mono: float | None = None,
         speech_end_mono: float | None = None,
         assistant_speaking: bool = False,
+        assessed_world_yaw_rad: float | None = None,
+        allow_unmatched_orientation: bool = False,
     ) -> VoiceAttentionEvent | None:
         """Build a dry-run attention event. Returns None if feature disabled."""
         now = time.monotonic() if now is None else float(now)
@@ -291,6 +319,7 @@ class VoiceAttentionBridge:
             head_pose_4x4=head_pose_4x4,
         )
 
+        world_yaw = assessed_world_yaw_rad if assessed_world_yaw_rad is not None else gaze.get("proposed_world_yaw_rad")
         visible = list(visible_track_ids or [])
         track_id = best_track_id if best_track_id in visible else None
         addressed = match.strength in {"strong", "name_only"}
@@ -298,7 +327,7 @@ class VoiceAttentionBridge:
             kind: TargetKind = "visible_face"
             reason = "wake_phrase+speech_interval_doa+visible_face"
             conf = 0.82 if match.strength == "strong" else 0.55
-        elif fresh and not visible:
+        elif fresh and (not visible or allow_unmatched_orientation):
             kind = "offscreen_voice"
             reason = "wake_phrase+speech_interval_doa+offscreen"
             conf = 0.75 if match.strength == "strong" else 0.45
@@ -336,7 +365,7 @@ class VoiceAttentionBridge:
             speech_detected_doa=bool(speech_flag),
             associated_track_id=track_id,
             target_kind=kind,
-            proposed_world_yaw_rad=gaze.get("proposed_world_yaw_rad"),  # type: ignore[arg-type]
+            proposed_world_yaw_rad=world_yaw if isinstance(world_yaw, float) else None,
             reason=reason,
             confidence=conf,
             correlation_reason=corr_reason,

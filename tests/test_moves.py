@@ -1,6 +1,9 @@
+import json
 import math
 import time
 import threading
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock
 from collections.abc import Callable
 
@@ -15,6 +18,7 @@ from reachy_mini_conversation_app.moves import (
     clone_full_body_pose,
 )
 from reachy_mini_conversation_app.head_control import TrackingSettings
+from reachy_mini_conversation_app.robot_feedback import HeadPoseFeedback, MeasuredHeadPose
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
@@ -25,6 +29,10 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 1.0) -> bool:
             return True
         time.sleep(0.005)
     return False
+
+
+def _fresh_motor_sample(now: float) -> MeasuredHeadPose:
+    return MeasuredHeadPose(now, np.eye(4), 0.0, 0.0, (0.0, 0.0))
 
 
 def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -44,11 +52,84 @@ def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
 
     manager.start()
     assert started.wait(timeout=1.0)
+    manager.request_head_smoke_test(lambda now: None, lambda now: False)
 
     manager.stop(reset_to_neutral=False)
 
     assert manager._thread is None
+    assert manager._command_queue.empty()
     robot.goto_target.assert_not_called()
+
+
+def test_stationary_launch_runs_worker_without_any_motion_writes() -> None:
+    """Even explicit gaze, smoke-test and shutdown requests cannot write to motors."""
+    from reachy_mini.io.protocol import MotorControlMode
+    from reachy_mini_conversation_app.people import PeopleGaze
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, supervised_head_test=True, stationary=True)
+    assert manager.prepare_for_start() is False
+    manager.start()
+    try:
+        people = PeopleGaze(robot=robot, movement_manager=manager)
+        assert people.set_operator_gaze_mode("off")["ok"]
+        assert not people.set_operator_gaze_mode("voice", offscreen=True)["ok"]
+        manager.queue_move(GotoQueueMove(target_head_pose=create_head_pose(yaw=15)))
+        manager.request_head_smoke_test(lambda now: None, lambda now: True)
+        assert people.emergency_stop_motion()["ok"]
+        assert _wait_for(lambda: manager.get_status()["operator_mode"] == "off")
+        with pytest.raises(RuntimeError, match="supervised diagnostics"):
+            manager.sleep_robot()
+    finally:
+        manager.stop()
+
+    assert manager.get_status()["stationary"]
+    assert manager.get_status()["head_smoke_result"] == "disabled"
+    assert not manager.move_queue
+    assert all(
+        getattr(robot, method).call_count == 0
+        for method in (
+            "set_target", "goto_target", "goto_sleep", "wake_up", "enable_motors",
+            "disable_wobbling", "stop_head_tracking", "set_automatic_body_yaw",
+        )
+    )
+
+
+def test_no_startup_motion_waits_for_an_explicit_mode_and_fresh_face() -> None:
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    robot.look_at_image.return_value = create_head_pose(yaw=15)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0), no_startup_motion=True)
+
+    assert not manager.prepare_for_start()
+    manager.start()
+    try:
+        manager.request_gaze_mode("off")
+        assert _wait_for(lambda: manager.get_status()["operator_mode"] == "off")
+        robot.stop_head_tracking.assert_not_called()
+        robot.set_automatic_body_yaw.assert_not_called()
+        manager.request_gaze_mode("face")
+        assert _wait_for(lambda: manager.get_status()["operator_mode"] == "face")
+        manager.update_tracking_faces([(1, 400.0, 240.0)], time.monotonic() - 5, operator_mode="face")
+        robot.set_target.assert_not_called()
+        manager.update_tracking_faces([(1, 400.0, 240.0)], time.monotonic(), operator_mode="face")
+        assert _wait_for(lambda: manager.get_status()["last_gaze_command"] is not None)
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+    robot.set_target.assert_called()
+    robot.goto_target.assert_not_called()
+    robot.enable_motors.assert_not_called()
+    robot.wake_up.assert_not_called()
 
 
 def test_head_tracking_uses_app_controller_while_speaking() -> None:
@@ -78,6 +159,126 @@ def test_head_tracking_uses_app_controller_while_speaking() -> None:
     assert robot.stop_head_tracking.call_count == 2
 
 
+@pytest.mark.parametrize(("fault", "expected"), (
+    (None, "settled_candidate"),
+    ("no_robot_hold", "robot_side_hold_unavailable"),
+    ("no_pose", "preflight_rejected"),
+    ("stale", "stale_head_feedback"),
+    ("different_epoch", "stale_head_feedback"),
+    ("camera", "stale_sdk_camera"),
+    ("undertracking", "tracking_error"),
+    ("not_settled", "settle_timeout"),
+    ("reverse", "unexpected_head_yaw"),
+    ("tilt", "unexpected_head_tilt"),
+    ("body", "unexpected_body_yaw"),
+    ("write", "control_or_feedback_error"),
+    ("operator_stop", "stop_motion"),
+))
+def test_supervised_head_test_holds_on_abort_and_never_repeats(monkeypatch, fault, expected) -> None:
+    """Exercise submission, measured feedback, emergency stop, and the one-test latch."""
+    from reachy_mini.io.protocol import MotorControlMode
+    from reachy_mini_conversation_app.people import PeopleGaze
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    robot.client.get_status.return_value.backend_status.control_loop_stats = (
+        {} if fault == "no_robot_hold" else {"sdk_target_lease": {
+            "protocol": 2, "state": "CONTROL_HEALTHY", "manual_recovery_required": False,
+        }}
+    )
+    manager = MovementManager(robot, supervised_head_test=True)
+    people = PeopleGaze(robot=robot, movement_manager=manager)
+    clock = [10.0]
+    manager._now = lambda: clock[0]
+    assert manager.prepare_for_start() is False
+    robot.goto_target.assert_not_called()
+    robot.enable_motors.assert_not_called()
+    robot.wake_up.assert_not_called()
+    assert people.set_operator_gaze_mode("off")["ok"]
+    assert not people.set_operator_gaze_mode("voice", offscreen=True)["ok"]
+    manager.queue_move(GotoQueueMove(target_head_pose=create_head_pose(yaw=25)))
+    manager._poll_signals(clock[0])
+    assert not manager.move_queue
+
+    feedback = HeadPoseFeedback()
+    if fault != "no_pose":
+        feedback.observe(clock[0], np.eye(4))
+    camera_fresh = [True]
+    manager.request_head_smoke_test(feedback.current_sample, lambda now: camera_fresh[0])
+    manager._poll_signals(clock[0])
+    submitted = []
+    while manager.get_status()["head_smoke_result"] == "running":
+        assert clock[0] < 13, "diagnostic never reached an end state"
+        clock[0] += 0.02
+        elapsed = clock[0] - 10.0
+        yaw = submitted[-1] if submitted else 0.0
+        measured_yaw = 0.0 if fault == "undertracking" else yaw
+        if fault == "not_settled":
+            measured_yaw = max(0.0, yaw - math.radians(2.5))
+        pitch = 0.0
+        if elapsed > 0.4:
+            if fault == "camera":
+                camera_fresh[0] = False
+            elif fault == "reverse":
+                measured_yaw = math.radians(-3)
+            elif fault == "tilt":
+                pitch = math.radians(3)
+            elif fault == "body":
+                robot.get_current_joint_positions.return_value = ([math.radians(3)] + [0.0] * 6, [0.0, 0.0])
+            elif fault == "write":
+                robot.set_target.side_effect = ConnectionError("lost SDK control")
+            elif fault == "operator_stop":
+                class LocalTestServer(ThreadingHTTPServer):
+                    def __init__(self, address, handler):
+                        super().__init__((address[0], 0), handler)
+
+                monkeypatch.setattr("reachy_mini_conversation_app.face_preview.ThreadingHTTPServer", LocalTestServer)
+                monkeypatch.setattr(people._preview._doa_hint, "start", lambda: None)
+                people._preview.start()
+                conn = HTTPConnection(*people._preview._server.server_address, timeout=2)
+                try:
+                    conn.request("POST", "/api/emergency_stop", body=b"")
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    assert "clear_move_queue" in json.load(response)["actions"]
+                finally:
+                    conn.close()
+                    people._preview.stop()
+        if elapsed <= 0.4 or fault != "stale":
+            feedback.observe(
+                clock[0], create_head_pose(yaw=measured_yaw, pitch=pitch, degrees=False),
+                epoch=10.4 if elapsed > 0.4 and fault == "different_epoch" else None,
+            )
+        manager._poll_signals(clock[0])
+        manager._issue_control_command(*manager._get_primary_pose(clock[0]))
+        last_head = manager._last_commanded_pose[0]
+        submitted.append(math.atan2(float(last_head[1, 0]), float(last_head[0, 0])))
+    assert manager.get_status()["head_smoke_result"] == expected
+    if fault is None:
+        assert submitted[-1] == pytest.approx(math.radians(5))
+        assert (np.diff(submitted) <= math.radians(5) / 1.2 * 0.02 + 1e-6).all()
+    elif submitted:
+        assert submitted[-1] == submitted[-2]
+        if fault == "not_settled":
+            assert submitted[-1] == pytest.approx(math.radians(5))
+        else:
+            assert submitted[-1] < math.radians(5)
+    else:
+        robot.set_target.assert_not_called()
+    robot.set_target.side_effect = None
+    manager.request_head_smoke_test(feedback.current_sample, lambda now: True)
+    manager._poll_signals(clock[0])
+    assert manager.get_status()["head_smoke_result"] == expected
+    assert manager._head_smoke_test is None
+    assert manager.state.current_move is None
+    count = robot.set_target.call_count
+    manager._issue_control_command(*manager._get_primary_pose(clock[0]))
+    assert robot.set_target.call_count == count
+
+
 def test_tracking_retains_person_through_brief_miss() -> None:
     """A second visible face cannot steal the target during a brief detection gap."""
     robot = MagicMock()
@@ -85,9 +286,11 @@ def test_tracking_retains_person_through_brief_miss() -> None:
     robot.look_at_image.return_value = np.eye(4)
     manager = MovementManager(robot)
     manager._handle_command("set_head_tracking", True, 1.0)
+    manager._now = lambda: 1.1
     manager.update_tracking_faces([(1, 200.0, 200.0), (2, 400.0, 200.0)], 1.0)
     manager.update_tracking_faces([(2, 400.0, 200.0)], 1.1)
     assert robot.look_at_image.call_count == 1
+    manager._now = lambda: 1.6
     manager.update_tracking_faces([(2, 400.0, 200.0)], 1.6)
     robot.look_at_image.assert_called_with(400, 200, perform_movement=False)
     robot.set_target.assert_not_called()
@@ -132,32 +335,21 @@ def test_tracking_gesture_handoff_and_stale_resume() -> None:
     np.testing.assert_allclose(held_again[0], playing[0], atol=1e-12)
 
 
-def test_startup_scan_turns_base_then_holds_without_bobbing() -> None:
-    """A single bounded sweep preserves head attitude and stops when nobody appears."""
+def test_startup_without_faces_holds_the_base() -> None:
+    """Startup settling must not start a blind sweep."""
     robot = MagicMock()
-    robot.get_current_head_pose.return_value = create_head_pose(pitch=8, roll=3)
+    robot.get_current_head_pose.return_value = np.eye(4)
     manager = MovementManager(robot)
     manager._handle_command("set_head_tracking", True, 0.0)
-    commands = []
-    for tick in range(1801):
+    for tick in range(181):
         now = tick / 60
         pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
         manager._issue_control_command(*pose)
-        commands.append(pose)
-    assert min(pose[2] for pose in commands) < -0.35
-    assert max(pose[2] for pose in commands) > 0.35
-    for head, _antennas, body in commands:
-        expected = create_head_pose(pitch=8, roll=3, yaw=np.rad2deg(body))
-        np.testing.assert_allclose(head, expected, atol=1e-6)
-    for pose in commands[:40]:
+        np.testing.assert_array_equal(pose[0], np.eye(4))
         assert pose[2] == 0
-    np.testing.assert_allclose(commands[-1][0], commands[-60][0], atol=1e-8)
     assert manager._gaze_mode == "holding"
     robot.disable_wobbling.assert_called_once()
     robot.set_automatic_body_yaw.assert_called_once_with(False)
-    manager.request_face_search()
-    manager._poll_signals(31.0)
-    assert manager._gaze_mode == "settling"
 
 
 def test_face_interrupts_search_without_stopping_base_abruptly() -> None:
@@ -187,9 +379,11 @@ def test_projection_compensates_for_detection_delay() -> None:
     robot.look_at_image.return_value = create_head_pose(yaw=0.6, degrees=False)
     manager = MovementManager(robot)
     manager._handle_command("set_head_tracking", True, 0.0)
+    manager._now = lambda: 1.1
     manager.update_tracking_faces([(1, 400.0, 240.0)], 1.0, create_head_pose(yaw=0.1, degrees=False))
     assert manager._tracking_observation is not None
     assert manager._tracking_observation[1] == pytest.approx(0.3)
+    assert manager._tracking_observation[3] == 1.0
 
 
 def test_first_command_preserves_awake_pose() -> None:
@@ -292,6 +486,7 @@ def test_base_relaxes_neck_without_changing_camera_aim(target: float) -> None:
     previous_body = previous_velocity = 0.0
     for tick in range(601):
         now = tick / 60
+        manager._now = lambda: now
         manager._tracking_observation = (1, target, 0.0, now)
         pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
         manager._issue_control_command(*pose)
@@ -314,6 +509,7 @@ def test_base_assistance_stops_when_face_observations_expire() -> None:
     manager._handle_command("set_head_tracking", True, 0.0)
     for tick in range(181):
         now = tick / 60
+        manager._now = lambda: now
         if tick < 100:
             manager._tracking_observation = (1, 0.65, 0.0, now)
         pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
@@ -333,6 +529,8 @@ def test_group_target_switch_preserves_bounded_head_motion() -> None:
     )
     manager = MovementManager(robot, TrackingSettings(settle_time=0))
     manager._handle_command("set_head_tracking", True, 0.0)
+    now = 0.0
+    manager._now = lambda: now
     previous_yaw = previous_velocity = 0.0
     for tick in range(301):
         now = tick / 60
@@ -415,3 +613,1381 @@ def test_stale_voice_hold_expires_then_holds_center() -> None:
     assert manager._gaze_mode == "holding"
     assert manager._voice_orient_turn_active is False
     _ = pose
+
+
+def test_group_only_gaze_holds_on_camera_loss_and_resumes_from_gesture_pose() -> None:
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.look_at_image.return_value = create_head_pose(yaw=37)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    now = 10.0
+    manager._now = lambda: now
+    manager._handle_command("set_head_tracking", True, now)
+    manager._handle_command("exclusive_group_gaze", True, now)
+
+    def tick():
+        manager._update_primary_motion(now)
+        manager._issue_control_command(*manager._apply_head_tracking(manager._get_primary_pose(now), now))
+        return manager._last_commanded_pose
+
+    for frame in range(120):
+        now = 10 + frame / 60
+        manager.update_tracking_faces([(1, 400, 200)], now, preferred_person=1, group_selected=True)
+        held = tick()
+    assert manager._tracking_body.velocity > 0
+    now += manager.tracking_settings.stale_after + 0.01
+    # A fresh ordinary face-follow publication cannot replace the expired group target.
+    manager.update_tracking_faces([(2, 200, 200)], now, preferred_person=2)
+    assert manager._tracking_person == 1
+    frozen = tick()
+    np.testing.assert_array_equal(frozen[0], held[0])
+    assert frozen[2] == held[2]
+    assert manager._tracking_body.velocity == 0
+    assert not manager._breathing_active
+
+    gesture = GotoQueueMove(target_head_pose=create_head_pose(roll=15, pitch=10, yaw=-15))
+    manager.move_queue.append(gesture)
+    np.testing.assert_allclose(tick()[0], frozen[0], atol=1e-12)
+    now = manager.state.move_start_time + gesture.duration - 0.1
+    manager.update_tracking_faces([(2, 200, 200)], now, preferred_person=2, group_selected=True)
+    last_gesture_pose = tick()
+    now += 0.11
+    np.testing.assert_array_equal(tick()[0], last_gesture_pose[0])
+    now += 1 / 60
+    manager.update_tracking_faces([(2, 200, 200)], now, preferred_person=2, group_selected=True)
+    np.testing.assert_allclose(tick()[0], last_gesture_pose[0], atol=1e-12)
+    now += 1 / 60
+    following = tick()
+    assert not np.array_equal(following[0], last_gesture_pose[0])
+    assert manager._tracking_applied_person == 2
+    assert manager.get_status()["last_gaze_command"]["track_id"] == 2
+    assert not robot.look_at_image.call_args.kwargs["perform_movement"]
+    manager.clear_tracking_aim()  # no fresh selected visitor remains
+    now += 1 / 60
+    np.testing.assert_array_equal(tick()[0], following[0])
+    assert manager.get_status()["last_gaze_command"] is None
+
+
+def test_sdk_heartbeat_recovery_holds_until_a_fresh_face_observation() -> None:
+    """A resumed write holds position and drops targets from the failed interval."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.look_at_image.return_value = create_head_pose(yaw=25)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    now = 10.0
+    manager._now = lambda: now
+    manager._handle_command("operator_gaze_mode", ("face", False), now)
+
+    def tick() -> None:
+        manager._issue_control_command(*manager._apply_head_tracking(manager._get_primary_pose(now), now))
+
+    manager.update_tracking_faces([(1, 400, 200)], now, operator_mode="face")
+    tick()
+    now += 0.05
+    tick()
+    held_head = robot.set_target.call_args.kwargs["head"].copy()
+    assert manager.get_status()["last_gaze_command"]["track_id"] == 1
+
+    robot.set_target.side_effect = ConnectionError("Lost connection with the server.")
+    now += 0.05
+    tick()
+    assert manager.get_status()["gaze_rejection"] == "sdk_set_target_failed"
+    assert manager.get_status()["last_gaze_command"] is None
+    voice = manager.publish_world_gaze(0.3, offscreen_frame_at=now, offscreen_measured_yaw=lambda: 0.0)
+    assert not voice["published"] and voice["decision"] == "reject_sdk_control_unavailable"
+
+    robot.set_target.side_effect = None
+    now += 0.04
+    manager.update_tracking_faces([(2, 400, 200)], now, operator_mode="face")
+    now += 0.01
+    tick()
+    assert manager.get_status()["gaze_rejection"] is None
+    np.testing.assert_array_equal(robot.set_target.call_args.kwargs["head"], held_head)
+    now += 0.05
+    tick()
+    assert manager.get_status()["last_gaze_command"] is None
+    np.testing.assert_array_equal(robot.set_target.call_args.kwargs["head"], held_head)
+
+    manager.update_tracking_faces([(2, 400, 200)], now, operator_mode="face")
+    tick()
+    assert manager.get_status()["last_gaze_command"]["track_id"] == 2
+
+
+def test_supervised_shadow_rejects_tracking_and_idle_motion() -> None:
+    robot = MagicMock()
+    manager = MovementManager(robot, supervised_shadow=True)
+    now = manager._now() + 30
+    manager._handle_command("set_head_tracking", True, now)
+    manager._handle_command("exclusive_group_gaze", True, now)
+    manager._update_primary_motion(now)
+    assert not manager.is_idle()
+    assert manager.state.current_move is None
+    assert not manager.move_queue
+    status = manager.get_status()
+    assert status["supervised_shadow"]
+    assert not status["head_tracking_active"]
+    assert not status["exclusive_group_gaze_active"]
+    assert not status["breathing_active"]
+    robot.stop_head_tracking.assert_not_called()
+    robot.set_target.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode,active,exclusive",
+    [("off", False, False), ("shadow", False, False), ("face", True, False),
+     ("voice", True, True), ("social", True, True)],
+)
+def test_operator_mode_sets_exactly_one_worker_owner(mode, active, exclusive):
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot)
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    manager.request_gaze_mode("shadow")
+    manager._poll_signals(1)
+    manager.request_gaze_mode(mode)
+    assert manager.get_status()["operator_mode"] == "shadow"
+    manager._poll_signals(2)
+    status = manager.get_status()
+    assert status["operator_mode"] == mode
+    assert status["head_tracking_active"] is active
+    assert status["exclusive_group_gaze_active"] is exclusive
+
+    manager.set_head_tracking(not active)
+    manager.set_exclusive_group_gaze(not exclusive)
+    manager._poll_signals(3)
+    assert manager.head_tracking_enabled() is active
+    assert manager.get_status()["exclusive_group_gaze_active"] is exclusive
+    robot.set_target.assert_not_called()
+
+
+def test_operator_cannot_arm_disabled_daemon_motors():
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Disabled
+    manager = MovementManager(robot)
+    manager.request_gaze_mode("social")
+    manager._poll_signals(2)
+    status = manager.get_status()
+    assert status["operator_mode"] == "off"
+    assert status["gaze_rejection"] == "daemon_motors_disabled"
+    robot.enable_motors.assert_not_called()
+    robot.set_target.assert_not_called()
+
+
+def test_operator_offscreen_turn_shares_voice_owner_and_expires_before_write():
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    now = 10.0
+    manager._now = lambda: now
+    manager.request_gaze_mode("social")
+    manager._poll_signals(now)
+    assert manager.publish_world_gaze(0.7, offscreen_frame_at=now)["decision"] == "reject_offscreen_gate_closed"
+    manager.request_gaze_mode("voice", offscreen=True)
+    manager._poll_signals(now)
+    assert manager.publish_world_gaze(0.7, offscreen_frame_at=now - 0.7)["decision"] == "reject_stale_camera_or_gesture"
+    assert manager.publish_world_gaze(0.7, offscreen_frame_at=now)["decision"] == "reject_stale_head_feedback"
+    assert manager.publish_world_gaze(0.7, offscreen_frame_at=now, offscreen_measured_yaw=lambda: 0.0)["published"]
+    manager.clear_tracking_aim(preserve_offscreen=True)
+    assert manager._tracking_observation[0] == -2
+    manager._apply_head_tracking(manager._get_primary_pose(now), now)
+    now += 0.05
+    pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+    assert pose[0][1, 0] > 0
+    assert pose[2] == 0
+    now += 0.6
+    manager._issue_control_command(*pose)
+    np.testing.assert_array_equal(robot.set_target.call_args.kwargs["head"], np.eye(4))
+    assert manager.get_status()["gaze_rejection"] == "stale_or_invalidated_aim"
+
+
+def test_face_publications_cannot_cross_operator_ownership_changes():
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.look_at_image.return_value = create_head_pose(yaw=20)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot)
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    manager._now = lambda: 10.0
+    manager.request_gaze_mode("social")
+    manager._poll_signals(10.0)
+    face = [(1, 400, 200)]
+    manager.update_tracking_faces(face, 10.0, operator_mode="face")
+    manager.update_tracking_faces(face, 10.0, preferred_person=1, group_selected=True, operator_mode="voice")
+    robot.look_at_image.assert_not_called()
+    manager.update_tracking_faces(face, 10.0, preferred_person=1, group_selected=True, operator_mode="social")
+    robot.look_at_image.assert_called_once_with(400, 200, perform_movement=False)
+    manager.request_gaze_mode("shadow")
+    assert manager._tracking_observation is None
+    manager._poll_signals(10.0)
+    assert not manager.head_tracking_enabled()
+    robot.set_target.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ("voice", "face"))
+def test_offscreen_turn_cancels_if_feedback_expires_before_motor_write(mode):
+    """A fresh camera frame cannot keep an off-camera target alive after pose feedback drops."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    clock = [10.0]
+    manager._now = lambda: clock[0]
+    manager.request_gaze_mode(mode, offscreen=True)
+    manager._poll_signals(clock[0])
+    ready = MagicMock(return_value=0.0)
+    assert manager.publish_world_gaze(-0.2, offscreen_frame_at=clock[0], offscreen_measured_yaw=ready)["published"]
+    manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
+    clock[0] += 0.05
+    pose = manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
+    assert pose[0][1, 0] < 0
+    ready.return_value = None
+    manager._issue_control_command(*pose)
+    assert manager.get_status()["gaze_rejection"] == "stale_head_feedback"
+    assert manager._tracking_observation is None
+    robot.set_target.assert_not_called()
+
+
+@pytest.mark.parametrize("loss", ("stale", "epoch_changed", "sdk_write_failed"))
+def test_voice_feedback_loss_discards_motion_and_requires_explicit_rearm(loss):
+    """Preserve the latch through feedback recovery and never replay the submitted target."""
+    from reachy_mini.io.protocol import MotorControlMode, StopMoveCmd
+
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot)
+    clock = [10.0]
+    sample = [_fresh_motor_sample(clock[0])]
+    manager._now = lambda: clock[0]
+    manager.set_motion_feedback_source(lambda _now: sample[0])
+    manager.request_gaze_mode("voice", offscreen=True)
+    manager._poll_signals(clock[0])
+    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)["published"]
+    old_pose = (create_head_pose(yaw=4).astype(np.float32), (0.0, 0.0), 0.0)
+    manager._issue_control_command(*old_pose)
+    move = GotoQueueMove(target_head_pose=create_head_pose(yaw=15))
+    manager.state.current_move = move
+    manager.queue_move(move)
+    manager.request_gaze_mode("voice", offscreen=True)
+    clock[0] += 0.25
+    if loss != "stale":
+        sample[0] = MeasuredHeadPose(clock[0], np.eye(4), 1.0 if loss == "epoch_changed" else 0.0, 0.0, (0.0, 0.0))
+    if loss == "sdk_write_failed":
+        robot.set_target.side_effect = ConnectionError("SDK socket disconnected")
+        robot.client.send_command.side_effect = ConnectionError("SDK socket disconnected")
+
+    manager._issue_control_command(*old_pose)
+    assert robot.set_target.call_count == (2 if loss == "sdk_write_failed" else 1)
+    robot.client.send_command.assert_called_once_with(StopMoveCmd())
+    assert manager.get_status()["motion_hold"] == "waiting_for_verified_feedback"
+    assert manager.state.current_move is None
+    manager._poll_signals(clock[0])
+    assert not manager.move_queue
+    assert manager._tracking_observation is None
+    assert manager.publish_world_gaze(0.3)["decision"] == "reject_motion_fault_latched"
+
+    robot.set_target.reset_mock(side_effect=True)
+    manager._issue_control_command(*old_pose)
+    robot.set_target.assert_not_called()
+    clock[0] += 0.05
+    measured_head = create_head_pose(yaw=2)
+    sample[0] = MeasuredHeadPose(clock[0], measured_head, 2.0, 0.15, (0.1, -0.2))
+    robot.client.send_command.side_effect = None
+    manager._issue_control_command(*old_pose)
+    manager._issue_control_command(*old_pose)
+    assert robot.client.send_command.call_count == (2 if loss == "sdk_write_failed" else 1)
+    robot.set_target.assert_called_once()
+    np.testing.assert_array_equal(robot.set_target.call_args.kwargs["head"], measured_head)
+    assert robot.set_target.call_args.kwargs["body_yaw"] == 0.15
+    assert robot.set_target.call_args.kwargs["antennas"] == (0.1, -0.2)
+    assert manager.get_status()["motion_hold"] == "hold_submitted_unverified"
+    assert manager.get_status()["motion_fault"] is not None
+
+    manager.request_gaze_mode("voice", offscreen=True)
+    manager._poll_signals(clock[0])
+    assert manager.get_status()["motion_fault"] is None
+    assert manager._tracking_observation is None
+    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)["published"]
+
+
+def test_motor_sample_requires_new_joint_and_pose_messages():
+    """A cached encoder message cannot qualify a head pose for a hold."""
+    feedback = HeadPoseFeedback()
+    pose_received = MagicMock()
+    pose_received.wait.return_value = True
+    joint_received = threading.Event()
+    read_joints = MagicMock(return_value=([0.15] + [0.0] * 6, [0.1, -0.2]))
+    joint_received.set()  # This cached joint notification is from before sample().
+    feedback.sample(pose_received, lambda: np.eye(4), read_joints, joint_received)
+    assert feedback.current_sample(time.monotonic()) is not None
+    assert feedback.current_motor_sample(time.monotonic()) is None
+    read_joints.assert_not_called()
+
+    def receive_pair(_timeout):
+        joint_received.set()
+        return True
+
+    pose_received.wait.side_effect = receive_pair
+    feedback.sample(pose_received, lambda: np.eye(4), read_joints, joint_received)
+    sample = feedback.current_motor_sample(time.monotonic())
+    assert sample is not None
+    assert sample.body_yaw == 0.15 and sample.antennas == (0.1, -0.2)
+
+
+def test_sdk_feedback_retains_received_pairs_and_invalidates_a_joint_gap(monkeypatch):
+    """A receipt survives cleared SDK events, but a genuinely old joint does not."""
+    from reachy_mini.io.protocol import HeadPoseMsg, JointPositionsMsg
+    from reachy_mini_conversation_app import robot_feedback
+
+    now = [10.0]
+    monkeypatch.setattr(robot_feedback.time, "monotonic", lambda: now[0])
+    sdk = MagicMock()
+    feedback = HeadPoseFeedback()
+    unsubscribe = feedback.subscribe_sdk(sdk)
+    joints = JointPositionsMsg(type="joint_positions", head_joint_positions=[0.15] + [0.0] * 6,
+                               antennas_joint_positions=[0.1, -0.2])
+    pose = HeadPoseMsg(type="head_pose", head_pose=np.eye(4).tolist())
+
+    sdk._dispatch(joints)
+    sdk.joint_position_received.clear()
+    now[0] = 10.01
+    sdk._dispatch(pose)
+    initial = feedback.current_motor_sample(now[0])
+    assert initial is not None and initial.timestamp == 10.0
+    assert initial.body_yaw == 0.15 and initial.antennas == (0.1, -0.2)
+
+    for now[0] in (10.06, 10.12, 10.181):
+        sdk._dispatch(pose)
+    assert feedback.current_sample(now[0]) is not None
+    assert feedback.current_motor_sample(now[0]) is None
+
+    sdk._dispatch(joints)
+    now[0] = 10.19
+    sdk._dispatch(pose)
+    recovered = feedback.current_motor_sample(now[0])
+    assert recovered is not None and recovered.feedback_epoch > initial.feedback_epoch
+
+    unsubscribe()
+    sdk._dispatch(joints)
+    sdk._dispatch(pose)
+    assert feedback.current_motor_sample(10.25) == recovered
+
+
+def test_feedback_gap_is_logged_when_epoch_advances(caplog: pytest.LogCaptureFixture) -> None:
+    """A continuity break is visible in the app log with its measured length."""
+    feedback = HeadPoseFeedback()
+    with caplog.at_level("INFO", logger="reachy_mini_conversation_app.robot_feedback"):
+        feedback.observe(10.0, np.eye(4), body_yaw=0.0, antennas=(0.0, 0.0))
+        feedback.observe(10.05, np.eye(4), body_yaw=0.0, antennas=(0.0, 0.0))
+        assert "feedback gap" not in caplog.text
+        feedback.observe(10.5, np.eye(4), body_yaw=0.0, antennas=(0.0, 0.0))
+    assert "SDK pose feedback gap 450 ms; continuity epoch advanced" in caplog.text
+    assert feedback.epoch == pytest.approx(10.05 + 0.18)
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    (
+        "handoff", "left_handoff", "outside_envelope", "left_outside_envelope", "timeout",
+        "moved_during_gap", "gap_before_wake", "stale_after_wake",
+        "camera_gap_before_wake", "camera_stale_after_wake",
+    ),
+)
+def test_supervised_voice_trial_arms_with_pcm_and_limits_one_wake_and_handoff(outcome):
+    """Exercise the one-shot worker boundary without live audio, camera, or motors."""
+    side = 1 if outcome.startswith("left_") else -1  # +1 is the robot's left (positive yaw).
+    outcome = outcome.removeprefix("left_")
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(x=4, yaw=2, pitch=3, roll=-2, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    measured = [base]
+    camera = [True]
+    worker = MovementManager(robot, TrackingSettings(settle_time=0), supervised_voice_trial=True)
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(lambda now: MeasuredHeadPose(now, measured[0], 0.0, 0.15, (0.1, -0.2)))
+
+    def tick():
+        worker._poll_signals(clock[0])
+        worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+        if robot.set_target.call_args is not None:
+            measured[0] = robot.set_target.call_args.kwargs["head"]
+        clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "awaiting_arm"
+    worker.request_voice_trial_arm(lambda _now: camera[0], lambda _now: True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    robot.wake_up.assert_not_called()
+    robot.goto_target.assert_not_called()
+    robot.enable_motors.assert_not_called()
+    robot.stop_head_tracking.assert_not_called()
+    robot.disable_wobbling.assert_not_called()
+    robot.set_automatic_body_yaw.assert_not_called()
+    robot.set_target.assert_not_called()
+    assert not worker.trial_accepts_wake(10.0, reserve=True)
+    if outcome in {"moved_during_gap", "gap_before_wake"}:
+        # A pre-wake link gap holds without writing, then re-verifies the measured ARM pose.
+        worker.set_motion_feedback_source(lambda _now: None)
+        for _ in range(10):
+            tick()
+        assert worker.get_status()["voice_trial_result"] == "armed"
+        robot.set_target.assert_not_called()
+        if outcome == "moved_during_gap":
+            worker.set_motion_feedback_source(_fresh_motor_sample)
+            tick()
+            assert worker.get_status()["voice_trial_result"] == "unexpected_trial_pose"
+            robot.set_target.assert_not_called()
+            return
+        worker.set_motion_feedback_source(lambda now: MeasuredHeadPose(now, measured[0], 1.0, 0.15, (0.1, -0.2)))
+        tick()
+        assert worker.get_status()["voice_trial_result"] == "armed"
+        robot.set_target.assert_not_called()
+    if outcome == "camera_gap_before_wake":
+        # A camera stall before any wake writes nothing and keeps listening.
+        camera[0] = False
+        for _ in range(10):
+            tick()
+        assert worker.get_status()["voice_trial_result"] == "armed"
+        robot.set_target.assert_not_called()
+        camera[0] = True
+        tick()
+        assert worker.get_status()["voice_trial_result"] == "armed"
+    path = "handoff" if outcome in {"gap_before_wake", "stale_after_wake", "camera_gap_before_wake",
+                                    "camera_stale_after_wake"} else outcome
+
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert not worker.trial_accepts_wake(clock[0], reserve=True)
+    result = worker.publish_world_gaze(
+        math.radians(45 * side), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured[0][1, 0], measured[0][0, 0]),
+    )
+    assert result["published"] and result["commanded_yaw_deg"] == pytest.approx(2.0 + 5.0 * side)
+    assert not worker.trial_accepts_wake(speech_at)
+    for _ in range(20):
+        worker.refresh_offscreen_camera(clock[0])
+        tick()
+    assert robot.set_target.call_count > 0
+    assert worker.get_status()["voice_trial_result"] == "seeking"
+    if outcome == "stale_after_wake":
+        # After a wake, any feedback gap still latches the fault and ends the trial.
+        calls = robot.set_target.call_count
+        worker.set_motion_feedback_source(lambda _now: None)
+        for _ in range(10):
+            worker.refresh_offscreen_camera(clock[0])
+            tick()
+        status = worker.get_status()
+        assert status["voice_trial_result"] == "stale_head_feedback"
+        assert status["motion_fault"] == "stale_head_feedback"
+        assert robot.set_target.call_count == calls
+        return
+    if outcome == "camera_stale_after_wake":
+        # After a wake, a camera stall still ends the trial with no further targets.
+        calls = robot.set_target.call_count
+        camera[0] = False
+        for _ in range(5):
+            tick()
+        assert worker.get_status()["voice_trial_result"] == "stale_sdk_camera"
+        # The only further write is the existing hold at the measured position.
+        assert robot.set_target.call_count <= calls + 1
+        hold = robot.set_target.call_args.kwargs
+        np.testing.assert_allclose(hold["head"], measured[0], atol=1e-7)
+        assert hold["antennas"] == (0.1, -0.2) and hold["body_yaw"] == 0.15
+        return
+    if path != "timeout":
+        faces = [(7, 400, 200)]
+        robot.look_at_image.return_value = create_head_pose(yaw=2 + side * (3 if path == "handoff" else 12))
+        worker.update_tracking_faces(faces, clock[0], preferred_person=7, group_selected=True, operator_mode="voice")
+        assert worker.get_status()["voice_trial_result"] == "seeking"
+        worker.update_tracking_faces(
+            faces, clock[0], preferred_person=7, group_selected=True, operator_mode="voice", matched_wake_caller=True,
+        )
+        if path == "handoff":
+            assert worker.get_status()["voice_trial_result"] == "face_handoff"
+    for _ in range(125):
+        worker.refresh_offscreen_camera(clock[0])
+        tick()
+    assert worker.get_status()["voice_trial_result"] == {
+        "handoff": "face_handoff_settled", "outside_envelope": "caller_outside_trial_envelope", "timeout": "no_face_within_trial_envelope",
+    }[path]
+    for call in robot.set_target.call_args_list:
+        command = call.kwargs["head"]
+        yaw = math.degrees(math.atan2(command[1, 0], command[0, 0]))
+        assert min(2.0, 2.0 + 5.0 * side) - 1e-5 <= yaw <= max(2.0, 2.0 + 5.0 * side) + 1e-5
+        np.testing.assert_allclose(command[:3, 3], base[:3, 3], atol=1e-7)
+        np.testing.assert_allclose(command[2], base[2], atol=1e-7)
+        assert call.kwargs["antennas"] == (0.1, -0.2) and call.kwargs["body_yaw"] == 0.15
+    calls = robot.set_target.call_count
+    worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
+    tick()
+    assert robot.set_target.call_count == calls
+
+
+def test_supervised_voice_trial_rejects_missing_microphone_pcm():
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, supervised_voice_trial=True)
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    manager.request_voice_trial_arm(lambda _now: True, lambda _now: False)
+    manager._poll_signals(time.monotonic())
+    assert manager.get_status()["voice_trial_result"] == "sdk_microphone_not_ready"
+    assert not manager.get_status()["head_tracking_active"]
+    robot.set_target.assert_not_called()
+
+
+def test_voice_orientation_completion_requires_measured_settling(monkeypatch):
+    """A published SDK target cannot by itself mark a measured orientation complete."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    clock = [100.0]
+    measured = [0.0]
+    manager._now = lambda: clock[0]
+    manager.request_gaze_mode("voice", offscreen=True)
+    manager._poll_signals(clock[0])
+    assert manager.publish_world_gaze(
+        math.radians(-5), hold_s=4, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: measured[0],
+    )["published"]
+    assert not manager.get_status()["voice_orientation_reached"]
+    for tick in range(145):
+        clock[0] = 100.0 + tick / 60.0
+        manager.refresh_offscreen_camera(clock[0])
+        pose = manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
+        manager._issue_control_command(*pose)
+        head = robot.set_target.call_args.kwargs["head"]
+        measured[0] = math.atan2(head[1, 0], head[0, 0])
+    assert manager.get_status()["voice_orientation_reached"]
+
+
+@pytest.mark.parametrize("tracks_feedback", (True, False))
+def test_offscreen_trajectory_uses_fresh_camera_without_retargeting(monkeypatch, tracks_feedback):
+    """A normal wake can travel beyond 5°, but not continue driving against lagging feedback."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager.set_motion_feedback_source(_fresh_motor_sample)
+    clock = [100.0]
+    manager._now = lambda: clock[0]
+    manager.request_gaze_mode("voice", offscreen=True)
+    manager._poll_signals(clock[0])
+    measured = [0.0]
+    result = manager.publish_world_gaze(
+        1.06, hold_s=4.0, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: measured[0]
+    )
+    assert result["commanded_yaw_rad"] == pytest.approx(0.85)
+    observation = manager._tracking_observation
+    yaw_trace = []
+    for tick in range(180):
+        clock[0] = 100.0 + tick / 60.0
+        if tick % 5 == 0:
+            manager.refresh_offscreen_camera(clock[0])
+        pose = manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
+        manager._issue_control_command(*pose)
+        head = robot.set_target.call_args.kwargs["head"]
+        yaw_trace.append(math.atan2(head[1, 0], head[0, 0]))
+        if tracks_feedback:
+            measured[0] = yaw_trace[-1]
+            assert manager._tracking_observation is observation
+        elif manager.get_status()["gaze_rejection"] == "offscreen_tracking_error":
+            assert manager._tracking_observation is None
+            assert yaw_trace[-1] == yaw_trace[-2]
+            manager.refresh_offscreen_camera(clock[0])
+            assert manager._tracking_observation is None
+            break
+    if tracks_feedback:
+        speed = np.diff(yaw_trace) * 60
+        assert yaw_trace[-1] > math.radians(40)
+        assert max(yaw_trace) <= 0.850001
+        assert min(speed) >= -0.0001
+        assert max(speed) <= manager.tracking_settings.max_speed + 0.0001
+        assert max(abs(np.diff(speed))) * 60 <= manager.tracking_settings.max_acceleration + 0.001
+        clock[0] += manager.tracking_settings.stale_after + 0.01
+        manager.refresh_offscreen_camera(clock[0])
+        pose = manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
+        manager._issue_control_command(*pose)
+        assert manager._tracking_observation is None
+        assert manager.get_status()["gaze_rejection"] == "stale_camera_during_voice_turn"
+    else:
+        assert manager.get_status()["gaze_rejection"] == "offscreen_tracking_error"
+
+
+def _coordinated_orient_worker(orient_deg, *, start_yaw_deg=44.7, start_body_deg=30.6, step_deg=15.0, body_follows=True):
+    """Build a supervised coordinated worker whose measured pose follows its own commands."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(x=4, yaw=start_yaw_deg, pitch=3, roll=-2, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    measured = {"head": base, "body": math.radians(start_body_deg)}
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(step_deg), orient_test_rad=math.radians(orient_deg),
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], (0.1, -0.2))
+    )
+
+    def tick():
+        worker._poll_signals(clock[0])
+        worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+        worker.refresh_offscreen_camera(clock[0])
+        if robot.set_target.call_args is not None:
+            measured["head"] = robot.set_target.call_args.kwargs["head"]
+            if body_follows:
+                measured["body"] = robot.set_target.call_args.kwargs["body_yaw"]
+        clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
+    return worker, robot, tick, measured, base
+
+
+def _yaw_deg(matrix):
+    return math.degrees(math.atan2(matrix[1, 0], matrix[0, 0]))
+
+
+@pytest.mark.parametrize("orient_deg", (-15.0, 15.0))
+def test_coordinated_orient_test_turns_body_with_head_near_center(orient_deg):
+    """The existing body axis carries the turn; the head rides rigidly on the body at its ARM angle."""
+    worker, robot, tick, measured, base = _coordinated_orient_worker(orient_deg)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "seeking"
+    for _ in range(400):
+        tick()
+        if worker.get_status()["voice_trial_result"] != "seeking":
+            break
+    assert worker.get_status()["voice_trial_result"] == "orient_settled"
+    target = 44.7 + orient_deg
+    body_target = target - 14.1  # The ARM neck offset (44.7° - 30.6°) is kept: no head-relative motion.
+    assert _yaw_deg(measured["head"]) == pytest.approx(target, abs=2.0)
+    assert math.degrees(measured["body"]) == pytest.approx(body_target, abs=2.0)
+    previous_body = 30.6
+    for call in robot.set_target.call_args_list:
+        command = call.kwargs
+        yaw, body = _yaw_deg(command["head"]), math.degrees(command["body_yaw"])
+        assert min(44.7, target) - 1e-4 <= yaw <= max(44.7, target) + 1e-4
+        assert min(30.6, body_target) - 1e-4 <= body <= max(30.6, body_target) + 1e-4
+        assert yaw - body == pytest.approx(14.1, abs=1e-4)
+        assert abs(body - previous_body) <= math.degrees(0.3 * 0.02) + 1e-3  # Existing body speed limit.
+        previous_body = body
+        assert command["antennas"] == (0.1, -0.2)
+        np.testing.assert_allclose(command["head"][2, 3], base[2, 3], atol=1e-7)
+        np.testing.assert_allclose(command["head"][2, :3], base[2, :3], atol=1e-6)
+    assert robot.set_target.call_count > 10
+    robot.set_automatic_body_yaw.assert_called_with(False)
+
+
+def test_coordinated_orient_test_rejects_out_of_reach_target_without_motion():
+    """A turn past both limits (body at ±57°, head at its head-to-body limit) is refused at ARM."""
+    worker, robot, tick, _measured, _base = _coordinated_orient_worker(
+        15.0, start_yaw_deg=57.0 + 48.0, start_body_deg=57.0, step_deg=15.0,
+    )
+    for _ in range(5):
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "trial_envelope_outside_limits"
+    robot.set_target.assert_not_called()
+
+
+def test_coordinated_orient_test_stops_on_body_tracking_error():
+    """A body that does not follow ends the trial; the feedback-regulated command never runs ahead of it."""
+    worker, robot, tick, measured, _base = _coordinated_orient_worker(-15.0, body_follows=False)
+    for _ in range(300):
+        tick()
+        if worker.get_status()["voice_trial_result"] != "seeking":
+            break
+    status = worker.get_status()
+    assert status["voice_trial_result"] == "orient_not_following"
+    assert status["motion_fault"] == "orient_not_following"
+    commanded = [math.degrees(call.kwargs["body_yaw"]) for call in robot.set_target.call_args_list]
+    # The command stayed within the 2.5° feedback lead of the stuck body, far from the 16.5° target.
+    assert min(commanded) >= 30.6 - 2.5 - 1e-3
+
+
+@pytest.mark.parametrize("side", (-1, 1))
+def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(side):
+    """End to end through the real wake path: wake -> feedback-regulated body turn -> stall -> face -> tracking.
+
+    The simulated robot reaches each command after the measured ~0.32 s delay, and its head falls 2.5°
+    short of any head-relative (neck) motion, like the physical servo residual. Camera freshness is
+    refreshed only while frames "arrive", as people.py does.
+    """
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    start_yaw, start_body = (44.7, 30.6) if side < 0 else (-20.0, -10.0)
+    twist = start_yaw - start_body
+    base = create_head_pose(x=4, yaw=start_yaw, pitch=3, roll=-2, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    camera = [True]
+    residual = 2.5
+    sent = []
+    leads = []
+    head_leads = []
+    measured = {"head": base, "body": math.radians(start_body)}
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(90),
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], (0.1, -0.2))
+    )
+
+    def tick():
+        before = len(robot.set_target.call_args_list)
+        worker._poll_signals(clock[0])
+        worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+        if camera[0]:
+            worker.refresh_offscreen_camera(clock[0])
+        if len(robot.set_target.call_args_list) > before:
+            command = robot.set_target.call_args.kwargs
+            leads.append(abs(math.degrees(command["body_yaw"] - measured["body"])))
+            head_leads.append(abs(_yaw_deg(command["head"]) - _yaw_deg(measured["head"])))
+            sent.append(command)
+            delayed = sent[max(0, len(sent) - 1 - 16)]  # ~0.32 s WiFi/daemon/servo delay.
+            body = math.degrees(delayed["body_yaw"])
+            neck = _yaw_deg(delayed["head"]) - body
+            moved = neck - twist
+            neck -= math.copysign(min(residual, abs(moved)), moved)  # Servo residual on neck motion only.
+            head = np.array(delayed["head"], dtype=np.float64)
+            head[:3, :3] = create_head_pose(yaw=body + neck - _yaw_deg(delayed["head"]))[:3, :3] @ head[:3, :3]
+            measured["head"] = head
+            measured["body"] = delayed["body_yaw"]
+        clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    worker.request_voice_trial_arm(lambda _now: camera[0], lambda _now: True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    bearing = start_yaw + side * 75.0  # Caller well outside the camera view.
+    body_target = max(-math.degrees(1.0), min(math.degrees(1.0), bearing - twist))  # Existing ±57° limit.
+    neck_limit = math.degrees(TrackingSettings().yaw_limit)
+    # Body phase: the head rides at its ARM angle. Past the body limit the head continues on the body.
+    gaze = max(body_target - neck_limit, min(body_target + neck_limit, bearing))
+    head_phase = abs(gaze - (body_target + twist)) > 2.0
+    assert head_phase == (side > 0)  # Right: the body alone reaches. Left: the body hits 57° first.
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    result = worker.publish_world_gaze(
+        math.radians(bearing), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )
+    assert result["published"] and result["commanded_yaw_deg"] == pytest.approx(gaze)
+    for _ in range(100):
+        tick()
+    assert side * (math.degrees(measured["body"]) - start_body) > 8  # Visibly rotating toward the voice.
+    # A 2 s WebRTC stall does not pause the audio-oriented turn: motor feedback, not frames, regulates it.
+    camera[0] = False
+    worker.clear_tracking_aim(preserve_offscreen=True)  # people.py expires visual evidence on the stall.
+    calls, body_before = robot.set_target.call_count, math.degrees(measured["body"])
+    for _ in range(100):
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "seeking"
+    assert robot.set_target.call_count > calls
+    assert side * (math.degrees(measured["body"]) - body_before) > 5
+    camera[0] = True
+    for _ in range(900):
+        tick()
+        if (
+            abs(math.degrees(measured["body"]) - body_target) < 1.5
+            and abs(_yaw_deg(measured["head"]) - gaze) <= residual + 1.5
+        ):
+            break
+    status = worker.get_status()
+    assert status["voice_trial_result"] == "seeking" and status["motion_fault"] is None
+    assert math.degrees(measured["body"]) == pytest.approx(body_target, abs=1.5)
+    # Full reach: the head ends on the voice gaze, short only by the simulated servo residual and the
+    # ~1.1° settling band of the shared tracking axis (well inside the camera's field of view).
+    assert _yaw_deg(measured["head"]) == pytest.approx(gaze, abs=residual + 1.5)
+    # Feedback regulation: the body command never led the measured body by more than 2.5°. While the
+    # body moves, the head rides rigidly on it; the head moves on the body only once the body is at its
+    # target, at most 5° ahead of the measured head (face-tracking controller, feedback-paced).
+    assert max(leads) <= 2.5 + 1e-6
+    for command in sent:
+        neck = _yaw_deg(command["head"]) - math.degrees(command["body_yaw"])
+        if abs(math.degrees(command["body_yaw"]) - body_target) > 2.0:  # Body still travelling.
+            assert neck == pytest.approx(twist, abs=1e-4)
+    assert max(head_leads) <= 5.0 + 1e-4  # float32 head pose
+    # The caller is 6° past the commanded gaze; the detector matches them, and face tracking takes over.
+    face_yaw = [gaze + side * 6.0]
+    robot.look_at_image.side_effect = lambda *_a, **_k: create_head_pose(yaw=face_yaw[0])
+    worker.update_tracking_faces(
+        [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="voice",
+        matched_wake_caller=True,
+    )
+    status = worker.get_status()
+    assert status["voice_trial_result"] == "face_tracking" and status["motion_fault"] is None
+    assert worker.voice_trial_graduated
+    # The multiparty gaze policy owns the gaze through the existing face tracking controller.
+    # The caller walks further; the group-gaze aims (people.py "social" mode) keep head and body following.
+    for step in range(300):
+        face_yaw[0] = gaze + side * (6.0 + min(15.0, step * 0.1))
+        worker.update_tracking_faces(
+            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+        )
+        tick()
+    assert worker.get_status()["motion_fault"] is None
+    assert _yaw_deg(measured["head"]) == pytest.approx(face_yaw[0], abs=residual + 2.0)
+    for call in robot.set_target.call_args_list:
+        body = math.degrees(call.kwargs["body_yaw"])
+        assert abs(body) <= math.degrees(1.0) + 1e-6  # Existing ±57° body limit.
+        assert abs(_yaw_deg(call.kwargs["head"]) - body) <= math.degrees(0.85) + 1e-6
+        assert call.kwargs["antennas"] == (0.1, -0.2)
+    # Face tracking stays in control (the handoff status must not read as "trial over").
+    assert worker.get_status()["voice_trial_result"] == "face_tracking"
+    # A camera gap right after the handoff (people.py expires visual evidence) is not the caller leaving.
+    worker.clear_tracking_aim(preserve_offscreen=True)
+    gap_start = clock[0]
+    # Even a long stall (no frames arrive) keeps face tracking: absence is judged on frames that arrive.
+    while clock[0] - gap_start < 5.0:
+        worker._continuous_rearm(clock[0])
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "face_tracking" and worker.voice_trial_graduated
+    # The first frame after the stall is not 5 s of absence: the count restarts when frames resume.
+    worker.note_detection_frame(clock[0])
+    worker._continuous_rearm(clock[0])
+    assert worker.get_status()["voice_trial_result"] == "face_tracking" and worker.voice_trial_graduated
+    # The caller leaves the view: after 3 s of fresh frames without the face, tracking ends and Follow
+    # Voice listens again.
+    for _ in range(200):
+        worker.note_detection_frame(clock[0])
+        worker._continuous_rearm(clock[0])
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "face_lost"
+    assert not worker.voice_trial_graduated
+    calls = robot.set_target.call_count
+    for _ in range(20):
+        worker._continuous_rearm(clock[0])
+        tick()
+    assert robot.set_target.call_count == calls
+    # STOP / mode change ends writes.
+    worker.request_gaze_mode("off")
+    tick()
+    calls = robot.set_target.call_count
+    for _ in range(20):
+        tick()
+    assert robot.set_target.call_count == calls
+
+
+@pytest.mark.parametrize("failure", ["feedback_lost", "body_stuck"])
+def test_audio_oriented_turn_during_camera_stall_still_stops_on_motor_feedback(failure):
+    """With frames stalled, motor feedback alone still ends the turn and stops writes."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(yaw=0.0, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock, camera, feedback = [10.0], [True], [True]
+    measured = {"head": base, "body": 0.0}
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(90),
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], (0.1, -0.2)) if feedback[0] else None
+    )
+
+    def tick():
+        before = robot.set_target.call_count
+        worker._poll_signals(clock[0])
+        worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+        if camera[0]:
+            worker.refresh_offscreen_camera(clock[0])
+        if robot.set_target.call_count > before and not (failure == "body_stuck" and not camera[0]):
+            measured["head"] = np.array(robot.set_target.call_args.kwargs["head"], dtype=np.float64)
+            measured["body"] = robot.set_target.call_args.kwargs["body_yaw"]
+        clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    worker.request_voice_trial_arm(lambda _now: camera[0], lambda _now: True)
+    tick()
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert worker.publish_world_gaze(
+        math.radians(70), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )["published"]
+    for _ in range(50):
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "seeking"
+    camera[0] = False
+    feedback[0] = failure != "feedback_lost"
+    for _ in range(100):
+        tick()
+    status = worker.get_status()
+    expected = "stale_head_feedback" if failure == "feedback_lost" else "orient_not_following"
+    assert status["voice_trial_result"] == expected
+    calls = robot.set_target.call_count
+    for _ in range(50):
+        tick()
+    assert robot.set_target.call_count == calls
+
+
+def _armed_coordinated_listener():
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(yaw=0.0, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock, feedback = [10.0], [True]
+    measured = {"head": base, "body": 0.0}
+    epoch = [1.0]
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(90),
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, measured["head"], epoch[0], measured["body"], (0.1, -0.2))
+        if feedback[0] else None
+    )
+
+    def tick():
+        before = robot.set_target.call_count
+        worker._poll_signals(clock[0])
+        worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+        worker.refresh_offscreen_camera(clock[0])
+        if robot.set_target.call_count > before:
+            measured["head"] = np.array(robot.set_target.call_args.kwargs["head"], dtype=np.float64)
+            measured["body"] = robot.set_target.call_args.kwargs["body_yaw"]
+        clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    return worker, robot, clock, feedback, epoch, measured, tick
+
+
+def test_feedback_gap_during_pending_wake_holds_then_turns_after_reverified_feedback():
+    worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    # The link drops while the wake is being transcribed: nothing moves, the window stays open.
+    feedback[0] = False
+    calls = robot.set_target.call_count
+    for _ in range(50):
+        tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    assert robot.set_target.call_count == calls
+    # A wake cannot move the robot without fresh feedback.
+    assert not worker.publish_world_gaze(
+        math.radians(60), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: None,
+    )["published"]
+    assert robot.set_target.call_count == calls
+    # Feedback returns on a new epoch at the ARM pose: re-verified, then the retained wake turns the body.
+    feedback[0], epoch[0] = True, 2.0
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    result = worker.publish_world_gaze(
+        math.radians(60), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )
+    assert result["published"]
+    for _ in range(100):
+        tick()
+    assert worker.get_status()["motion_fault"] is None
+    assert math.degrees(measured["body"]) > 5
+    # After the wake is committed, a feedback gap is a motion event again: it stops the turn.
+    feedback[0] = False
+    tick()
+    calls = robot.set_target.call_count
+    for _ in range(20):
+        tick()
+    assert robot.set_target.call_count == calls
+    assert worker.get_status()["voice_trial_result"] != "seeking"
+
+
+def test_expired_wake_reservation_does_not_block_the_next_wake():
+    worker, _robot, clock, _feedback, _epoch, _measured, tick = _armed_coordinated_listener()
+    first = clock[0]
+    assert worker.trial_accepts_wake(first, reserve=True)  # Its bearing is later rejected; no wake is published.
+    clock[0] += 1.0
+    assert not worker.trial_accepts_wake(clock[0], reserve=True)  # Still inside the first wake's window.
+    clock[0] += 3.0
+    second = clock[0] - 0.5
+    assert worker.trial_accepts_wake(second, reserve=True)
+
+
+def test_coordinated_mode_rejects_large_step_without_flag():
+    """Steps above 5° stay unavailable unless coordinated body motion is enabled."""
+    with pytest.raises(ValueError):
+        MovementManager(MagicMock(), supervised_voice_trial=True, trial_step_rad=math.radians(15))
+    with pytest.raises(ValueError):
+        MovementManager(MagicMock(), supervised_voice_trial=True, orient_test_rad=math.radians(5))
+
+
+@pytest.mark.parametrize("target", [-1.5, 1.5])
+def test_coordinated_base_assist_extends_face_tracking_reach(target: float) -> None:
+    """With coordinated body motion, the existing base assist carries the gaze past the old 48.7° room limit."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0), coordinated_body=True)
+    manager._handle_command("set_head_tracking", True, 0.0)
+    neck_limit = TrackingSettings().yaw_limit
+    previous_body = 0.0
+    for tick in range(901):
+        now = tick / 60
+        manager._now = lambda: now
+        manager._tracking_observation = (1, target, 0.0, now)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+        yaw = np.arctan2(pose[0][1, 0], pose[0][0, 0])
+        assert abs(yaw - pose[2]) <= neck_limit + 1e-6  # Head limit now applies relative to the body.
+        assert abs(pose[2]) <= 1.0 + 1e-9  # Existing body travel.
+        assert abs(pose[2] - previous_body) * 60 <= 0.3 + 1e-8
+        previous_body = pose[2]
+    assert yaw == pytest.approx(target, abs=0.03)
+    # The body stops at its existing travel limit; the head covers the remainder within its limit.
+    assert pose[2] == pytest.approx(math.copysign(1.0, target), abs=0.02)
+
+
+def test_room_relative_head_limit_is_unchanged_without_coordinated_flag() -> None:
+    """Default tracking keeps the existing ±48.7° room-relative head limit."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(settle_time=0))
+    manager._handle_command("set_head_tracking", True, 0.0)
+    for tick in range(901):
+        now = tick / 60
+        manager._now = lambda: now
+        manager._tracking_observation = (1, 1.5, 0.0, now)
+        pose = manager._apply_head_tracking(manager._get_primary_pose(now), now)
+        manager._issue_control_command(*pose)
+    assert np.arctan2(pose[0][1, 0], pose[0][0, 0]) == pytest.approx(TrackingSettings().yaw_limit, abs=0.02)
+
+
+def test_continuous_follow_voice_never_clears_a_motion_fault_without_operator_and_verified_recovery():
+    """After a fault the worker stays stopped; only an explicit, verified clearance lets it listen again."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(yaw=3, mm=True)  # Within the re-centring band: listens at once.
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    feedback = [True]
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(45), continuous_follow_voice=True,
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, base, 0.0, 0.0, (0.1, -0.2)) if feedback[0] else None
+    )
+
+    def tick(n=1):
+        for _ in range(n):
+            worker._poll_signals(clock[0])
+            worker._continuous_rearm(clock[0])
+            worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+            clock[0] += 0.02
+
+    worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed" and worker.voice_trial_generation == 1
+    with worker._status_lock:
+        worker._latch_motion_fault("stale_head_feedback", clock[0])
+    tick(500)  # 10 s: no automatic re-arm or clearance.
+    assert worker.get_status()["motion_fault"] == "stale_head_feedback" and worker.voice_trial_generation == 1
+    feedback[0] = False
+    assert worker.clear_motion_fault() == "feedback_not_recovered"
+    feedback[0] = True
+    assert worker.clear_motion_fault() == "verifying_stationary"
+    clock[0] += 0.4
+    assert worker.clear_motion_fault() == "cleared"
+    tick(5)
+    assert worker.get_status()["voice_trial_result"] == "armed" and worker.voice_trial_generation == 2
+
+
+def _continuous_worker(start_yaw_deg: float, start_body_deg: float, camera_fresh: bool = True):
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(yaw=start_yaw_deg, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    measured = {"head": base, "body": math.radians(start_body_deg)}
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(90), continuous_follow_voice=True,
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, measured["head"], 1.0, measured["body"], (0.1, -0.2))
+    )
+
+    def tick(n=1):
+        for _ in range(n):
+            before = robot.set_target.call_count
+            worker._poll_signals(clock[0])
+            worker._continuous_rearm(clock[0])
+            worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+            worker.refresh_offscreen_camera(clock[0])
+            # people.py clears the aim on every frame without a face when no wake acquisition is active.
+            worker.clear_tracking_aim(preserve_offscreen=True)
+            if robot.set_target.call_count > before:
+                measured["head"] = np.array(robot.set_target.call_args.kwargs["head"], dtype=np.float64)
+                measured["body"] = robot.set_target.call_args.kwargs["body_yaw"]
+            clock[0] += 0.02
+
+    assert not worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    tick()
+    worker.request_voice_trial_arm(lambda _now: camera_fresh, lambda _now: True)
+    return worker, robot, clock, measured, tick
+
+
+@pytest.mark.parametrize("camera_fresh", [True, False])
+def test_continuous_follow_voice_recentres_body_and_head_before_listening(camera_fresh):
+    """Parked at the left extreme (body 54°, head twisted 16° further), it returns to centre, then listens.
+
+    Re-centring is regulated by motor feedback, so a frozen camera does not stop it.
+    """
+    worker, robot, clock, measured, tick = _continuous_worker(70.0, 54.0, camera_fresh)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "seeking"  # Re-centring, not listening yet.
+    assert not worker.trial_accepts_wake(clock[0] - 0.01)
+    for _ in range(2000):
+        tick()
+        if worker.get_status()["voice_trial_result"] == "armed":
+            break
+    status = worker.get_status()
+    assert status["voice_trial_result"] == "armed" and status["motion_fault"] is None
+    assert abs(math.degrees(measured["body"])) <= 2.0
+    assert abs(_yaw_deg(measured["head"])) <= 4.0
+    for call in robot.set_target.call_args_list:
+        body = math.degrees(call.kwargs["body_yaw"])
+        assert abs(body) <= math.degrees(1.0) + 1e-6
+        assert abs(_yaw_deg(call.kwargs["head"]) - body) <= math.degrees(TrackingSettings().yaw_limit) + 1e-6
+
+
+def test_continuous_no_face_timeout_is_not_a_fault_and_listens_again():
+    worker, _robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert worker.publish_world_gaze(
+        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )["published"]
+    seen = set()
+    for _ in range(3000):
+        tick()
+        seen.add(worker.get_status()["voice_trial_result"])
+        if "no_face_within_trial_envelope" in seen and worker.get_status()["voice_trial_result"] == "armed":
+            break
+    assert "no_face_within_trial_envelope" in seen
+    status = worker.get_status()
+    assert status["motion_fault"] is None and status["voice_trial_result"] == "armed"
+    assert abs(math.degrees(measured["body"])) <= 2.0  # Re-centred before listening again.
+
+
+def test_wake_during_group_gaze_tracking_redirects_without_recentre():
+    """After a handoff the multiparty gaze owns the gaze; a new wake re-arms Follow Voice for that same speech."""
+    worker, robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    generation = worker.voice_trial_generation
+    speech_at = clock[0] - 0.5
+    assert not worker.request_voice_redirect(speech_at)  # Only during gaze tracking after a handoff.
+    with worker._status_lock:
+        worker._graduate_voice_trial_locked(clock[0])
+    assert worker.voice_trial_graduated and worker._operator_mode == "social" and worker._exclusive_group_gaze
+    # Group gaze tracking moved the robot off-centre (a face-lost would re-centre from here).
+    measured["head"], measured["body"] = create_head_pose(yaw=50.0, mm=True), math.radians(40.0)
+    assert not worker.request_voice_redirect(clock[0] - 5.0)  # Older than the wake window.
+    assert worker.request_voice_redirect(speech_at)
+    tick()
+    status = worker.get_status()
+    assert worker.voice_trial_generation == generation + 1 and not worker.voice_trial_graduated
+    assert status["voice_trial_result"] == "armed" and status["motion_fault"] is None  # Listening, not re-centring.
+    assert worker.trial_accepts_wake(speech_at, reserve=True)  # The redirecting utterance is the wake.
+    calls = robot.set_target.call_count
+    tick(20)
+    assert robot.set_target.call_count == calls  # Nothing moves until the wake's bearing is submitted.
+
+
+def _tilt_deg(matrix):
+    pitch = math.degrees(math.asin(max(-1.0, min(1.0, -float(matrix[2, 0])))))
+    return pitch, math.degrees(math.atan2(float(matrix[2, 1]), float(matrix[2, 2]))), float(matrix[2, 3]) * 1000
+
+
+def _woken_from_sunk_head(target_deg=40.0):
+    worker, robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
+    # The robot rests sunk 16 mm and looking up 15° (measured on the robot, 2026-12-05).
+    measured["head"] = create_head_pose(z=-16, pitch=-15, mm=True, degrees=True)
+    tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert worker.publish_world_gaze(
+        math.radians(target_deg), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )["published"]
+    return worker, robot, clock, measured, tick
+
+
+def test_wake_lifts_the_head_with_a_curious_tilt_and_looks_around_without_a_face(monkeypatch):
+    monkeypatch.setenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", "1")
+    worker, robot, clock, measured, tick = _woken_from_sunk_head()
+    yaws = []
+    for _ in range(1500):
+        tick()
+        trial = worker._voice_trial
+        if trial is None:
+            break
+        if trial.scan_started is not None:
+            yaws.append(_yaw_deg(robot.set_target.call_args.kwargs["head"]))
+    assert yaws, "never looked around at the sound bearing"
+    tilts = [_tilt_deg(call.kwargs["head"]) for call in robot.set_target.call_args_list]
+    assert max(z for _p, _r, z in tilts) == pytest.approx(0.0, abs=0.1)  # Lifted to the neutral height.
+    # While turning: looking slightly up, tilted toward the sound; looking around: further up.
+    assert any(abs(p + 8.0) <= 0.5 and abs(r - 6.0) <= 0.5 for p, r, _z in tilts)
+    assert any(abs(p + 12.0) <= 0.5 for p, _r, _z in tilts)
+    target = 40.0
+    assert max(yaws) >= target + 8.0 and min(yaws) <= target - 8.0  # Looked to both sides of the bearing.
+    status = worker.get_status()
+    assert status["motion_fault"] is None  # The no-face search ends without a fault.
+    previous = None
+    for call in robot.set_target.call_args_list:
+        pitch, roll, _z = _tilt_deg(call.kwargs["head"])
+        assert -15.0 - 1e-3 <= pitch <= 0.0 and abs(roll) <= 6.0 + 1e-3  # Tilt stays bounded.
+        if previous is not None:
+            assert abs(pitch - previous[0]) <= 0.5 and abs(roll - previous[1]) <= 0.5  # Slewed, never jumps.
+        previous = (pitch, roll)
+
+
+@pytest.mark.parametrize("curious", ["0", "1"])
+def test_unexpected_head_tilt_still_stops_a_woken_turn(monkeypatch, curious):
+    monkeypatch.setenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", curious)
+    worker, robot, clock, measured, tick = _woken_from_sunk_head()
+    tick(30)
+    assert worker._voice_trial is not None and worker.get_status()["motion_fault"] is None
+    # The head drifts 5° in roll away from every recent command: the envelope stops the turn.
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(
+            now, robot.set_target.call_args.kwargs["head"] @ create_head_pose(roll=5, degrees=True), 1.0,
+            robot.set_target.call_args.kwargs["body_yaw"], (0.1, -0.2),
+        )
+    )
+    tick(5)
+    assert worker._voice_trial is None
+    assert worker.get_status()["voice_trial_result"] == "unexpected_trial_pose"
+
+
+def test_default_turn_keeps_the_arm_tilt_and_still_looks_around(monkeypatch):
+    """Default: the head keeps its ARM tilt and height while turning; the yaw-only look-around still runs."""
+    monkeypatch.delenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", raising=False)
+    worker, robot, clock, measured, tick = _woken_from_sunk_head()
+    yaws = []
+    for _ in range(1500):
+        tick()
+        trial = worker._voice_trial
+        if trial is None:
+            break
+        if trial.scan_started is not None:
+            yaws.append(_yaw_deg(robot.set_target.call_args.kwargs["head"]))
+    assert yaws and max(yaws) >= 48.0 and min(yaws) <= 32.0
+    assert worker.get_status()["motion_fault"] is None
+    for call in robot.set_target.call_args_list:
+        pitch, roll, z = _tilt_deg(call.kwargs["head"])
+        assert pitch == pytest.approx(-15.0, abs=0.05) and roll == pytest.approx(0.0, abs=0.05)  # Tilt unchanged.
+        assert z == pytest.approx(-16.0, abs=0.05)  # Position held (moving it trips the tilt check on the robot).
+
+
+def test_turn_recentres_a_head_left_off_to_the_side(monkeypatch):
+    """Opt-in posture: a head left 25 mm to the side (measured 2026-12-05) moves back over the body centre."""
+    monkeypatch.setenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", "1")
+    worker, robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
+    measured["head"] = create_head_pose(x=15, y=-25, z=-12, pitch=-15, mm=True, degrees=True)
+    tick()
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert worker.publish_world_gaze(
+        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )["published"]
+    tick(200)  # 4 s
+    head = robot.set_target.call_args.kwargs["head"]
+    assert math.hypot(float(head[0, 3]), float(head[1, 3])) * 1000 <= 0.1 and abs(float(head[2, 3])) * 1000 <= 0.1
+    assert worker.get_status()["motion_fault"] is None

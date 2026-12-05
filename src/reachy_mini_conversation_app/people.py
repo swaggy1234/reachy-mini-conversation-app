@@ -6,23 +6,20 @@ runs separately and personal context is scoped to one unambiguous visible person
 
 import os
 import re
-import sys
 import json
 import math
 import time
 import asyncio
 import logging
+import sqlite3
 import threading
 from typing import Any, Protocol
 from pathlib import Path
 from datetime import datetime, timezone
-from dataclasses import replace, dataclass
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from dataclasses import replace
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, TimeoutError, ThreadPoolExecutor
-from urllib.parse import urlparse
 
-import cv2
 import numpy as np
 from numpy.typing import NDArray
 
@@ -33,70 +30,86 @@ from reachy_mini_conversation_app.identity import (
     LocalIdentityStore,
     RecognitionThresholds,
 )
-from reachy_mini_conversation_app.identity.confirmation import ConfirmationOutcome
-from reachy_mini_conversation_app.identity.learning import ContinualLearningGate
+from reachy_mini_conversation_app.dashboard import DashboardRouter
+from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, host_enabled
+from reachy_mini_conversation_app.face_preview import FacePreview
+from reachy_mini_conversation_app.webrtc_health import PeerHealth
+from reachy_mini_conversation_app.robot_feedback import HeadPoseFeedback, MeasuredHeadPose
+from reachy_mini_conversation_app.camera_pipeline import (
+    request_sdk_video_keyframe,
+    PersonTrack,
+    CapturedFrame,
+    DetectionResult,
+    LatestFrameSlot,
+    PipelineMetrics,
+    OverlayDetections,
+    DetectionSequencer,
+    recover_sdk_webrtc,
+    configure_latest_frame_video,
+)
 from reachy_mini_conversation_app.face_embeddings import (
     FACE_FAIL_VOTES,
-    FACE_KEEP_LABEL_FLOOR,
-    FACE_MATCH_MARGIN,
     FACE_MATCH_VOTES,
-    FACE_RECOGNITION_INTERVAL,
+    FACE_MATCH_MARGIN,
+    FACE_KEEP_LABEL_FLOOR,
+    FACE_STRONG_THRESHOLD,
     FACE_REINFORCE_INTERVAL,
     FACE_REINFORCE_THRESHOLD,
+    FACE_RECOGNITION_INTERVAL,
     FACE_SIMILARITY_THRESHOLD,
-    FACE_STRONG_THRESHOLD,
-    face_auto_confirm_enabled,
-    face_identity_enabled,
-    face_reinforce_enabled,
     warm_face_models,
     detect_face_boxes,
+    face_identity_enabled,
+    face_reinforce_enabled,
+    face_auto_confirm_enabled,
 )
 from reachy_mini_conversation_app.group_attention import (
     GroupAttention,
     SoundDirectionReader,
     social_attention_enabled,
 )
-from reachy_mini_conversation_app.camera_pipeline import (
-    CapturedFrame,
-    DetectionResult,
-    DetectionSequencer,
-    LatestFrameSlot,
-    OverlayDetections,
-    PipelineMetrics,
+from reachy_mini_conversation_app.identity.learning import ContinualLearningGate
+from reachy_mini_conversation_app.active_speaker_doa import ActiveSpeakerFuser
+from reachy_mini_conversation_app.attention.doa_shadow import INTERVAL_LOOKBACK_S, assess_interval
+from reachy_mini_conversation_app.attention.group_gaze import (
+    GlanceLease,
+    select_group_gaze,
+    selected_face_aim,
+    group_gaze_enabled,
 )
-from reachy_mini_conversation_app.dashboard import DashboardRouter
+from reachy_mini_conversation_app.multiparty_attention import (
+    VisiblePerson,
+    AttentionDryRunLog,
+    MultipartyAttentionPolicy,
+    multiparty_attention_enabled,
+)
+from reachy_mini_conversation_app.attention.doa_history import get_doa_history
+from reachy_mini_conversation_app.identity.confirmation import ConfirmationOutcome
 from reachy_mini_conversation_app.identity_observability import (
     CameraHealth,
     TrackSnapshot,
     get_observatory,
     label_from_evidence,
 )
-from reachy_mini_conversation_app.active_speaker_doa import (
-    ActiveSpeakerFuser,
-    DoAHintPoller,
+from reachy_mini_conversation_app.attention.wake_behavior import WakeRequest, WakeBehavior
+from reachy_mini_conversation_app.speaker_evidence_adapter import (
+    DoAFaceClaim,
+    AudioObservation,
+    VisualObservation,
+    SpeakerEvidenceAdapter,
 )
-from reachy_mini_conversation_app.attention.doa_history import get_doa_history
-from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
-from reachy_mini_conversation_app.attention.group_gaze import GlanceLease, group_gaze_enabled, select_group_gaze
 from reachy_mini_conversation_app.attention.social_attention import (
-    SocialAttentionDecision,
     SocialConfig,
     SocialAttentionPolicy,
+    SocialAttentionDecision,
 )
-from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, host_enabled
-from reachy_mini_conversation_app.multiparty_attention import (
-    AttentionDryRunLog,
-    MultipartyAttentionPolicy,
-    VisiblePerson,
-    multiparty_attention_enabled,
-    speaker_is_verified,
+from reachy_mini_conversation_app.attention.speech_direction import (
+    SpeechDirectionAdapter,
+    acquire_voice_face,
+    speech_direction_enabled,
+    speech_direction_motors_enabled,
 )
-from reachy_mini_conversation_app.speaker_evidence_adapter import (
-    AudioObservation,
-    DoAFaceClaim,
-    SpeakerEvidenceAdapter,
-    VisualObservation,
-)
+from reachy_mini_conversation_app.attention.voice_orient_policy import voice_orient_hold_s, plan_clamped_voice_yaw
 
 
 logger = logging.getLogger(__name__)
@@ -125,20 +138,21 @@ _CAMERA_PERIOD_BROWSER_FED = 1.0 / 4.0
 _BROWSER_VISION_FRESH_S = 0.45
 _YOLO_IDLE_WAIT = 0.005
 # Wireless WebRTC appsink often goes quiet for many seconds; renegotiate before the UI freezes.
-# Soft NULL→PLAYING does not revive a dead ICE session — go straight to hard reconnect.
 _CAMERA_GAP_RECOVER_SECONDS = 2.0
+# Measured 2026-12-05: video resumed ~30 ms after a keyframe request, so ask for one early.
+# Replacing the peer still waits for the existing 2 s gap plus the keyframe response window.
+_CAMERA_KEYFRAME_GAP_SECONDS = 0.6
+_CAMERA_KEYFRAME_RESPONSE_SECONDS = 1.0
 # After a successful frame, wait before another renegotiate (avoids peer flapping).
 _CAMERA_RECOVER_COOLDOWN_SECONDS = 8.0
 # If renegotiate produced no frames, retry sooner than the success cooldown.
 _CAMERA_RECOVER_RETRY_SECONDS = 3.0
 # Drop YOLO results older than this before they can refresh motor aims.
 _STALE_DETECT_SECONDS = 0.6
+_MIC_GAP_RECOVER_SECONDS = 5.0  # Video fresh but no robot microphone PCM this long: replace the peer.
 # Ignore tiny YOLO boxes when aiming the head (reflections / shoulders).
 _MIN_FACE_AREA_FRAC = 0.008
 # Preview JPEG: encode on HTTP pull only; downscale for encode speed (YOLO keeps full res).
-_PREVIEW_JPEG_QUALITY = 70
-_PREVIEW_MAX_WIDTH = 960
-_PREVIEW_STATIC = Path(__file__).resolve().parent / "static"
 # Session-only anonymous face gallery (not the named guest DB).
 _ANON_REID_THRESHOLD = FACE_SIMILARITY_THRESHOLD
 _MAX_CAPTURE_SECONDS = 20
@@ -223,6 +237,9 @@ class _TrackingSink(Protocol):
         preferred_person: int | None = None,
         *,
         group_glance: GlanceLease | None = None,
+        group_selected: bool = False,
+        operator_mode: str | None = None,
+        matched_wake_caller: bool = False,
     ) -> None:
         """Accept stable person ids and image centers from the detector thread."""
 
@@ -234,6 +251,10 @@ class _TrackingSink(Protocol):
         hold_s: float = 2.0,
         max_step_rad: float | None = None,
         person_id: int | None = None,
+        offscreen_frame_at: float | None = None,
+        offscreen_measured_yaw: Callable[[], float | None] | None = None,
+        dry_run: bool = False,
+        wake_side: int | None = None,
     ) -> dict:
         """Optional: bounded world-yaw step for offscreen voice (MovementManager)."""
         ...
@@ -242,38 +263,19 @@ class _TrackingSink(Protocol):
         """Optional: immediate stop of voice-driven gaze."""
         ...
 
-    def set_head_tracking(self, enabled: bool) -> None:
+    def set_exclusive_group_gaze(self, enabled: bool) -> None: ...
+
+    def clear_tracking_aim(self, *, preserve_offscreen: bool = False) -> None: ...
+
+    def refresh_offscreen_camera(self, captured_at: float) -> None: ...
+
+    def note_detection_frame(self, captured_at: float) -> None: ...
+
+    def head_tracking_enabled(self) -> bool: ...
+
+    def set_head_tracking(self, enabled: bool) -> bool:
         """Optional: enable/disable face-follow (emergency stop uses False)."""
         ...
-
-
-@dataclass
-class PersonTrack:
-    """One anonymous face track (physical continuity only — names live in IdentityManager)."""
-
-    id: int
-    bounding_box: tuple[int, int, int, int]
-    raw_center: tuple[float, float]
-    smoothed_center: tuple[float, float]
-    confidence: float | None
-    first_seen: float
-    last_seen: float
-    track_age: float
-    missed_frames: int
-    visible: bool
-    state: str
-    identity_name: str | None = None
-    identity_id: int | None = None
-    identity_similarity: float | None = None
-    identity_seen_at: float = 0.0
-    appearance_generation: int = 0
-    # Constant-velocity estimate (px/s) for association prediction.
-    velocity: tuple[float, float] = (0.0, 0.0)
-    # Consecutive matched detections; hide from overlay until confirmed.
-    hits: int = 1
-    provisional: bool = True
-    # InsightFace 5-point landmarks in full-frame coords (eyes / nose / mouth).
-    landmarks: list[list[float]] | None = None
 
 
 class PeopleGaze:
@@ -287,18 +289,52 @@ class PeopleGaze:
         sound_reader: SoundDirectionReader | None = None,
         face_bearing: Callable[[int, int], float] | None = None,
         voice_enabled: bool = False,
+        *,
+        captured_face_bearing: Callable[[int, int, NDArray[np.float64]], float] | None = None,
     ) -> None:
         """Store the camera, observation sink, and optional identity storage."""
         self._sound_reader = sound_reader
         self._face_bearing = face_bearing
+        self._captured_face_bearing = captured_face_bearing
         self._voice_enabled = voice_enabled
         self._direction_thread: threading.Thread | None = None
+        self._head_pose_thread: threading.Thread | None = None
+        self._head_feedback = HeadPoseFeedback()
         self._bearings: list[tuple[int, float]] = []
         self._bearings_at = 0.0
         self._attention = GroupAttention()
         self._multiparty = MultipartyAttentionPolicy()
         self.parcs_host: InteractionOrchestrator | None = None
+        self._operator_gaze_mode: str | None = None
+        self._operator_offscreen = False
+        self._offscreen_result: str | None = None
+        self._offscreen_prediction: tuple[float, float] | None = None
+        self._wake_behavior = WakeBehavior()
+        self._wake_seek_reason = "waiting_for_wake_phrase"
+        self._last_wake_proposal: dict | None = None
         self._group_gaze_enabled = group_gaze_enabled()
+        if self._group_gaze_enabled and movement_manager is not None:
+            movement_manager.set_exclusive_group_gaze(True)
+        self._parcs_social_gaze_motors = os.getenv("REACHY_MINI_PARCS_SOCIAL_GAZE_MOTORS", "0") == "1"
+        self._direction_media_epoch = 0.0
+        self._speech_direction = (
+            SpeechDirectionAdapter(
+                reflect=os.getenv("REACHY_MINI_SPEECH_DIRECTION_REFLECT") == "1",
+                feedback=self._head_feedback,
+            )
+            if speech_direction_enabled() else None
+        )
+        self._speech_direction_motors = speech_direction_motors_enabled()
+        self._direction_vad_seen = False
+        if self._speech_direction is not None:
+            from reachy_mini_conversation_app.audio.browser_robot_audio import browser_robot_audio_enabled
+
+            media = getattr(robot, "media", None)
+            get_rate = getattr(media, "get_input_audio_samplerate", None)
+            rate = get_rate() if callable(get_rate) else None
+            self._direction_vad_seen = browser_robot_audio_enabled() or (
+                isinstance(rate, (int, float)) and rate > 0
+            )
         self._social_attention = (
             SocialAttentionPolicy(
                 SocialConfig(
@@ -307,21 +343,23 @@ class PeopleGaze:
                     backchannels=os.getenv("REACHY_MINI_SOCIAL_BACKCHANNELS") == "1",
                 )
             )
-            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1" or host_enabled() or self._group_gaze_enabled
+            if os.getenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW") == "1" or host_enabled() or self._group_gaze_enabled or self._speech_direction is not None
             else None
         )
-        self._social_offscreen_until = 0.0
         self._speaker_adapter = SpeakerEvidenceAdapter()
+        self._speaker_fuser = ActiveSpeakerFuser()
         from reachy_mini_conversation_app.attention.voice_attention import VoiceAttentionBridge
 
         self._voice_attention = VoiceAttentionBridge()
         self._doa_head_start: NDArray[np.float64] | None = None
         self._doa_head_end: NDArray[np.float64] | None = None
         self._doa_self_speech_until = 0.0
+        self._direction_playout_until = 0.0
         self._doa_shadow: dict[str, object] = {}
         # Supervised test: after one successful voice step, block further voice turns
         # until process restart (prevents automatic second attempts).
         self._voice_orient_single_shot_done = False
+        self._voice_trial_generation_seen = 0
         self._last_multiparty: dict[str, object] | None = None
         export_dir = Path(os.environ.get("REACHY_MINI_ATTENTION_DRYRUN_DIR", "/tmp/reachy_attention_dryrun"))
         self._multiparty_dryrun = AttentionDryRunLog(
@@ -337,6 +375,8 @@ class PeopleGaze:
         self._turn_names: dict[int, str | None] = {}
         self._face_crops: dict[int, NDArray[np.uint8]] = {}
         self._robot = robot
+        self._head_pose_event = getattr(getattr(robot, "client", None), "head_pose_received", None)
+        self._unsubscribe_head_feedback: Callable[[], None] | None = None
         self._movement_manager = movement_manager
         self._instance_path = instance_path
         self._tracks: list[PersonTrack] = []
@@ -345,6 +385,16 @@ class PeopleGaze:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._identity_store = LocalIdentityStore(instance_path) if instance_path is not None else None
+        self._av_learning = None
+        self._av_attempt: dict | None = None
+        self._av_lock = threading.Lock()
+        self._av_model: dict = {"offset_deg": 0.0, "version": 0}
+        if instance_path is not None and os.getenv("REACHY_MINI_AV_LEARNING") == "1":
+            from reachy_mini_conversation_app.attention.av_learning import AVLearning
+
+            convention = "reflected" if self._speech_direction is not None and self._speech_direction.reflect else "raw"
+            self._av_learning = AVLearning(Path(instance_path) / f"av_learning_{convention}.sqlite3")
+            self._reload_av_model()
         self._face_identity = face_identity_enabled()
         self._face_reinforce = face_reinforce_enabled()
         self._face_auto_confirm = face_auto_confirm_enabled()
@@ -415,7 +465,7 @@ class PeopleGaze:
         self._last_face_error_log = 0.0
         self._presence_seen: dict[int, str | None] = {}
         self._presence_events: list[tuple[float, str]] = []
-        self._preview = _FacePreview(
+        self._preview = FacePreview(
             on_vision_frame=self._accept_browser_frame,
             dashboard=DashboardRouter(
                 identity_store_provider=lambda: self._identity_store,
@@ -426,26 +476,27 @@ class PeopleGaze:
         self._preview.set_motion_stop_hook(self.emergency_stop_motion)
         # Dry-run export/API — never applied to motors while flag is off.
         self._preview.set_multiparty_dryrun_log(self._multiparty_dryrun)
-        obs = get_observatory()
-        logger.info(
-            "Person Intelligence Dashboard at http://127.0.0.1:8765/dashboard "
-            "(session token also in REACHY_MINI_DASHBOARD_TOKEN; token=%s)",
-            obs.session_token,
-        )
         self._frame_slot = LatestFrameSlot()
         self._detection_seq = DetectionSequencer()
         self._metrics = PipelineMetrics()
         self._frame_id = 0
         self._overlay = OverlayDetections(frame_id=0, captured_at=0.0)
         self._overlay_lock = threading.Lock()
+        self._preview_refresh = threading.Event()
+        self._preview_thread: threading.Thread | None = None
         self._attention_hud = self._attention.snapshot()
         self._last_preview_frame_id = 0
         self._last_capture_ok_at = 0.0
         self._camera_gap_logged_at = 0.0
         self._camera_recover_at = 0.0
+        self._camera_recover_finished_at = 0.0
+        self._camera_evidence_after = 0.0
+        self._last_mic_frame_at = 0.0  # Robot microphone PCM receipt (WebRTC audio shares the camera peer).
+        self._peer_health = PeerHealth()
+        self._camera_recover_deferred = False
         self._camera_recover_attempts = 0
         self._media_recover_lock = threading.Lock()
-        self._browser_frame: CapturedFrame | None = None
+        self._camera_keyframe_requested_at: float | None = None
         self._browser_frame_lock = threading.Lock()
         self._browser_vision_at = 0.0
         self._yolo_thread: threading.Thread | None = None
@@ -465,6 +516,32 @@ class PeopleGaze:
         self._thread.start()
         self._yolo_thread.start()
         self._preview.start()
+        self._preview_thread = threading.Thread(target=self._preview_loop, name="face-preview-publish", daemon=True)
+        self._preview_thread.start()
+        feedback = self._head_pose_event
+        from reachy_mini.io.ws_client import WSClient
+
+        client = getattr(self._robot, "client", None)
+        if isinstance(client, WSClient):
+            self._unsubscribe_head_feedback = self._head_feedback.subscribe_sdk(client)
+            from reachy_mini_conversation_app.robot_feedback import SdkLinkSupervisor
+
+            # The SDK client never reconnects on its own; restore the data link (not motion) after drops.
+            self._sdk_link = SdkLinkSupervisor(client)
+            threading.Thread(target=self._sdk_link.run, args=(self._stop,), name="sdk-link", daemon=True).start()
+        elif isinstance(feedback, threading.Event):
+            joints_received = getattr(getattr(self._robot, "client", None), "joint_position_received", None)
+            read_joints = getattr(self._robot, "get_current_joint_positions", None)
+            self._head_pose_thread = threading.Thread(
+                target=self._head_feedback.run,
+                args=(
+                    self._stop, feedback, self._robot.get_current_head_pose, read_joints if callable(read_joints) else None,
+                    joints_received if isinstance(joints_received, threading.Event) else None,
+                ),
+                name="measured-head-pose",
+                daemon=True,
+            )
+            self._head_pose_thread.start()
         if self._sound_reader is not None:
             self._direction_thread = threading.Thread(
                 target=self._poll_direction, name="speaker-direction", daemon=True
@@ -481,6 +558,15 @@ class PeopleGaze:
             self._yolo_thread.join(timeout=5.0)
         if self._direction_thread is not None:
             self._direction_thread.join(timeout=2.0)
+        if self._head_pose_thread is not None:
+            self._head_pose_thread.join(timeout=0.5)
+        if self._unsubscribe_head_feedback is not None:
+            self._unsubscribe_head_feedback()
+            self._unsubscribe_head_feedback = None
+        self._preview_refresh.set()
+        if self._preview_thread is not None:
+            self._preview_thread.join(timeout=1.0)
+        self._preview.stop()
         if self._sound_reader is not None:
             self._sound_reader.close()
         self._face_executor.shutdown(wait=False, cancel_futures=True)
@@ -494,6 +580,13 @@ class PeopleGaze:
         global _ACTIVE
         if _ACTIVE is self:
             _ACTIVE = None
+
+    def close_sdk_media(self) -> None:
+        """Close media after any in-flight recovery on the same owner finishes."""
+        with self._media_recover_lock:
+            self._peer_health.close()
+            if self._robot is not None:
+                getattr(self._robot, "media").close()
 
     def tracks(self) -> list[PersonTrack]:
         """Return visible and recently lost tracks. Left tracks are omitted."""
@@ -719,11 +812,12 @@ class PeopleGaze:
             raise IdentityStoreError("Personal memory needs one identified speaker; ask who is speaking.")
         return self._identity_store.forget_fact(owner, query)
 
-    def hear(self, text: str) -> None:
+    def hear(self, text: str, *, observe_wake: bool = True) -> None:
         """Handle a greeting, self-introduction, and this identified person's speech note."""
         if self._movement_manager is not None and re.search(r"\b(?:hi|hey|hello)[, ]+reachy\b", text, re.IGNORECASE):
             self._movement_manager.request_face_search()
-        self._observe_voice_attention(text)
+        if observe_wake:
+            self.observe_voice_attention(text)
         introduction = None
         for clause in re.split(r"[.,;!?]|\s+and\s+", text, flags=re.IGNORECASE):
             introduction = _INTRODUCTION.search(clause.strip())
@@ -860,42 +954,75 @@ class PeopleGaze:
                 self._pending_audio = None
         logger.debug("Received transcript for local identity context")
 
-    def _doa_recent_frame_pose(self) -> NDArray[np.float64] | None:
+    def _doa_recent_measured_pose(self) -> NDArray[np.float64] | None:
+        now = time.monotonic()
+        if self._speech_direction is not None:
+            return self._speech_direction.pose_near(now, after=self._head_feedback.epoch)
         frame = self._frame_slot.latest()
-        if frame is not None and 0 <= time.monotonic() - frame.captured_at <= 0.45:
+        if frame is not None and 0 <= now - frame.captured_at <= 0.45:
             return frame.head_pose
         return None
 
-    def _observe_voice_attention(self, text: str) -> None:
+    def observe_voice_attention(self, text: str, *, speech_window: tuple[float, float] | None = None) -> None:
         """Wake-phrase × speech-interval DoA → attention event (motors gated)."""
         try:
             from reachy_mini_conversation_app.attention.voice_attention import (
+                is_wake_phrase,
                 voice_attention_enabled,
                 voice_orient_motors_enabled,
             )
 
             state = self._voice_attention.state
             now = time.monotonic()
-            end = state.speech_end_mono
+            start, end = state.speech_start_mono, state.speech_end_mono
+            head_start, head_end = self._doa_head_start, self._doa_head_end
+            adapter = self._speech_direction
+            pose_epoch = self._head_feedback.epoch
+            pose_continuous = True
+            pose_start_skew_ms = pose_end_skew_ms = None
+            if speech_window is not None:
+                start, end = speech_window
+            if adapter is not None:
+                # Look up both historical endpoints before comparing with the current motor feedback epoch.
+                start_pose = adapter.pose_sample_near(start, after=float("-inf")) if start is not None else None
+                end_pose = adapter.pose_sample_near(end, after=float("-inf")) if end is not None else None
+                head_start = start_pose.matrix if start_pose is not None else None
+                head_end = end_pose.matrix if end_pose is not None else None
+                if start_pose is not None and start is not None:
+                    pose_start_skew_ms = round(1000 * (start_pose.timestamp - start), 1)
+                if end_pose is not None and end is not None:
+                    pose_end_skew_ms = round(1000 * (end_pose.timestamp - end), 1)
+                if start_pose is not None and end_pose is not None:
+                    pose_epoch = end_pose.feedback_epoch
+                    pose_continuous = start_pose.feedback_epoch == pose_epoch
             with self._lock:
                 bearings = dict(self._bearings) if end is not None and abs(self._bearings_at - end) <= 0.45 else {}
                 responding = self._responding
                 scene = (self._last_multiparty or {}).get("evidence_scene")
             self_speech = responding or (
-                state.speech_start_mono is not None and state.speech_start_mono <= self._doa_self_speech_until
+                start is not None and start <= self._doa_self_speech_until
             )
             overlapping = scene in {"overlap", "overlapping_speech"}
             self._doa_shadow = assess_interval(
                 get_doa_history(),
-                start=state.speech_start_mono,
+                start=start,
                 end=end,
                 now=now,
-                head_at_start=self._doa_head_start,
-                head_at_end=self._doa_head_end,
+                head_at_start=head_start,
+                head_at_end=head_end,
                 bearings=bearings,
                 self_speech=self_speech,
                 overlapping=overlapping,
+                reflect=bool(adapter and adapter.reflect),
+                yaw_offset_rad=adapter.calibration_offset_rad if adapter is not None else 0.0,
+                pose_continuous=pose_continuous,
             )
+            self._doa_shadow.update(
+                pose_start_skew_ms=pose_start_skew_ms,
+                pose_end_skew_ms=pose_end_skew_ms,
+                pose_feedback_continuous=pose_continuous if head_start is not None and head_end is not None else None,
+            )
+            self._doa_shadow["window_source"] = "server_pcm" if speech_window is not None else "vad_event_receipt"
             social = self._social_attention.last if self._social_attention is not None else None
             self._doa_shadow["social_primary"] = None if social is None else social.primary
             self._preview.set_doa_shadow(self._doa_shadow)
@@ -912,17 +1039,25 @@ class PeopleGaze:
                 doa_obs = self._preview._doa_hint.observation()
             except Exception:
                 doa_obs = None
-            if doa_obs is None:
-                return
             visible = [
                 track.id
                 for track in self.tracks()
                 if track.visible and time.monotonic() - track.last_seen < 0.5
             ]
             # Only use a measured, stable interval pose for a world-relative voice proposal.
-            head = self._doa_head_end if "world_yaw_rad" in self._doa_shadow else None
+            assessed_yaw = self._doa_shadow.get("world_yaw_rad")
+            world_yaw = assessed_yaw if isinstance(assessed_yaw, float) else None
+            side = self._doa_shadow.get("wake_side")
+            side = side if adapter is not None and isinstance(side, int) else None
+            side_yaw = self._doa_shadow.get("side_orientation_yaw_rad")
+            seek_yaw = side_yaw if side is not None and isinstance(side_yaw, float) else world_yaw
+            head = head_end if adapter is None and world_yaw is not None else None
             candidate = self._doa_shadow.get("candidate_track_id")
             best = candidate if isinstance(candidate, int) else None
+            unmatched_direction = adapter is not None and (
+                self._doa_shadow.get("reason") == "no_matching_face" or side is not None
+            )
+            may_seek_caller = unmatched_direction if adapter is not None else not visible
             event = self._voice_attention.observe_transcript(
                 text,
                 doa_obs=doa_obs,
@@ -930,7 +1065,11 @@ class PeopleGaze:
                 best_track_id=best,
                 head_pose_4x4=head,
                 idle=not responding,
+                speech_start_mono=start,
+                speech_end_mono=end,
                 assistant_speaking=self_speech or overlapping,
+                assessed_world_yaw_rad=world_yaw,
+                allow_unmatched_orientation=unmatched_direction,
             )
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
             if event is None:
@@ -948,11 +1087,273 @@ class PeopleGaze:
                 else f"{event.proposed_world_yaw_rad:.3f}",
                 "armed" if voice_orient_motors_enabled() else "off",
             )
-            if event.target_kind == "offscreen_voice" and event.doa_fresh_for_speech:
-                self._social_offscreen_until = time.monotonic() + 1.0
-            self._maybe_apply_voice_orient(event, head_pose_4x4=head)
+            from reachy_mini_conversation_app.attention.voice_orient_policy import evaluate_motor_evidence
+
+            bare_hey_seek = (
+                event.strength == "context"
+                and (event.recognized_phrase or "").rstrip(".!?") == "hey"
+                and self._operator_gaze_mode == "voice"
+                and self._operator_offscreen
+                and not visible
+                and speech_window is not None
+                and event.doa_fresh_for_speech
+            )
+            if (
+                event.strength == "strong" and start is not None and may_seek_caller
+                and event.target_kind != "visible_face" and is_wake_phrase(text)
+                and getattr(self._movement_manager, "voice_trial_graduated", False) is True
+            ):
+                self._redirect_gaze_tracking(start)
+            if event.strength == "strong" or bare_hey_seek:
+                trial_manager = self._movement_manager
+                if getattr(trial_manager, "supervised_voice_trial", False) is True and (
+                    event.strength != "strong" or start is None
+                    or not getattr(trial_manager, "trial_accepts_wake")(start, reserve=True)
+                ):
+                    return
+                self._wake_behavior.set_wake(None)
+                self._last_wake_proposal = None
+                verdict = evaluate_motor_evidence(event, supported_side=side is not None)
+                self._wake_seek_reason = (
+                    "matched_caller_face" if event.target_kind == "visible_face"
+                    else "ambiguous_faces" if self._doa_shadow.get("reason") == "ambiguous_faces"
+                    else verdict["decision"] if not verdict["accepted"]
+                    else str(self._doa_shadow.get("reason", "missing_interval_pose"))
+                )
+                logger.info(
+                    "Wake direction decision=%s interval_reason=%s side=%s polls(deg,flag,pooled)=%s",
+                    self._wake_seek_reason, self._doa_shadow.get("reason"), side, self._doa_shadow.get("polls"),
+                )
+                if (
+                    may_seek_caller and seek_yaw is not None and state.speech_start_mono is not None
+                    and verdict["accepted"] and start is not None
+                ):
+                    if start <= self._camera_recover_at:
+                        self._wake_seek_reason = "speech_crossed_media_reconnect"
+                    else:
+                        with self._tracking_publish_lock:
+                            self._offscreen_result = None
+                            decision_at = time.monotonic()
+                            current_pose = self._head_feedback.current_sample(decision_at)
+                            if current_pose is None:
+                                self._wake_seek_reason = "stale_head_feedback"
+                            else:
+                                self._wake_seek_reason = (
+                                    "wake_side_confirmed" if side is not None else "wake_direction_confirmed"
+                                )
+                            last_pose_at, current_epoch = self._head_feedback.latest_observation()
+                            logger.info(
+                                "Wake bearing ready start=%.6f end=%.6f transcript=%.6f decision=%.6f "
+                                "speech_pose_epoch=%.6f latest_pose=%s current_pose_epoch=%.6f fresh=%s",
+                                start, end, now, decision_at, pose_epoch, last_pose_at, current_epoch,
+                                current_pose is not None,
+                            )
+                            last_frame = self._last_capture_ok_at
+                            video_stalled = not self._browser_vision_enabled() and last_frame > 0 and (
+                                last_frame <= self._camera_evidence_after or now - last_frame > _STALE_DETECT_SECONDS
+                            )
+                            # Keep the acoustic turn only within the same-peer recovery and DoA windows.
+                            recovery_deadline = (
+                                min(last_frame + _CAMERA_GAP_RECOVER_SECONDS, start + INTERVAL_LOOKBACK_S)
+                                if video_stalled else 0.0
+                            )
+                            self._wake_behavior.set_wake(WakeRequest(
+                                state.speech_start_mono, now, seek_yaw, pose_epoch, side, start, recovery_deadline,
+                            ))
+                        latest = self._frame_slot.latest()
+                        if latest is not None and not self._browser_vision_enabled():
+                            self._try_sdk_frame_wake(latest, set(visible))
+                        self._try_audio_wake(set(visible))
+                if self._wake_behavior.pending is None and not visible and self._av_learning is not None:
+                    self._av_learning.record({
+                        "timestamp": time.time(), "outcome": "unreliable_wake_direction",
+                        "raw_doa_rad": event.doa_angle_rad, "direction_samples": event.doa_sample_count,
+                        "direction_span_rad": event.doa_angle_span_rad, "model_version_before": self._av_model["version"],
+                    })
+            if self._speech_direction is None:
+                self._maybe_apply_voice_orient(event, head_pose_4x4=head)
         except Exception:
             logger.debug("Voice attention observe skipped", exc_info=True)
+
+    def _reset_for_trial_generation(self, generation: int) -> None:
+        """MovementManager armed a new listening window (continuous Follow Voice): reset per-wake state."""
+        self._voice_trial_generation_seen = generation
+        with self._tracking_publish_lock:
+            self._operator_gaze_mode = "voice"
+            self._operator_offscreen = True
+            self._group_gaze_enabled = self._speech_direction_motors = True
+            self._offscreen_result = None
+            self._offscreen_prediction = None
+            self._last_wake_proposal = None
+            self._voice_orient_single_shot_done = False
+            self._wake_behavior.cancel()
+            self._finish_av_attempt("mode_changed")
+
+    def _redirect_gaze_tracking(self, start: float) -> None:
+        """Re-arm Follow Voice for a wake heard from elsewhere during gaze tracking, so this speech turns it."""
+        manager = self._movement_manager
+        generation = getattr(manager, "voice_trial_generation", None)
+        request = getattr(manager, "request_voice_redirect", None)
+        if not isinstance(generation, int) or not callable(request) or not request(start):
+            return
+        # The movement thread arms within a tick; wait briefly so this same utterance is evaluated as the wake.
+        deadline = time.monotonic() + 0.5
+        while getattr(manager, "voice_trial_generation", generation) == generation and time.monotonic() < deadline:
+            time.sleep(0.01)
+        armed = getattr(manager, "voice_trial_generation", generation)
+        if armed != generation:
+            self._reset_for_trial_generation(armed)
+
+    def wake_seek_pending(self) -> bool:
+        """Allow the active off-camera wake its short window before starting a reply."""
+        return self._eligible_wake(time.monotonic()) is not None
+
+    def _eligible_wake(self, now: float) -> WakeRequest | None:
+        permitted = (
+            self._operator_gaze_mode in {"off", "shadow"}
+            or self._operator_offscreen
+        )
+        wake = self._wake_behavior.eligible(
+            now=now, turn_started=self._voice_attention.state.speech_start_mono,
+            reconnect_at=self._camera_recover_at,
+            permitted=permitted and not self._responding and self._offscreen_result is None,
+        )
+        manager = self._movement_manager
+        if wake is not None and getattr(manager, "supervised_voice_trial", False) is True:
+            if not getattr(manager, "trial_accepts_wake")(wake.speech_started):
+                return None
+        return wake
+
+    def _try_sdk_frame_wake(self, frame: CapturedFrame, visible_ids: set[int]) -> None:
+        with self._tracking_publish_lock:
+            now = time.monotonic()
+            wake, policy, manager = self._eligible_wake(now), self._social_attention, self._movement_manager
+            if wake is None or policy is None or manager is None:
+                return
+            if (
+                frame.captured_at <= max(self._camera_recover_at, self._camera_evidence_after)
+                or not 0 <= now - frame.captured_at <= _STALE_DETECT_SECONDS
+            ):
+                return
+            measured = self._head_feedback.current_sample(time.monotonic())
+            if measured is None:
+                self._wake_seek_reason = "stale_head_feedback"
+                return
+            plan = plan_clamped_voice_yaw(
+                current_yaw_rad=measured.yaw, proposed_world_yaw_rad=wake.world_yaw, wake_side=wake.side,
+                **self._voice_plan_limits(),
+            )
+            if not plan["ok"]:
+                self._wake_seek_reason = plan["decision"]
+                return
+            decision = policy.propose_confirmed_wake(
+                now=now, observation_at=frame.captured_at, yaw=plan["commanded_yaw_rad"],
+                motion_busy=manager.group_gaze_motion_busy(),
+            )
+            selection = select_group_gaze(
+                decision, visible_ids, set(), now=now, enabled=True, allow_single=True, allow_audio_orientation=True,
+            )
+            if selection.orientation_yaw_rad is not None:
+                self._submit_wake_locked(wake, frame.captured_at, frame.head_pose, visible_ids, "sdk_frame")
+
+    def _try_audio_wake(self, visible_ids: set[int]) -> None:
+        """Submit a coordinated wake from the audio decision when no fresh frame is available.
+
+        Audio orients; vision acquires. The wake window ends 3.5 s after speech began and ASR alone takes
+        ~3 s, so waiting for a frame lets any keyframe stall expire a valid wake. Faces seen within the last
+        0.5 s still count as visible; the face handoff acquires the caller once frames resume.
+        """
+        manager = self._movement_manager
+        if manager is None or getattr(manager, "audio_orients_wake", False) is not True:
+            return
+        with self._tracking_publish_lock:
+            now = time.monotonic()
+            wake, policy = self._eligible_wake(now), self._social_attention
+            if wake is None or policy is None:
+                return
+            measured = self._head_feedback.current_sample(now)
+            if measured is None:
+                self._wake_seek_reason = "stale_head_feedback"
+                return
+            plan = plan_clamped_voice_yaw(
+                current_yaw_rad=measured.yaw, proposed_world_yaw_rad=wake.world_yaw, wake_side=wake.side,
+                **self._voice_plan_limits(),
+            )
+            if not plan["ok"]:
+                self._wake_seek_reason = plan["decision"]
+                return
+            decision = policy.propose_confirmed_wake(
+                now=now, observation_at=now, yaw=plan["commanded_yaw_rad"],
+                motion_busy=manager.group_gaze_motion_busy(),
+            )
+            selection = select_group_gaze(
+                decision, visible_ids, set(), now=now, enabled=True, allow_single=True, allow_audio_orientation=True,
+            )
+            if selection.orientation_yaw_rad is not None:
+                # The audio decision time is the evidence time; camera age does not gate this turn.
+                self._submit_wake_locked(wake, now, measured.matrix, visible_ids, "audio")
+
+    def _voice_plan_limits(self) -> dict[str, float]:
+        limits = getattr(self._movement_manager, "voice_plan_limits", None)
+        result = limits() if callable(limits) else {}
+        return result if isinstance(result, dict) else {}
+
+    def _submit_wake_locked(
+        self, wake: WakeRequest, captured_at: float, head_pose: NDArray[np.float64] | None,
+        visible_ids: set[int], source: str,
+    ) -> None:
+        manager = self._movement_manager
+        now = time.monotonic()
+        if manager is None or wake is not self._eligible_wake(now):
+            return
+        if (
+            captured_at <= max(self._camera_recover_at, self._camera_evidence_after)
+            or not 0 <= now - captured_at <= _STALE_DETECT_SECONDS
+        ):
+            return
+        mode = self._operator_gaze_mode
+        shadow = mode in {"off", "shadow"}
+        measured = self._head_feedback.current_sample(now)
+        if measured is None:
+            self._wake_seek_reason = "stale_head_feedback"
+            return
+        # The bearing is already in the robot frame. A fresh pose re-anchors the
+        # turn, while the worker rejects any speech preceding SDK control recovery.
+        pose_epoch = measured.feedback_epoch
+        result = manager.publish_world_gaze(
+            wake.world_yaw, hold_s=voice_orient_hold_s(), offscreen_frame_at=captured_at,
+            offscreen_speech_at=wake.speech_started,
+            offscreen_wake_deadline=wake.deadline,
+            offscreen_measured_yaw=lambda: self._head_feedback.current_yaw(pose_epoch, time.monotonic()),
+            dry_run=shadow, wake_side=wake.side,
+        )
+        if result["decision"] == "reject_stale_head_feedback":
+            self._wake_seek_reason = "stale_head_feedback"
+            return
+        self._offscreen_result = result["decision"]
+        logger.info(
+            "Wake target at MovementManager mono=%.6f mode=%s visible=%s bearing_deg=%.1f "
+            "target_deg=%s side_only=%s decision=%s published=%s source=%s frame_age_ms=%.0f "
+            "measured_pose=%.6f speech_pose_epoch=%.6f current_pose_epoch=%.6f",
+            now, mode, sorted(visible_ids), math.degrees(wake.world_yaw), result.get("commanded_yaw_deg"),
+            wake.side is not None, self._offscreen_result, result["published"], source, (now - captured_at) * 1000,
+            measured.timestamp, wake.pose_epoch, pose_epoch,
+        )
+        if not (result.get("published") or (shadow and result.get("ok"))):
+            return
+        self._wake_seek_reason = "wake_side_confirmed" if wake.side is not None else "wake_direction_confirmed"
+        self._last_wake_proposal = {
+            "mono": now, "bounded_yaw_deg": result["commanded_yaw_deg"],
+            "predicted_yaw_deg": math.degrees(wake.world_yaw), "decision": "audio_first_orientation",
+            "side_only": wake.side is not None,
+        }
+        acquisition_yaw = self._wake_behavior.begin_acquisition(wake, now).caller_bearing
+        if acquisition_yaw is not None:
+            if not shadow:
+                self._offscreen_prediction = (now, acquisition_yaw)
+            self._begin_av_attempt(now, captured_at, head_pose, acquisition_yaw, result.get("commanded_yaw_rad"))
+            if shadow:
+                self._finish_av_attempt("shadow_proposal")
 
     def _maybe_apply_voice_orient(
         self,
@@ -963,21 +1364,24 @@ class PeopleGaze:
         """Publish a bounded MovementManager yaw step when voice-orient motors are armed.
 
         Default-OFF via ``REACHY_MINI_VOICE_ORIENT_MOTORS``. Rejects weak DoA.
-        Caps the first-move step (~15°). No second motor writer.
+        Uses the regular yaw envelope and any explicitly configured trial cap.
         """
         from reachy_mini_conversation_app.attention.doa_geometry import world_yaw_from_doa
         from reachy_mini_conversation_app.attention.voice_attention import (
             voice_orient_motors_enabled,
         )
         from reachy_mini_conversation_app.attention.voice_orient_policy import (
-            evaluate_motor_evidence,
             voice_orient_hold_s,
+            evaluate_motor_evidence,
             voice_orient_max_step_rad,
         )
 
-        if not voice_orient_motors_enabled():
+        # Operator-selected Voice gets its off-camera target from the live VAD
+        # and group selector. Keep transcript-triggered tests on the legacy path.
+        if not voice_orient_motors_enabled() or self._operator_gaze_mode is not None or self._group_gaze_enabled:
             return
         if self._voice_orient_single_shot_done:
+            self._offscreen_result = "one_turn_used_reapply_to_rearm"
             logger.info("Voice orient blocked — single supervised turn already completed")
             return
         if self._movement_manager is None:
@@ -988,6 +1392,7 @@ class PeopleGaze:
 
         evidence = evaluate_motor_evidence(event)
         if not evidence.get("accepted"):
+            self._offscreen_result = evidence.get("decision")
             logger.info(
                 "Voice orient rejected evidence=%s raw_doa=%s corr=%s",
                 evidence.get("decision"),
@@ -1021,6 +1426,7 @@ class PeopleGaze:
         )
         if not isinstance(result, dict):
             result = {"published": bool(result), "decision": "legacy_bool"}
+        self._offscreen_result = result.get("decision")
         logger.info(
             "Voice orient plan decision=%s raw_doa=%.3f current_yaw=%s proposed=%.3f "
             "commanded=%s step_deg=%s bin=%s",
@@ -1035,14 +1441,265 @@ class PeopleGaze:
         if result.get("published"):
             self._voice_orient_single_shot_done = True
             logger.info(
-                "Voice orient single-shot latch ON — further voice turns blocked until restart"
+                "Voice orient single-shot latch ON — apply Voice mode again to rearm the dashboard trial"
             )
+
+    def operator_gaze_mode(self) -> str:
+        if self._operator_gaze_mode is not None:
+            return self._operator_gaze_mode
+        if self._group_gaze_enabled and self._speech_direction_motors:
+            return "voice"
+        tracking = getattr(self._movement_manager, "head_tracking_enabled", None)
+        return "face" if callable(tracking) and tracking() else "off"
+
+    def _reload_av_model(self) -> None:
+        if self._av_learning is not None:
+            self._av_model = self._av_learning.read()["model"]
+            if self._speech_direction is not None:
+                self._speech_direction.calibration_offset_rad = math.radians(self._av_model["offset_deg"])
+
+    def av_learning_status(self) -> dict:
+        if self._av_learning is None:
+            return {"enabled": False}
+        attention = self._last_multiparty or {}
+        return {"enabled": True, **self._av_learning.read(),
+                "direction": attention.get("speech_direction"),
+                "raw_doa_rad": attention.get("doa_angle_rad"),
+                "proposed_yaw_rad": attention.get("audio_orientation_yaw_rad")}
+
+    def control_av_learning(self, action: str, attempt_id: int | None) -> bool:
+        if (
+            self._av_learning is None or self.operator_gaze_mode() not in {"off", "shadow"}
+            or self._movement_manager is None or self._movement_manager.head_tracking_enabled()
+        ):
+            return False
+        if not self._av_learning.control(action, attempt_id):
+            return False
+        self._wake_behavior.cancel()
+        self._reload_av_model()
+        return True
+
+    def _begin_av_attempt(self, now, at, before, predicted, command) -> None:
+        if self._av_learning is None or before is None:
+            return
+        self._finish_av_attempt("superseded")
+        with self._av_lock:
+            self._av_attempt = {
+                "timestamp": time.time(), "started_mono": now, "initial_capture_mono": at,
+                "raw_doa_rad": self._doa_shadow.get("angle_rad"),
+                "direction_samples": self._doa_shadow.get("direction_sample_count"),
+                "direction_span_rad": self._doa_shadow.get("angle_span_rad"),
+                "predicted_yaw_rad": predicted, "commanded_yaw_rad": command,
+                "before_pose": before.tolist(), "offset_deg": self._av_model["offset_deg"],
+                "model_version_before": self._av_model["version"],
+                "uncertainty_mad_deg": self._av_model.get("uncertainty_mad_deg"),
+            }
+
+    def _finish_av_attempt(self, reason: str) -> None:
+        with self._av_lock:
+            attempt, self._av_attempt = self._av_attempt, None
+        if attempt is not None and self._av_learning is not None:
+            try:
+                self._av_learning.record({**attempt, "outcome": reason})
+            except (OSError, ValueError, sqlite3.Error):
+                logger.warning("Audio-visual attempt could not be saved", exc_info=True)
+
+    def _observe_av_attempt(self, at, pose, bearings, contaminated: bool) -> None:
+        reason = None
+        with self._av_lock:
+            attempt = self._av_attempt
+            if attempt is None or at <= attempt["started_mono"]:
+                return
+            if contaminated:
+                reason = "playback_or_overlap"
+            elif len(bearings) > 1:
+                reason = "ambiguous_faces"
+            elif pose is not None:
+                before = attempt["before_pose"]
+                yaw = math.atan2(float(pose[1, 0]), float(pose[0, 0]))
+                initial = math.atan2(before[1][0], before[0][0])
+                actual = math.remainder(yaw - initial, math.tau)
+                command = attempt["commanded_yaw_rad"]
+                expected = math.remainder(command - initial, math.tau) if command is not None else 0.0
+                supported_turn = actual * expected > 0 and math.radians(3) <= abs(actual) <= abs(expected) + math.radians(3)
+                prior_yaw = attempt.get("measured_yaw_rad")
+                attempt.update(after_pose=pose.tolist(), measured_yaw_rad=yaw, measured_turn_deg=math.degrees(actual),
+                               last_capture_mono=at)
+                if bearings and supported_turn:
+                    track, visual = next(iter(bearings.items()))
+                    error = math.degrees(math.remainder(visual - attempt["predicted_yaw_rad"], math.tau))
+                    first = attempt.get("face_first_mono") if attempt.get("track_id") == track else None
+                    attempt.update(track_id=track, face_bearing_rad=visual, angular_error_deg=error,
+                                   face_first_mono=at if first is None else first)
+                    if first is not None and at - first >= 0.2 and prior_yaw is not None and (
+                        abs(math.remainder(yaw - prior_yaw, math.tau)) <= math.radians(2)
+                    ):
+                        attempt["baseline_error_deg"] = math.degrees(math.remainder(
+                            math.radians(error + attempt["offset_deg"]), math.tau
+                        ))
+                        reason = "face_candidate"
+                elif not bearings:
+                    attempt.pop("face_first_mono", None)
+                if reason is None and at - attempt["started_mono"] >= 2.5:
+                    reason = "insufficient_or_unexpected_turn" if not supported_turn else "no_confirmable_face"
+            elif at - attempt["started_mono"] >= 2.5:
+                reason = "missing_head_feedback"
+        if reason is not None:
+            self._finish_av_attempt(reason)
+
+    def operator_gaze_status(self) -> dict[str, object]:
+        from reachy_mini_conversation_app.attention.voice_attention import (
+            voice_attention_enabled,
+            voice_orient_motors_enabled,
+        )
+
+        enabled = getattr(self._movement_manager, "head_tracking_enabled", None)
+        get_status = getattr(self._movement_manager, "get_status", None)
+        movement = get_status() if callable(get_status) else {}
+        status_at = time.monotonic()
+        measured = self._head_feedback.current_sample(status_at)
+        selected = self.operator_gaze_mode()
+        active = movement.get("operator_mode")
+        if not movement.get("worker_running") or movement.get("motion_fault"):
+            active = "off"
+        elif active is None:
+            active = ("voice" if movement.get("exclusive_group_gaze_active") else "face") if movement.get("head_tracking_active") else "off"
+        attention = self._last_multiparty or {}
+        proposal = attention.get("social_proposal") or {}
+        actuation = attention.get("social_actuation") or {}
+        worker_reason = movement.get("gaze_rejection")
+        camera_fresh = bool(self._last_capture_ok_at and 0 <= time.monotonic() - self._last_capture_ok_at <= _STALE_DETECT_SECONDS)
+        observed_at = attention.get("capture_timestamp_mono")
+        attention_fresh = camera_fresh and isinstance(observed_at, (int, float)) and (
+            0 <= time.monotonic() - observed_at <= _STALE_DETECT_SECONDS
+        )
+        command = movement.get("last_gaze_command") or {}
+        movement_track = command.get("track_id")
+        phase = self._wake_behavior.phase(
+            enabled=selected in {"face", "voice", "social"},
+            fault=bool(worker_reason or movement.get("motor_gate") != "enabled"),
+            orienting=(self._eligible_wake(status_at) is not None or (
+                bool(movement.get("voice_orientation_active")) and not movement.get("voice_orientation_reached")
+            )),
+            tracking=bool(camera_fresh and isinstance(movement_track, int) and movement_track > 0),
+            now=status_at,
+            acquisition_seconds=voice_orient_hold_s(),
+        )
+        doa = self._preview._doa_hint.observation()
+        raw = getattr(doa, "angle_rad", None)
+        raw_deg = math.degrees(raw) if isinstance(raw, (int, float)) and math.isfinite(raw) else None
+        group_owner = active in {"voice", "social"} and bool(movement.get("exclusive_group_gaze_active"))
+        return {
+            "mode": selected,
+            "active_controller": active,
+            "gaze_behavior": _gaze_behavior_label(
+                movement.get("voice_trial_phase"),
+                attention.get("visible_count") if attention_fresh else None,
+                attention.get("interaction_state") if attention_fresh else None,
+            ),
+            "behavior_state": phase.value,
+            "voice_orientation_reached": measured is not None and bool(movement.get("voice_orientation_reached")),
+            "movement_permitted": (
+                active in {"face", "voice", "social"} and active == selected
+                and movement.get("worker_running") and movement.get("motor_gate") == "enabled"
+                and camera_fresh and not movement.get("gesture_active")
+                and not worker_reason
+                and (getattr(self._movement_manager, "supervised_voice_trial", False) is not True
+                     or movement.get("voice_trial_result") in {"seeking", "face_handoff"})
+            ),
+            "motor_gate": movement.get("motor_gate"),
+            "worker_rejection": worker_reason,
+            "gesture_active": bool(movement.get("gesture_active")),
+            "camera_fresh": camera_fresh,
+            "speaker_track_id": attention.get("detected_speaker_id") if attention_fresh else None,
+            "target_track_id": command.get("track_id") if camera_fresh else None,
+            "proposed_track_id": proposal.get("target") if attention_fresh else None,
+            "interaction_state": attention.get("interaction_state", "IDLE_LISTENING") if attention_fresh else "RECOVERY",
+            "wake_seek_reason": attention.get("wake_seek_reason"),
+            "sound_direction_deg": raw_deg,
+            "sound_direction_status": getattr(doa, "status", "UNAVAILABLE"),
+            "last_wake_proposal": self._last_wake_proposal,
+            "audio_orientation_deg": (
+                math.degrees(attention["audio_orientation_yaw_rad"])
+                if attention_fresh and isinstance(attention.get("audio_orientation_yaw_rad"), (int, float)) else None
+            ),
+            "proposal_reason": (actuation.get("reason") or proposal.get("reason")) if attention_fresh else "waiting_for_fresh_face_observations",
+            "group_gate": group_owner and self._group_gaze_enabled,
+            "speech_gate": group_owner and self._speech_direction_motors,
+            "social_gate": group_owner and (
+                self._parcs_social_gaze_motors if self._operator_gaze_mode is None else active == "social"
+            ),
+            "offscreen_available": (
+                self._speech_direction is not None and voice_attention_enabled() and voice_orient_motors_enabled()
+            ),
+            "offscreen_gate": bool(movement.get("offscreen_gate")),
+            "offscreen_result": self._offscreen_result,
+            "tracking_enabled": bool(callable(enabled) and enabled()),
+            "sampled_mono": time.monotonic(),
+            "last_gaze_command": movement.get("last_gaze_command"),
+            "last_commanded_pose": movement.get("last_commanded_pose"),
+            "sdk_head_yaw_rad": measured.yaw if measured is not None else None,
+            "head_feedback_age_s": status_at - measured.timestamp if measured is not None else None,
+            "movement_worker": {
+                key: movement.get(key) for key in (
+                    "supervised_shadow", "head_tracking_active", "exclusive_group_gaze_active", "breathing_active",
+                    "worker_running", "head_smoke_result", "stationary", "robot_side_hold_ready", "motion_fault", "motion_hold",
+                    "voice_trial_result",
+                )
+            },
+        }
+
+    def set_operator_gaze_mode(
+        self, mode: str, *, offscreen: bool = False, supervised_arm: bool = False,
+        microphone_ready: Callable[[float], bool] | None = None,
+    ) -> dict[str, object]:
+        from reachy_mini_conversation_app.attention.voice_attention import (
+            voice_attention_enabled,
+            voice_orient_motors_enabled,
+        )
+
+        mm = self._movement_manager
+        if mode not in {"off", "face", "voice", "social", "shadow"} or mm is None:
+            return {"ok": False, "error": "Gaze mode unavailable"}
+        if getattr(mm, "supervised_voice_trial", False) is True:
+            if mode in {"face", "voice", "social"} and not (supervised_arm and mode == "voice" and offscreen):
+                return {"ok": False, "error": "A supervised physical trial requires explicit local arming."}
+        elif supervised_arm:
+            return {"ok": False, "error": "Supervised Follow Voice was not selected at launch."}
+        if supervised_arm and microphone_ready is None:
+            return {"ok": False, "error": "The SDK microphone readiness check is unavailable."}
+        if mode in {"face", "voice", "social"} and getattr(mm, "supervised_shadow", False) is True:
+            return {"ok": False, "error": "Supervised launch lock is active. After clearance, relaunch without REACHY_MINI_SUPERVISED_SHADOW=1."}
+        if (mode in {"voice", "social"} or offscreen) and (self._speech_direction is None or self._social_attention is None):
+            return {"ok": False, "error": "Speech direction is unavailable. Launch Face Insight in SDK mode."}
+        if offscreen and (mode in {"off", "shadow"} or not voice_attention_enabled() or not voice_orient_motors_enabled()):
+            return {"ok": False, "error": "Off-camera wake turn requires a physical tracking mode and the separately authorized off-camera launch gate."}
+        with self._tracking_publish_lock:
+            self._operator_gaze_mode = mode
+            self._finish_av_attempt("mode_changed")
+            self._operator_offscreen = offscreen
+            self._offscreen_result = None
+            self._offscreen_prediction = None
+            self._wake_behavior.cancel()
+            self._last_wake_proposal = None
+            self._voice_orient_single_shot_done = False
+            self._group_gaze_enabled = self._speech_direction_motors = mode in {"voice", "social"}
+            if supervised_arm:
+                assert microphone_ready is not None
+                getattr(mm, "request_voice_trial_arm")(self.sdk_camera_fresh, microphone_ready)
+            else:
+                mm.request_gaze_mode(mode, offscreen=offscreen)
+        return {"ok": True, "mode": mode}
 
     def emergency_stop_motion(self) -> dict[str, object]:
         """Immediate user-triggered stop: cancel voice aim + disable face-follow."""
         mm = self._movement_manager
         actions: list[str] = []
         self._voice_orient_single_shot_done = True
+        if mm is not None:
+            mm.clear_move_queue()
+            actions.append("clear_move_queue")
+            self.set_operator_gaze_mode("off")
         self.cancel_group_glance()
         if mm is None:
             return {"ok": False, "actions": actions, "error": "no_movement_manager"}
@@ -1063,15 +1720,33 @@ class PeopleGaze:
         logger.warning("EMERGENCY STOP motion actions=%s", actions)
         return {"ok": True, "actions": actions}
 
+    def measured_head_feedback(self, now: float) -> MeasuredHeadPose | None:
+        """Read fresh measured pose from the independent SDK feedback sampler."""
+        return self._head_feedback.current_sample(now)
+
+    def measured_motor_feedback(self, now: float) -> MeasuredHeadPose | None:
+        """Read fresh measured positions for the movement worker's feedback gate."""
+        return self._head_feedback.current_motor_sample(now)
+
+    def sdk_camera_fresh(self, now: float) -> bool:
+        """Check the SDK camera receipt time after the latest invalidation."""
+        captured_at = self._last_capture_ok_at
+        return (
+            not self._browser_vision_enabled()
+            and captured_at > max(self._camera_recover_at, self._camera_evidence_after)
+            and 0 <= now - captured_at <= _STALE_DETECT_SECONDS
+        )
+
     def begin_speech(self) -> None:
         """Begin a bounded in-memory audio capture for local voice matching."""
         # Gaze state updates immediately — do not wait for the next YOLO frame.
         self._attention.on_user_speech_started()
         try:
             self._voice_attention.mark_speech_started()
-            self._doa_head_start = self._doa_recent_frame_pose()
+            self._doa_head_start = self._doa_recent_measured_pose()
             self._doa_head_end = None
             self._preview._vad_speech = True
+            self._direction_vad_seen = True
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
         except Exception:
             pass
@@ -1116,6 +1791,7 @@ class PeopleGaze:
 
     def receive_audio_frame(self, sample_rate: int, audio_frame: np.ndarray) -> None:
         """Retain a short-lived mono copy of mic audio while the server VAD is active."""
+        self._last_mic_frame_at = time.monotonic()
         if self._identity_store is None or sample_rate <= 0:
             return
         samples = np.asarray(audio_frame)
@@ -1148,7 +1824,7 @@ class PeopleGaze:
         self._attention.on_user_speech_stopped()
         try:
             self._voice_attention.mark_speech_stopped()
-            self._doa_head_end = self._doa_recent_frame_pose()
+            self._doa_head_end = self._doa_recent_measured_pose()
             self._preview._vad_speech = False
             self._preview.set_voice_attention(self._voice_attention.state.snapshot())
         except Exception:
@@ -1467,9 +2143,25 @@ class PeopleGaze:
         # Clearing responding alone does not choose audio-done vs interrupt —
         # callers use notify_assistant_audio_done / notify_response_interrupted.
 
+    def note_direction_audio_submitted(self, duration_s: float) -> None:
+        """Estimate remaining speaker output from successfully submitted PCM."""
+        if self._speech_direction is None or not math.isfinite(duration_s) or duration_s <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            self._direction_playout_until = max(now, self._direction_playout_until) + duration_s
+
+    def note_direction_audio_flushed(self) -> None:
+        """Discard the predicted queue after the SDK player is cleared."""
+        if self._speech_direction is not None:
+            with self._lock:
+                self._direction_playout_until = time.monotonic() + 0.25
+
     def notify_assistant_audio_done(self) -> None:
         """Assistant audio finished (response.output_audio.done)."""
         with self._lock:
+            if self._responding and self._speech_direction is not None:
+                self._direction_playout_until = max(self._direction_playout_until, time.monotonic() + 1.0)
             self._responding = False
             self._preview._assistant_speaking = False
         self._attention.on_assistant_audio_done()
@@ -1841,11 +2533,21 @@ class PeopleGaze:
 
     def _camera_loop(self) -> None:
         """Lightweight acquisition: latest frame only; never runs YOLO."""
+        try:
+            configure_latest_frame_video(getattr(getattr(self._robot, "media", None), "camera", None))
+        except Exception:
+            logger.warning("Could not set SDK video branch to latest-frame delivery", exc_info=True)
         while not self._stop.is_set():
             started = time.monotonic()
             try:
+                if self.wake_seek_pending():
+                    # A wake retained through a feedback or camera gap is submitted once feedback returns
+                    # (within its wake window); the bearing was already established during the speech.
+                    self._try_audio_wake({
+                        track.id for track in self.tracks() if track.visible and started - track.last_seen < 0.5
+                    })
                 self._capture_once()
-                self._publish_preview_from_latest()
+                self._maybe_recover_microphone(time.monotonic())
                 self._metrics.maybe_log(logger, extra=self._frame_slot.stats())
             except Exception:
                 logger.warning("Camera acquisition step failed", exc_info=True)
@@ -1856,6 +2558,17 @@ class PeopleGaze:
                 else _CAMERA_PERIOD
             )
             self._stop.wait(max(0.0, period - (time.monotonic() - started)))
+
+    def _preview_loop(self) -> None:
+        while not self._stop.is_set():
+            force = self._preview_refresh.wait(_CAMERA_PERIOD)
+            if self._stop.is_set():
+                break
+            self._preview_refresh.clear()
+            try:
+                self._publish_preview_from_latest(force=force)
+            except (OSError, RuntimeError, ValueError):
+                logger.warning("Face Insight snapshot failed", exc_info=True)
 
     def _yolo_loop(self) -> None:
         """Single YOLO worker: claim latest pending frame, drop backlog while busy."""
@@ -1904,96 +2617,41 @@ class PeopleGaze:
 
     def _accept_browser_frame(self, image: NDArray[np.uint8]) -> None:
         """Ingest a frame grabbed from the native H.264 preview for YOLO / head aim."""
-        if image is None or image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+        if not self._browser_vision_enabled() or image is None or image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
             return
-        robot = self._robot
-        head_pose = None
-        if robot is not None:
-            try:
-                head = robot.get_current_head_pose()
-                head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
-            except Exception:
-                head_pose = None
         captured_at = time.monotonic()
-        self._frame_id += 1
-        captured = CapturedFrame(
-            frame_id=self._frame_id,
-            captured_at=captured_at,
-            image=np.ascontiguousarray(image),
-            head_pose=head_pose,
-        )
+        head_pose = self._frame_head_pose(captured_at)
         with self._browser_frame_lock:
-            self._browser_frame = captured
+            if captured_at <= self._browser_vision_at:
+                return
+            self._frame_id += 1
+            captured = CapturedFrame(
+                frame_id=self._frame_id,
+                captured_at=captured_at,
+                image=np.ascontiguousarray(image),
+                head_pose=head_pose,
+            )
             self._browser_vision_at = captured_at
-        self._last_capture_ok_at = captured_at
-        self._camera_recover_attempts = 0
-        self._preview.set_vision_source("browser_h264")
-        self._frame_slot.publish(captured)
-        self._metrics.camera_frames += 1
+            self._last_capture_ok_at = captured_at
+            self._camera_recover_attempts = 0
+            self._preview.set_vision_source("browser_h264")
+            self._frame_slot.publish(captured)
+            self._metrics.camera_frames += 1
 
-    @staticmethod
-    def _webrtc_signalling_host(media: Any) -> str:
-        host = os.environ.get("REACHY_MINI_CAMERA_HOST", "").strip()
-        if host:
-            return host
-        for raw in (
-            getattr(media, "_daemon_url", ""),
-            getattr(getattr(media, "camera", None), "daemon_url", ""),
-        ):
-            if not raw:
-                continue
-            parsed = urlparse(str(raw))
-            if parsed.hostname:
-                return parsed.hostname
-        return ""
-
-    def _shutdown_webrtc_client(self, camera: Any) -> None:
-        """Stop pipeline + GLib loop so hard reconnect does not leak peer sessions."""
-        if camera is None:
-            return
-        loop = getattr(camera, "_loop", None)
-        if loop is not None:
+    def _frame_head_pose(self, captured_at: float) -> NDArray[np.float64] | None:
+        """Associate the frame with measured feedback from the existing control stream."""
+        if isinstance(self._head_pose_event, threading.Event):
+            sample = self._head_feedback.at_frame_receipt(captured_at)
+            return sample.matrix if sample is not None else None
+        # Older SDK adapters and simulation may provide synchronous pose reads.
+        if self._robot is not None:
             try:
-                loop.quit()
-            except Exception:
-                logger.debug("WebRTC GLib loop quit failed", exc_info=True)
-        close = getattr(camera, "close", None)
-        if callable(close):
-            close()
-
-    def _hard_reinit_webrtc_media(self, media: Any) -> bool:
-        host = self._webrtc_signalling_host(media)
-        camera = getattr(media, "camera", None)
-        if not host or not hasattr(media, "_init_webrtc"):
-            if camera is None or not hasattr(camera, "close") or not hasattr(camera, "open"):
-                return False
-            logger.warning("WebRTC camera fallback restart (pipeline NULL → PLAYING)")
-            camera.close()
-            camera.open()
-            return True
-        daemon_url = getattr(media, "_daemon_url", "") or f"http://{host}:8000"
-        logger.warning("WebRTC camera hard reconnect via signalling host %s", host)
-        try:
-            # MediaManager.close() drops refs but leaves the GLib MainLoop thread alive.
-            self._shutdown_webrtc_client(camera)
-            media.camera = None
-            media.audio = None
-        except Exception:
-            logger.warning("media shutdown during camera recover failed", exc_info=True)
-            try:
-                media.close()
-            except Exception:
-                logger.warning("media.close() during camera recover failed", exc_info=True)
-        media._init_webrtc("INFO", host, 8443, None, daemon_url)
-        # Conversation audio shares this WebRTC client — resume after renegotiation.
-        for method_name in ("start_recording", "start_playing"):
-            method = getattr(media, method_name, None)
-            if callable(method):
-                try:
-                    method()
-                except Exception:
-                    logger.warning("%s after camera recover failed", method_name, exc_info=True)
-        return True
+                head = np.asarray(self._robot.get_current_head_pose(), dtype=np.float64)
+                if head.shape == (4, 4) and np.isfinite(head).all():
+                    return head.copy()
+            except (AssertionError, RuntimeError, OSError, TypeError, ValueError):
+                logger.debug("Could not associate a pose with the camera frame", exc_info=True)
+        return None
 
     def _camera_recover_blocked(self, now: float) -> bool:
         """True while a recent recover should be left alone."""
@@ -2004,11 +2662,25 @@ class PeopleGaze:
         if got_frame_since:
             return elapsed < _CAMERA_RECOVER_COOLDOWN_SECONDS
         # Still dark after renegotiate — retry faster than the success cooldown.
-        return elapsed < _CAMERA_RECOVER_RETRY_SECONDS
+        return now - max(self._camera_recover_at, self._camera_recover_finished_at) < _CAMERA_RECOVER_RETRY_SECONDS
 
-    def _maybe_recover_camera(self, gap: float) -> None:
-        """Renegotiate Wireless WebRTC when get_frame() stays empty too long."""
-        if gap < _CAMERA_GAP_RECOVER_SECONDS:
+    def _maybe_recover_microphone(self, now: float) -> None:
+        """Replace the shared WebRTC peer when video flows but robot microphone audio has stopped.
+
+        After a long outage the renegotiated peer can come back video-only; without microphone audio
+        Reachy cannot hear wakes or conversation, and nothing else would notice.
+        """
+        if (
+            self._last_mic_frame_at <= 0.0 or now - self._last_mic_frame_at < _MIC_GAP_RECOVER_SECONDS
+            or not 0 <= now - self._last_capture_ok_at <= 1.0
+        ):
+            return
+        self._maybe_recover_camera(now - self._last_mic_frame_at, reason="sdk_mic_gap")
+
+    def _maybe_recover_camera(self, gap: float, reason: str = "sdk_frame_gap") -> None:
+        """Try to resume video on the existing peer before replacing shared media."""
+        force = reason != "sdk_frame_gap"
+        if (gap < _CAMERA_KEYFRAME_GAP_SECONDS and not force) or self._stop.is_set():
             return
         now = time.monotonic()
         # Browser H.264 path is feeding CV — do not flap the SDK peer over get_frame gaps.
@@ -2027,27 +2699,45 @@ class PeopleGaze:
         try:
             # Cooldown may have been set by a concurrent attempt that finished first.
             now = time.monotonic()
-            if self._camera_recover_blocked(now):
+            if self._stop.is_set() or self._camera_recover_blocked(now):
+                return
+            camera = getattr(media, "camera", None)
+            if force:
+                pass  # Video is fine; only a new peer can restore the missing audio track.
+            elif self._camera_keyframe_requested_at is not None:
+                if now - self._camera_keyframe_requested_at < _CAMERA_KEYFRAME_RESPONSE_SECONDS:
+                    return
+            elif self._peer_health.incoming_video_active(now) and request_sdk_video_keyframe(camera):
+                self._camera_keyframe_requested_at = time.monotonic()
+                logger.info("WebRTC video-only keyframe request accepted by receiver pipeline mono=%.6f frame=%s",
+                            self._camera_keyframe_requested_at, self._frame_id)
+                return
+            if not force and gap < _CAMERA_GAP_RECOVER_SECONDS or not force and (
+                self._camera_keyframe_requested_at is not None
+                and gap < _CAMERA_GAP_RECOVER_SECONDS + _CAMERA_KEYFRAME_RESPONSE_SECONDS
+            ):
+                return  # Peer replacement keeps its existing ~3 s timing after a keyframe request.
+            audio_active = self._peer_health.outgoing_audio_active(now)
+            if audio_active and self.parcs_host is not None and self.parcs_host.playback_pending():
+                if not self._camera_recover_deferred:
+                    logger.info("WebRTC recovery deferred: camera gap %.3fs, connected peer sending audio, mono=%.6f", gap, now)
+                    self._camera_recover_deferred = True
                 return
             self._camera_recover_at = now
             self._camera_recover_attempts += 1
+            self._invalidate_camera_evidence(now)
+            logger.info(
+                "WebRTC recovery start reason=%s gap=%.3fs mono=%.6f audio_rtp_advancing=%s stats=%s",
+                reason, gap, now, audio_active, self._peer_health.snapshot(),
+            )
             try:
-                enable_motors = getattr(robot, "enable_motors", None)
-                if callable(enable_motors):
-                    enable_motors()
-            except Exception:
-                logger.warning("enable_motors during camera recover failed", exc_info=True)
-            # Stop aiming on a dead stream so motor traffic does not fight Wi‑Fi recovery.
-            try:
-                if self._movement_manager is not None:
-                    self._movement_manager.update_tracking_faces([])
-            except Exception:
-                logger.warning("clear tracking faces during camera recover failed", exc_info=True)
-            try:
-                ok = self._hard_reinit_webrtc_media(media)
+                self._peer_health.close()
+                ok = recover_sdk_webrtc(media)
             except Exception:
                 logger.warning("WebRTC camera recover failed", exc_info=True)
                 ok = False
+            self._camera_recover_finished_at = time.monotonic()
+            logger.info("WebRTC recovery setup returned success=%s mono=%.6f", ok, self._camera_recover_finished_at)
             get_observatory().set_camera(
                 CameraHealth(
                     status="gap" if not ok else "stale",
@@ -2058,9 +2748,24 @@ class PeopleGaze:
                     ),
                 )
             )
-            self._publish_preview_from_latest(force=True)
+            self._preview_refresh.set()
         finally:
             self._media_recover_lock.release()
+
+    def _invalidate_camera_evidence(self, now: float) -> None:
+        """Expire visual evidence on the first stale tick or a later reconnect."""
+        with self._tracking_publish_lock:
+            already_invalid = self._camera_evidence_after >= self._last_capture_ok_at
+            self._camera_evidence_after = now
+            self._finish_av_attempt("camera_stall_or_reconnect")
+            if not already_invalid and self._movement_manager is not None:
+                # Visual evidence expires; an audio-oriented voice turn keeps its target (motor feedback
+                # still gates every write).
+                self._movement_manager.clear_tracking_aim(preserve_offscreen=True)
+        if already_invalid:
+            return
+        if self.parcs_host is not None:
+            self.parcs_host.clear_face_presence(now)
 
     def _capture_once(self) -> CapturedFrame | None:
         robot = self._robot
@@ -2075,10 +2780,16 @@ class PeopleGaze:
         # dual WebRTC (SDK + Face Insight) freezes/jerks the wireless stream.
         media = getattr(robot, "media", None)
         camera = getattr(media, "camera", None) if media is not None else None
-        if camera is None or getattr(camera, "calibration_only", False):
-            return None
         if self._browser_vision_enabled():
             return None
+        if camera is None:
+            # A failed SDK reinitialization can leave both media handles empty.
+            if 0 < self._last_capture_ok_at < self._camera_recover_at:
+                self._maybe_recover_camera(now - self._last_capture_ok_at)
+            return None
+        if getattr(camera, "calibration_only", False):
+            return None
+        self._peer_health.sample(camera, now, self._frame_id, self._last_capture_ok_at)
         try:
             frame = robot.media.get_frame()
         except Exception:
@@ -2086,9 +2797,12 @@ class PeopleGaze:
             frame = None
         if frame is None:
             gap = now - self._last_capture_ok_at if self._last_capture_ok_at else 0.0
+            if gap > _STALE_DETECT_SECONDS and self._camera_evidence_after < self._last_capture_ok_at:
+                self._invalidate_camera_evidence(now)
             if self._last_capture_ok_at and now - self._camera_gap_logged_at >= 2.0:
                 if gap >= 0.5:
                     logger.info("Reachy Mini camera gap: no WebRTC frame for %.1fs", gap)
+                    logger.info("WebRTC stall stats mono=%.6f %s", now, self._peer_health.snapshot())
                     self._camera_gap_logged_at = now
                     get_observatory().set_camera(
                         CameraHealth(
@@ -2098,23 +2812,28 @@ class PeopleGaze:
                             note=f"WebRTC camera gap — no SDK frame for {gap:.1f}s",
                         )
                     )
-                    self._publish_preview_from_latest(force=True)
+                    self._preview_refresh.set()
             if self._last_capture_ok_at:
                 self._maybe_recover_camera(gap)
             return None
         image = np.asarray(frame)
         if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
             return None
+        captured_at = time.monotonic()
         # Stamp head pose at frame receipt — YOLO finishes later; moves.py
         # re-anchors look_at_image() with this capture-time pose.
-        head_pose = None
-        try:
-            head = robot.get_current_head_pose()
-            head_pose = None if head is None else np.asarray(head, dtype=np.float64).copy()
-        except Exception:
-            head_pose = None
-        captured_at = time.monotonic()
+        head_pose = self._frame_head_pose(captured_at)
+        if self._last_capture_ok_at < self._camera_recover_at:
+            logger.info(
+                "WebRTC first SDK frame after recovery frame=%d mono=%.6f elapsed=%.3fs",
+                self._frame_id + 1, captured_at, captured_at - self._camera_recover_at,
+            )
+        elif self._camera_keyframe_requested_at is not None:
+            logger.info("SDK video resumed without peer replacement frame=%s mono=%.6f after_keyframe_request=%.3fs",
+                        self._frame_id + 1, captured_at, captured_at - self._camera_keyframe_requested_at)
+        self._camera_keyframe_requested_at = None
         self._last_capture_ok_at = captured_at
+        self._camera_recover_deferred = False
         self._camera_recover_attempts = 0
         self._frame_id += 1
         captured = CapturedFrame(
@@ -2125,6 +2844,12 @@ class PeopleGaze:
         )
         self._preview.set_vision_source("sdk_get_frame")
         self._frame_slot.publish(captured)
+        if self.wake_seek_pending():
+            visible = {track.id for track in self.tracks() if track.visible and 0 <= captured_at - track.last_seen < 0.5}
+            self._try_sdk_frame_wake(captured, visible)
+        if self._operator_offscreen and self._movement_manager is not None:
+            # The audio turn needs live camera delivery while face inference catches up.
+            self._movement_manager.refresh_offscreen_camera(captured_at)
         self._metrics.camera_frames += 1
         return captured
 
@@ -2135,6 +2860,7 @@ class PeopleGaze:
         # Re-encode only when the live frame or overlay generation changes.
         with self._overlay_lock:
             overlay = self._overlay
+            hud = self._attention_hud
         if (
             not force
             and latest.frame_id == self._last_preview_frame_id
@@ -2155,8 +2881,20 @@ class PeopleGaze:
             if overlay.tracks_snapshot and overlay_age <= _PREVIEW_BOX_HOLD_SECONDS
             else []
         )
-        with self._overlay_lock:
-            hud = self._attention_hud
+        multiparty = overlay.multiparty
+        if multiparty and camera_age > _STALE_DETECT_SECONDS:
+            multiparty = {
+                **multiparty,
+                "detected_speaker_id": None,
+                "evidence_confidence": 0.0,
+                "evidence_reason": "stale_camera",
+                "speech_direction": {"track_id": None, "confidence": 0.0, "reason": "stale_camera"},
+                "social_proposal": {"target": None, "reason": "stale_camera"},
+                "audio_orientation_yaw_rad": None,
+                "interaction_state": "RECOVERY",
+                "social_aim_px": None,
+                "social_actuation": None,
+            }
         self._preview.publish(
             latest.image,
             tracks,
@@ -2165,7 +2903,8 @@ class PeopleGaze:
             camera_age=camera_age,
             frame_id=latest.frame_id,
             captured_at=latest.captured_at,
-            multiparty=getattr(self, "_last_multiparty", None),
+            multiparty=multiparty,
+            speaker=overlay.speaker if camera_age <= _STALE_DETECT_SECONDS and overlay_age <= _STALE_DETECT_SECONDS else None,
         )
         self._metrics.preview_publishes += 1
         self._metrics.last_frame_age_preview = now - latest.captured_at
@@ -2177,7 +2916,7 @@ class PeopleGaze:
         self._metrics.yolo_seconds += inferred_at - started
         age = inferred_at - captured.captured_at
         # Worker fell behind: do not refresh aims from an obsolete frame.
-        if age > _STALE_DETECT_SECONDS:
+        if not 0 <= age <= _STALE_DETECT_SECONDS or captured.captured_at <= max(self._camera_recover_at, self._camera_evidence_after):
             self._metrics.note_stale_target(True)
             self._metrics.last_frame_age_tracking = age
             return
@@ -2201,6 +2940,19 @@ class PeopleGaze:
         """Update tracks / attention / motor aims only for an accepted YOLO result."""
         observed_at = result.captured_at
         now = time.monotonic()
+        media_epoch = max(self._camera_recover_at, self._camera_evidence_after)
+        if observed_at <= media_epoch or not 0 <= now - observed_at <= _STALE_DETECT_SECONDS:
+            return
+        if self._direction_media_epoch != media_epoch:
+            self._direction_media_epoch = media_epoch
+            if self._speech_direction is not None:
+                self._speech_direction.reset_observations(media_epoch)
+            if self._social_attention is not None:
+                self._social_attention = SocialAttentionPolicy(self._social_attention.config)
+            with self._lock:
+                self._bearings, self._bearings_at = [], 0.0
+                self._voice_name = None
+
         with self._lock:
             previous_visible = {
                 track.id
@@ -2209,6 +2961,19 @@ class PeopleGaze:
             }
         tracks = self.update(list(result.boxes), now=now)
         visible = [track for track in tracks if track.visible]
+        fresh_tracks = [track for track in visible if track.last_seen >= now]
+        eligible = set()
+        for track in fresh_tracks:
+            if track.landmarks is not None and len(track.landmarks) >= 3:
+                left, right, nose = (point[0] for point in track.landmarks[:3])
+                if abs(nose - (left + right) / 2) > 0.4 * abs(right - left):
+                    continue
+            eligible.add(track.id)
+        if self.parcs_host is not None and not self._media_recover_lock.locked():
+            self.parcs_host.observe_faces(
+                observed_at, now, {track.id: track.identity_id for track in fresh_tracks}, eligible=eligible,
+            )
+
         arrivals = [track.id for track in visible if track.id not in previous_visible]
         if arrivals:
             self._attention.note_arrivals(arrivals, now)
@@ -2251,7 +3016,7 @@ class PeopleGaze:
             speech_gate = bool(hint.speech_detected) if hint.ok else False
             if self._speech_active:
                 speech_gate = True
-            fused = self._preview._asd_fuser.fuse(
+            fused = self._speaker_fuser.fuse(
                 tracks=fuse_tracks,
                 width=width_i,
                 height=height_i,
@@ -2294,6 +3059,7 @@ class PeopleGaze:
             # Multiparty flag on: DoA is uncertain evidence only (see policy).
             use_multiparty = multiparty_attention_enabled()
             reliable = voice_speaker or doa_speaker or sound_speaker
+            gaze_speaker = voice_speaker if use_multiparty or len(visible) > 1 else reliable
             if social_attention_enabled():
                 if use_multiparty:
                     if voice_speaker is not None:
@@ -2305,9 +3071,9 @@ class PeopleGaze:
                         self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
                     elif reliable is None:
                         self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
-                elif reliable is not None:
+                elif gaze_speaker is not None:
                     conf = 0.9 if voice_speaker is not None else (0.88 if doa_speaker is not None else 0.85)
-                    self._attention.set_reliable_speaker(reliable, confidence=conf, now=now)
+                    self._attention.set_reliable_speaker(gaze_speaker, confidence=conf, now=now)
                 elif self._speech_active and len(visible) != 1:
                     # Multi-person + no DoA/voice: keep addressee; clear speaker claim.
                     self._attention.set_reliable_speaker(None, confidence=0.0, now=now)
@@ -2317,7 +3083,7 @@ class PeopleGaze:
                 addressed = self._turn_owner if self._audience == "speaker" else self._audience
                 speaker = next((track.id for track in visible if track.identity_name == addressed), None)
             else:
-                speaker = reliable if not use_multiparty else voice_speaker
+                speaker = gaze_speaker
             audience = self._audience
             addressee_track = None
             if audience not in {"group", "speaker"}:
@@ -2342,12 +3108,12 @@ class PeopleGaze:
                     center_xy=(float(track.raw_center[0]), float(track.raw_center[1])),
                     box_area=float(track.bounding_box[2] * track.bounding_box[3]),
                     identity_name=track.identity_name,
-                    observation_age_s=max(0.0, now - float(track.last_seen)),
+                    observation_age_s=max(0.0, now - min(observed_at, float(track.last_seen))),
                 )
                 for track in visible
             ]
             audio_obs = None
-            if hint is not None:
+            if hint is not None and (hint.updated_at or 0.0) > media_epoch:
                 audio_obs = AudioObservation(
                     speech_detected=bool(hint.speech_detected) if hint.ok else False,
                     doa_angle_rad=hint.angle_rad if hint.ok else None,
@@ -2401,12 +3167,122 @@ class PeopleGaze:
                 observation_latency_ms=obs_latency_ms,
                 frame_id=int(result.frame_id),
             )
+            direction = None
+            turn_started = self._voice_attention.state.speech_start_mono
+            bearings: dict[int, float] = {}
+            if self._speech_direction is not None:
+                if self._captured_face_bearing is not None and result.head_pose is not None:
+                    for track in visible:
+                        if track.last_seen < now:
+                            continue
+                        try:
+                            bearings[track.id] = self._captured_face_bearing(
+                                round(track.raw_center[0]), round(track.raw_center[1]), result.head_pose
+                            )
+                        except Exception:
+                            logger.debug("Capture-time bearing unavailable for %s", track.id, exc_info=True)
+                direction = self._speech_direction.propose(
+                    get_doa_history().samples_in_window(now - 0.9, now),
+                    bearings,
+                    now=now,
+                    vad=self._preview._vad_speech if self._direction_vad_seen else None,
+                    speech_started=turn_started,
+                    assistant_speaking=self._responding
+                    or now < max(self._doa_self_speech_until, self._direction_playout_until),
+                    overlapping=evidence_packet.overlapping,
+                )
+            prediction = self._offscreen_prediction
+            if prediction is not None:
+                started, predicted_yaw = prediction
+                if observed_at > started + 4.0 or started <= media_epoch:
+                    self._offscreen_prediction = None
+                elif observed_at > started and bearings:
+                    errors = {
+                        track: round(math.degrees(math.remainder(yaw - predicted_yaw, math.tau)), 1)
+                        for track, yaw in bearings.items()
+                    }
+                    logger.info(
+                        "Off-camera turn face check mono=%.6f predicted_yaw_deg=%.1f face_error_deg=%s",
+                        observed_at, math.degrees(predicted_yaw), errors,
+                    )
+                    self._offscreen_result = "face_bearings_compared_to_prediction"
+                    self._offscreen_prediction = None
+            if observed_at <= max(self._camera_recover_at, self._camera_evidence_after) or time.monotonic() - observed_at > _STALE_DETECT_SECONDS:
+                return
+            if self._av_learning is not None:
+                if len(visible) > 1:
+                    self._finish_av_attempt("ambiguous_faces")
+                else:
+                    self._observe_av_attempt(
+                        observed_at, result.head_pose, bearings,
+                        self._responding or evidence_packet.overlapping
+                        or (self._movement_manager is not None and self._movement_manager.group_gaze_motion_busy())
+                        or now < max(self._doa_self_speech_until, self._direction_playout_until),
+                    )
+            directional_target = (
+                direction.track_id
+                if direction is not None and (not self._group_gaze_enabled or self._speech_direction_motors)
+                else None
+            )
+            acquisition = self._wake_behavior.acquisition_for(turn_started, self._camera_recover_at, now)
+            search_deadline = getattr(self._movement_manager, "voice_search_deadline", None)
+            search_deadline = search_deadline() if callable(search_deadline) else None
+            # A coordinated body turn can outlast the head-only hold; keep matching the caller until it ends.
+            acquiring_face = acquisition is not None and 0 <= now - acquisition.started_at and (
+                now - acquisition.started_at <= voice_orient_hold_s()
+                or (isinstance(search_deadline, float) and now < search_deadline)
+            )
+            caller = None
+            if acquiring_face and acquisition is not None:
+                ambiguous_direction = evidence_packet.overlapping or (
+                    direction is not None
+                    and direction.reason in {"overlap", "conflicting_directions", "ambiguous_faces"}
+                )
+                if observed_at > acquisition.started_at and not ambiguous_direction:
+                    if acquisition.caller_bearing is None:
+                        # A search direction alone does not establish who spoke.
+                        caller = directional_target if directional_target in bearings else None
+                    else:
+                        caller = acquire_voice_face(acquisition.caller_bearing, bearings)
+                # During the handoff, acoustic and visual candidates must agree if both exist.
+                directional_target = caller if directional_target in {None, caller} else None
+            wake = self._eligible_wake(now)
+            audio_orientation = (
+                wake.world_yaw if wake is not None and acquisition is None and not evidence_packet.overlapping else None
+            )
+            bounded_orientation = None
+            if wake is not None and audio_orientation is not None:
+                measured = self._head_feedback.current_sample(time.monotonic())
+                if measured is None:
+                    self._wake_seek_reason = "stale_head_feedback"
+                else:
+                    plan = plan_clamped_voice_yaw(
+                        current_yaw_rad=measured.yaw,
+                        proposed_world_yaw_rad=audio_orientation,
+                        wake_side=wake.side,
+                        **self._voice_plan_limits(),
+                    )
+                    if plan["ok"]:
+                        bounded_orientation = plan["commanded_yaw_rad"]
+                        self._wake_seek_reason = "wake_side_confirmed" if wake.side is not None else "wake_direction_confirmed"
+                    else:
+                        self._wake_seek_reason = plan["decision"]
             social_policy = self._social_attention
             social_decision: SocialAttentionDecision | None = None
             host_context = None
             if social_policy is not None:
                 host_context = (
-                    self.parcs_host.attention(evidence, now=now, speech_active=evidence_packet.speech_active)
+                    self.parcs_host.attention(
+                        evidence,
+                        now=now,
+                        observation_at=observed_at,
+                        speech_active=evidence_packet.speech_active or directional_target is not None,
+                        directional_track_id=(
+                            directional_target if social_policy.last is not None and
+                            social_policy.last.primary == directional_target and
+                            social_policy.last.reason == "provisional_direction" else None
+                        ),
+                    )
                     if self.parcs_host is not None else None
                 )
                 social_decision = social_policy.advance(
@@ -2429,14 +3305,41 @@ class PeopleGaze:
                     ),
                     allow_glance=host_context is None or host_context.allow_glance,
                     topic_boundary=host_context is not None and host_context.topic_boundary,
-                    speech_active=evidence_packet.speech_active,
+                    speech_active=evidence_packet.speech_active or directional_target is not None,
+                    directional_target=directional_target,
+                    directional_confidence=(
+                        direction.confidence if direction is not None and directional_target is not None
+                        and direction.track_id == directional_target else None
+                    ),
                     explicit_target=addressee_track if host_context is None else None,
-                    offscreen_request=now < self._social_offscreen_until,
+                    offscreen_request=audio_orientation is not None,
+                    audio_orientation_yaw_rad=bounded_orientation,
+                    acquiring_face=acquiring_face,
                     verified_people={track.id: track.identity_id for track in visible if track.identity_id is not None},
-                    world_bearings=dict(self._bearings) if now - self._bearings_at <= 0.6 else None,
+                    world_bearings=bearings or (dict(self._bearings) if now - self._bearings_at <= 0.6 else None),
+                    arrival_tracks=self.parcs_host.arrival_for_gaze(now) if self.parcs_host is not None else (),
+                    engagement_ids=eligible,
+                    observation_at=observed_at,
                 )
             self._last_multiparty = {
+                "parcs_host": self.parcs_host.shadow_status() if self.parcs_host is not None else None,
+                "gaze_mode": self.operator_gaze_mode(),
+                "group_gaze_enabled": self._group_gaze_enabled,
+                "speech_direction_motors": self._speech_direction_motors,
+                "speech_direction": None if direction is None else {
+                    "track_id": direction.track_id,
+                    "world_yaw_rad": direction.world_yaw_rad,
+                    "reason": direction.reason,
+                    "evidence": direction.evidence,
+                    "confidence": direction.confidence,
+                    "reflected": bool(self._speech_direction and self._speech_direction.reflect),
+                    "nearest_face_error_rad": direction.nearest_face_error_rad,
+                    "acquisition_track_id": directional_target if directional_target != direction.track_id else None,
+                    "face_bearings_rad": bearings,
+                    "capture_head_pose": result.head_pose.tolist() if result.head_pose is not None else None,
+                },
                 "social": None if social_decision is None else social_decision.snapshot(),
+                "capture_timestamp_mono": observed_at,
                 "enabled": use_multiparty,
                 "applied": False,
                 "dry_run": True,
@@ -2481,10 +3384,12 @@ class PeopleGaze:
                 preferred = None
                 self._last_multiparty["applied"] = True
                 self._last_multiparty["dry_run"] = False
-        # Single-writer handoff to moves: only on new YOLO results (never republish old boxes).
+        # Visual aims can only come from new YOLO results.
         # During social target-loss grace, remember preferred id but do not publish faces that
         # would let moves fall back to faces[0] (largest) with fresh stale-wrong coordinates.
         visible_ids = {track.id for track in visible}
+        if self._last_multiparty is not None:
+            self._last_multiparty["visible_count"] = len(visible_ids)
         skip_motor = (
             preferred is not None
             and preferred not in visible_ids
@@ -2493,7 +3398,22 @@ class PeopleGaze:
         # Stale boxes make the head thrash — skip motor updates, keep last good aim.
         detections_are_stale = (time.monotonic() - float(result.captured_at)) > _STALE_DETECT_SECONDS
 
-        if self._movement_manager is not None and (not skip_motor or self._group_gaze_enabled) and not detections_are_stale:
+        generation = getattr(self._movement_manager, "voice_trial_generation", None)
+        if isinstance(generation, int) and generation != self._voice_trial_generation_seen:
+            self._reset_for_trial_generation(generation)
+        if self._operator_gaze_mode == "voice" and getattr(self._movement_manager, "voice_trial_graduated", False) is True:
+            # The coordinated wake turn found the caller: the multiparty gaze policy now owns the gaze
+            # (one person, several, crowd) through the existing face tracking controller.
+            with self._tracking_publish_lock:
+                self._operator_gaze_mode = "social"
+                self._operator_offscreen = False
+                self._group_gaze_enabled = self._speech_direction_motors = True
+                self._wake_behavior.cancel()
+            logger.info("Follow Voice handed off to group gaze tracking")
+        operator_mode = self._operator_gaze_mode
+        group_enabled = self._group_gaze_enabled
+        social_motors = self._parcs_social_gaze_motors if operator_mode is None else operator_mode == "social"
+        if not detections_are_stale and (not skip_motor or group_enabled or social_decision is not None):
             height, width = frame.shape[:2]
             min_area = float(width * height) * _MIN_FACE_AREA_FRAC
             # Clipped YOLO boxes (y≈0 / x≈0) still publish aims. When a face is
@@ -2529,39 +3449,88 @@ class PeopleGaze:
             faces = [pt for track in ranked if (pt := _aim_point(track)) is not None]
             # Coasting tracks remain visible in the UI, but their pixels belong to an older pose.
             fresh_face_ids = {track.id for track in visible if track.last_seen >= now}
-            group = select_group_gaze(
-                social_decision,
-                visible_ids,
-                {face[0] for face in faces} & fresh_face_ids,
-                now=time.monotonic(),
-                enabled=self._group_gaze_enabled,
-                allow_glance=host_context is None or host_context.allow_glance,
-                audible_boundary_confirmed=False,
+            fresh_faces = {face[0]: face for face in faces if face[0] in fresh_face_ids}
+            aim_ids = set(fresh_faces)
+            decision_at = time.monotonic()
+            allow_glance = host_context is None or host_context.allow_glance
+            shadow = select_group_gaze(
+                social_decision, visible_ids, aim_ids, now=decision_at,
+                enabled=social_decision is not None, allow_glance=allow_glance,
+                audible_boundary_confirmed=bool(host_context and host_context.topic_boundary),
+                allow_single=True, include_arrival_anchor=True,
+                allow_audio_orientation=audio_orientation is not None,
             )
-            if group.owns_gaze:
+            self._last_multiparty["social_proposal"] = {"target": shadow.target, "reason": shadow.reason}
+            self._last_multiparty["audio_orientation_yaw_rad"] = shadow.orientation_yaw_rad
+            self._last_multiparty["wake_seek_reason"] = self._wake_seek_reason
+            self._last_multiparty["interaction_state"] = social_decision.interaction_state if social_decision else "IDLE_LISTENING"
+            shadow_aim = selected_face_aim(shadow, fresh_faces)
+            self._last_multiparty["social_aim_px"] = shadow_aim[1:] if shadow_aim is not None else None
+            group = select_group_gaze(
+                social_decision, visible_ids, aim_ids, now=decision_at,
+                enabled=group_enabled, allow_glance=allow_glance and (operator_mode is None or social_motors),
+                audible_boundary_confirmed=bool(social_motors and host_context and host_context.topic_boundary),
+                allow_single=group_enabled, include_arrival_anchor=social_motors,
+                require_speech_face=operator_mode == "voice",
+                allow_audio_orientation=self._operator_offscreen and audio_orientation is not None,
+            )
+            aim_observed_at = observed_at
+            wake_selection = group if group_enabled else shadow
+            face_handoff = operator_mode == "face" and self._operator_offscreen and acquiring_face
+            uses_social_aim = group_enabled or face_handoff or wake_selection.orientation_yaw_rad is not None
+            if uses_social_aim and social_decision is not None and social_decision.observation_at is not None:
+                aim_observed_at = min(aim_observed_at, social_decision.observation_at)
+            if group_enabled:
                 self._last_multiparty["social_actuation"] = {"target": group.target, "reason": group.reason}
                 self._last_multiparty["actual_gaze_track_id"] = group.target
-                faces = [face for face in faces if face[0] == group.target]
+                selected = selected_face_aim(group, fresh_faces)
+                faces = [selected] if selected is not None else []
                 preferred = group.target
-                if group.target is None:
-                    self._movement_manager.cancel_group_glance()
-            if faces and (not skip_motor or group.owns_gaze):
-                with self._tracking_publish_lock:
-                    if group.glance is None:
+            with self._tracking_publish_lock:
+                if (
+                    self._movement_manager is not None
+                    and operator_mode == self._operator_gaze_mode and group_enabled == self._group_gaze_enabled
+                    and aim_observed_at > max(self._camera_recover_at, self._camera_evidence_after)
+                    and 0 <= time.monotonic() - aim_observed_at <= _STALE_DETECT_SECONDS
+                ):
+                    self._movement_manager.note_detection_frame(observed_at)
+                    if wake_selection.orientation_yaw_rad is not None and wake is not None:
+                        self._submit_wake_locked(wake, aim_observed_at, result.head_pose, visible_ids, "detection_frame")
+                    acquisition = self._wake_behavior.acquisition
+                    # An in-flight face result can predate the audio turn or have used the old policy state.
+                    predates_wake = acquisition is not None and (
+                        not acquiring_face or aim_observed_at <= acquisition.started_at
+                        or social_decision is None or social_decision.timestamp < acquisition.started_at
+                    ) and 0 <= time.monotonic() - acquisition.started_at <= voice_orient_hold_s()
+                    if face_handoff:
+                        # The social policy must confirm the matched caller before handing off to visual tracking.
+                        preferred = caller if caller == directional_target == shadow.target else None
+                        faces = [shadow_aim] if preferred is not None and shadow_aim is not None else []
+                    if predates_wake or (not faces and (group_enabled or acquiring_face)):
+                        if self._operator_offscreen and acquisition is not None:
+                            self._movement_manager.refresh_offscreen_camera(observed_at)
+                        elif group_enabled:
+                            # No face is not a reason to drop an active motor-regulated turn (re-centring).
+                            self._movement_manager.clear_tracking_aim(preserve_offscreen=True)
+                    elif (
+                        operator_mode not in {"off", "shadow"} and faces and (not skip_motor or group.owns_gaze)
+                        and (result.head_pose is not None or not isinstance(self._head_pose_event, threading.Event))
+                    ):
                         self._movement_manager.update_tracking_faces(
-                            faces, observed_at, result.head_pose, preferred_person=preferred
+                            faces, aim_observed_at, result.head_pose, preferred_person=preferred,
+                            group_glance=group.glance, group_selected=group_enabled, operator_mode=operator_mode,
+                            **({"matched_wake_caller": acquiring_face and caller is not None and caller == directional_target == preferred}
+                               if getattr(self._movement_manager, "supervised_voice_trial", False) is True else {}),
                         )
-                    else:
-                        self._movement_manager.update_tracking_faces(
-                            faces, observed_at, result.head_pose, preferred_person=preferred, group_glance=group.glance
-                        )
-                self._metrics.tracking_publishes += 1
+                        self._metrics.tracking_publishes += 1
         with self._overlay_lock:
             self._overlay = OverlayDetections(
                 frame_id=result.frame_id,
                 captured_at=result.captured_at,
                 boxes=result.boxes,
                 tracks_snapshot=tuple(replace(track) for track in tracks),
+                speaker=fused,
+                multiparty=self._last_multiparty,
             )
             self._attention_hud = attention_hud
         with self._lock:
@@ -3267,1600 +4236,6 @@ def current_speaker_card() -> str:
         return ""
     return active.speaker_card()
 
-
-class _FacePreview:
-    """Native H.264 display; CV prefers frames grabbed from that same video.
-
-    - Display: browser WebRTC H.264 (same robot producer as the Control app).
-    - CV / head aim: POST /vision_frame from the preview tab (default), with
-      SDK get_frame() only as fallback when the tab stops posting.
-    - Overlays: /overlay.json drawn on the H.264 <video>.
-    - /raw.mjpg remains an SDK diagnostic only.
-    """
-
-    def __init__(
-        self,
-        on_vision_frame: Callable[[NDArray[np.uint8]], None] | None = None,
-        dashboard: DashboardRouter | None = None,
-    ) -> None:
-        self._image: NDArray[np.uint8] | None = None
-        self._frame_id = 0
-        self._captured_at = 0.0
-        self._tracks: list[dict[str, object]] = []
-        self._hud: list[str] = []
-        self._detections_stale = False
-        self._camera_age = 0.0
-        self._overlay_json = (
-            b'{"width":1280,"height":720,"tracks":[],"hud":[],"source":"browser_h264",'
-            b'"asd":{"state":"silence","speech_detected_raw":false,"speech_detected_held":false,'
-            b'"active_ids":[],"active_names":[],"asd_backend":"doa_only","reason":"waiting"}}'
-        )
-        self._lock = threading.Lock()
-        self._server: ThreadingHTTPServer | None = None
-        self._on_vision_frame = on_vision_frame
-        self._dashboard = dashboard or DashboardRouter()
-        self._motion_stop_hook: Callable[[], dict[str, object]] | None = None
-        self._vision_source = "browser_h264"
-        import os
-
-        self._camera_host = os.environ.get("REACHY_MINI_CAMERA_HOST", "192.168.1.141").strip() or "192.168.1.141"
-        # h264 (default) = smooth native preview; mjpeg = SDK-frame diagnostic UI only.
-        mode = os.environ.get("REACHY_MINI_PREVIEW_MODE", "h264").strip().lower()
-        self._preview_mode = "mjpeg" if mode in {"mjpeg", "jpg", "jpeg", "sdk"} else "h264"
-        # Lightweight DoA→face speaking hint (no LR-ASD / no second WebRTC).
-        doa_url = f"http://{self._camera_host}:8000/api/state/doa"
-        self._asd_fuser = ActiveSpeakerFuser()
-        # Interval/timeout from REACHY_MINI_DOA_POLL_HZ / REACHY_MINI_DOA_HTTP_TIMEOUT_S.
-        self._doa_hint = DoAHintPoller(doa_url)
-        try:
-            from reachy_mini_conversation_app.attention.voice_attention import (
-                voice_attention_enabled,
-            )
-
-            _va_enabled = voice_attention_enabled()
-        except Exception:
-            _va_enabled = False
-        self._voice_attention_overlay: dict[str, object] = {
-            "enabled": _va_enabled,
-            "motors": "off",
-            "last_event": None,
-            "note": "enabled reflects REACHY_MINI_VOICE_ATTENTION (not first transcript)",
-        }
-        try:
-            from reachy_mini_conversation_app.audio.browser_robot_audio import (
-                browser_robot_audio_enabled,
-                robot_audio_mode,
-            )
-
-            self._robot_audio_mode = robot_audio_mode()
-            self._robot_audio_enabled = browser_robot_audio_enabled()
-        except Exception:
-            self._robot_audio_mode = "off"
-            self._robot_audio_enabled = False
-        self._asd_overlay: dict[str, object] = {
-            "state": "silence",
-            "speech_detected_raw": False,
-            "speech_detected_held": False,
-            "doa_angle_rad": None,
-            "doa_calibrated_rad": None,
-            "doa_offset_rad": -0.40,
-            "active_ids": [],
-            "active_names": [],
-            "reason": "",
-            "asd_backend": "doa_only",
-        }
-        self._vad_speech = False
-        self._multiparty_dryrun_log: AttentionDryRunLog | None = None
-
-    def set_motion_stop_hook(self, hook: Callable[[], dict[str, object]] | None) -> None:
-        """Wire user emergency-stop button → PeopleGaze.emergency_stop_motion."""
-        self._motion_stop_hook = hook
-
-    def set_multiparty_dryrun_log(self, log: AttentionDryRunLog | None) -> None:
-        """Attach dry-run attention recorder for /attention_dryrun.* export routes."""
-        self._multiparty_dryrun_log = log
-
-    def set_doa_shadow(self, payload: dict[str, object]) -> None:
-        """Store interval-only acoustic diagnostics for the overlay."""
-        self._doa_shadow = payload
-
-    def set_voice_attention(self, payload: dict[str, object] | None) -> None:
-        """Publish wake-phrase × DoA dry-run snapshot into overlay.json."""
-        self._voice_attention_overlay = dict(payload or {"enabled": False, "motors": "off"})
-
-    def set_vision_source(self, source: str) -> None:
-        self._vision_source = source
-
-    def publish(
-        self,
-        frame: _Frame,
-        tracks: list[PersonTrack] | Sequence[PersonTrack],
-        *,
-        detections_stale: bool = False,
-        attention: object | None = None,
-        camera_age: float = 0.0,
-        frame_id: int = 0,
-        captured_at: float = 0.0,
-        multiparty: dict[str, object] | None = None,
-    ) -> None:
-        image = np.asarray(frame)
-        if image.ndim != 3 or image.shape[2] != 3:
-            return
-        height, width = image.shape[:2]
-        gaze_id = getattr(attention, "gaze_target_id", None) if attention is not None else None
-        addressee_id = getattr(attention, "addressee_id", None) if attention is not None else None
-        speaker_id = getattr(attention, "speaker_id", None) if attention is not None else None
-        overlay_tracks: list[dict[str, object]] = []
-        for track in tracks:
-            if not track.visible or track.provisional:
-                continue
-            x, y, box_w, box_h = track.bounding_box
-            markers = []
-            if track.id == gaze_id:
-                markers.append("G")
-            if track.id == addressee_id:
-                markers.append("A")
-            if track.id == speaker_id:
-                markers.append("S")
-            display_name = track.identity_name or f"Person {track.id}"
-            overlay_tracks.append(
-                {
-                    "id": track.id,
-                    "name": display_name,
-                    "box": [int(x), int(y), int(box_w), int(box_h)],
-                    "markers": "".join(markers),
-                    "stale": bool(detections_stale),
-                    "named": track.identity_name is not None,
-                    "gaze": track.id == gaze_id,
-                    "landmarks": track.landmarks,
-                    "speaking": False,
-                }
-            )
-        # Cheap DoA↔face fusion for overlay only (no AV / no torch).
-        hint = self._doa_hint.snapshot()
-        try:
-            speech_gate = bool(hint.speech_detected) if hint.ok else False
-            if getattr(self, "_vad_speech", False):
-                speech_gate = True
-            fused = self._asd_fuser.fuse(
-                tracks=overlay_tracks,
-                width=int(width),
-                height=int(height),
-                doa_angle=hint.angle_rad if hint.ok else None,
-                speech_detected=speech_gate,
-                asd_scores=None,
-                asd_backend="doa_only",
-                camera_mirrored=False,
-            )
-            # Trust fuser: multi-face DoA is allowed only when angular margin is clear.
-            active = set(fused.active_ids)
-            score_by_id = {s.track_id: s for s in fused.tracks}
-            for tr in overlay_tracks:
-                tid = int(tr["id"])
-                speaking = tid in active
-                tr["speaking"] = speaking
-                scored = score_by_id.get(tid)
-                if scored is not None:
-                    tr["face_bearing_deg"] = round(math.degrees(scored.face_bearing_rad), 1)
-                    tr["angular_error_deg"] = (
-                        None
-                        if scored.angular_error_rad is None
-                        else round(math.degrees(scored.angular_error_rad), 1)
-                    )
-                    tr["decide_note"] = scored.decide_note
-            active_names = [
-                str(tr.get("name") or f"Person {tr['id']}")
-                for tr in overlay_tracks
-                if tr.get("speaking")
-            ]
-            state = fused.state.value if hasattr(fused.state, "value") else str(fused.state)
-            reason = fused.reason
-            asd_overlay: dict[str, object] = {
-                "state": state,
-                "speech_detected_raw": fused.speech_detected_raw,
-                "vad_speech": self._vad_speech,
-                "assistant_speaking": getattr(self, "_assistant_speaking", False),
-                "speech_detected_held": fused.speech_detected_held,
-                "doa_angle_rad": fused.doa_angle,
-                "doa_calibrated_rad": fused.doa_calibrated,
-                "doa_offset_rad": fused.doa_offset_rad,
-                "active_ids": list(active),
-                "active_names": active_names,
-                "reason": reason,
-                "asd_backend": "doa_only",
-                "neural_asd_available": False,
-                "neural_asd_reason": (
-                    "LR-ASD not wired on :8765; multi-face uses calibrated DoA with "
-                    "angular-margin gate (ambiguous bearings stay unknown)"
-                ),
-                "doa_ok": hint.ok,
-                "doa_error": hint.error,
-                "doa_latency_ms": round(hint.latency_ms, 1),
-            }
-            # Phase A shared-DoA diagnostics (LIVE / STALE / UNAVAILABLE).
-            try:
-                obs = self._doa_hint.observation()
-                doa_diag = obs.diagnostics()
-                stamp = time.monotonic()
-                doa_diag["history"] = [
-                    {"age_s": round(stamp - sample.mono_ts, 3), "angle_rad": sample.angle_rad,
-                     "speech_detected": sample.speech_detected, "status": sample.status}
-                    for sample in get_doa_history().samples_in_window(stamp - 3, stamp)
-                ]
-                doa_diag["interval_shadow"] = getattr(self, "_doa_shadow", {})
-                # Enrich proposed gaze with current head pose when available.
-                try:
-                    from reachy_mini_conversation_app.attention.doa_geometry import (
-                        proposed_gaze_payload,
-                    )
-
-                    head = None
-                    # Face preview has no robot handle; world yaw filled by PeopleGaze voice path.
-                    doa_diag["proposed_gaze"] = proposed_gaze_payload(
-                        angle_rad=doa_diag.get("fresh_angle_rad"),  # type: ignore[arg-type]
-                        speech_detected=bool(doa_diag.get("speech_detected")),
-                        status=str(doa_diag.get("status") or "UNAVAILABLE"),
-                        head_pose_4x4=head,
-                    )
-                except Exception:
-                    pass
-                asd_overlay["doa"] = doa_diag
-            except Exception:  # noqa: BLE001 — diagnostics must never break overlay
-                asd_overlay["doa"] = {"status": "UNAVAILABLE", "last_error": "diagnostics_failed"}
-            va_pub = dict(self._voice_attention_overlay)
-            try:
-                from reachy_mini_conversation_app.attention.voice_attention import (
-                    voice_attention_enabled,
-                )
-
-                # Always reflect the config flag — not whether a transcript arrived yet.
-                va_pub["enabled"] = voice_attention_enabled()
-            except Exception:
-                pass
-            va_pub.setdefault("motors", "off")
-            asd_overlay["voice_attention"] = va_pub
-            try:
-                from reachy_mini_conversation_app.audio.browser_robot_audio import (
-                    get_browser_audio_slot,
-                )
-
-                asd_overlay["robot_mic"] = get_browser_audio_slot().diagnostics()
-            except Exception:
-                asd_overlay["robot_mic"] = {
-                    "mode": getattr(self, "_robot_audio_mode", "off"),
-                    "enabled": bool(getattr(self, "_robot_audio_enabled", False)),
-                    "connected": False,
-                    "link_status": "DISCONNECTED",
-                }
-        except Exception as exc:  # noqa: BLE001 — never break overlay publish
-            logger.debug("ASD overlay fuse skipped: %s", exc)
-            asd_overlay = dict(self._asd_overlay)
-            asd_overlay["reason"] = f"fuse_error:{exc}"
-        source = self._vision_source
-        hud = [
-            f"source={source}  frame={frame_id}  age={camera_age:.2f}s",
-            (
-                "BGR grabbed from native H.264 preview (same pixels as video)"
-                if source == "browser_h264"
-                else "BGR from Reachy Mini Wireless WebRTC (SDK appsink)"
-            ),
-        ]
-        if camera_age >= 0.5:
-            hud.append("CAMERA GAP — waiting for vision frame")
-        if detections_stale:
-            hud.append("STALE BOXES (last YOLO)")
-        if attention is not None:
-            state = getattr(attention, "state", "?")
-            reason = getattr(attention, "reason", "")
-            switch_age = time.monotonic() - float(getattr(attention, "last_target_change", 0.0) or 0.0)
-            hud.append(
-                f"state={state}  speaker={speaker_id or 'unknown'}  "
-                f"addressee={addressee_id or '-'}  gaze={gaze_id or '-'}"
-            )
-            hud.append(f"why={reason}  switch={switch_age:.1f}s ago")
-        speaking_names = asd_overlay.get("active_names") or []
-        if speaking_names:
-            hud.append("speaking: " + ", ".join(str(n) for n in speaking_names))
-        else:
-            hud.append(f"speaking: — ({asd_overlay.get('state', 'silence')})")
-        try:
-            from .face_embeddings import face_backend as _face_backend
-
-            backend_name = _face_backend()
-        except Exception:
-            backend_name = "unknown"
-        mp = multiparty if isinstance(multiparty, dict) else {}
-        if mp:
-            hud.append(
-                f"multiparty={'ON' if mp.get('enabled') else 'dry-run'} "
-                f"actual={mp.get('actual_gaze_track_id')} proposed={mp.get('proposed_gaze_track_id')} "
-                f"why={mp.get('reason')} suppress={mp.get('suppressed_reason') or 'none'}"
-            )
-            src = mp.get("speaker_source")
-            verified = "verified" if mp.get("speaker_verified") else "NOT verified"
-            hud.append(
-                f"speaker_src={src} ({verified}) speaker={mp.get('speaker_track_id')} "
-                f"addressee={mp.get('addressee_track_id')} n={mp.get('visible_count')}"
-            )
-        payload = {
-            "width": int(width),
-            "height": int(height),
-            "tracks": overlay_tracks,
-            "hud": hud,
-            "camera_age": float(camera_age),
-            "frame_id": int(frame_id),
-            "source": source,
-            "face_backend": backend_name,
-            "asd": asd_overlay,
-            "multiparty": mp,
-        }
-        with self._lock:
-            self._image = image
-            self._frame_id = int(frame_id)
-            self._captured_at = float(captured_at) if captured_at else time.monotonic()
-            self._tracks = overlay_tracks
-            self._hud = hud
-            self._detections_stale = bool(detections_stale)
-            self._camera_age = float(camera_age)
-            self._asd_overlay = asd_overlay
-            self._overlay_json = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-
-    def jpeg_snapshot(self, *, annotated: bool = False) -> bytes:
-        """Encode the newest stored SDK frame (raw or with boxes)."""
-        return self._encode_latest(annotated=annotated)
-
-    def _encode_latest(self, *, annotated: bool) -> bytes:
-        """Encode one SDK frame. Raw path avoids box drawing and extra HUD copies."""
-        with self._lock:
-            image = self._image
-            tracks = list(self._tracks) if annotated else []
-            hud = list(self._hud) if annotated else []
-            frame_id = self._frame_id
-            captured_at = self._captured_at
-            stale = self._detections_stale
-        if image is None:
-            return b""
-        canvas = image
-        height, width = canvas.shape[:2]
-        scale = 1.0
-        if width > _PREVIEW_MAX_WIDTH:
-            scale = _PREVIEW_MAX_WIDTH / float(width)
-            new_w = _PREVIEW_MAX_WIDTH
-            new_h = max(1, int(round(height * scale)))
-            canvas = cv2.resize(canvas, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        if annotated:
-            canvas = canvas.copy()
-            for track in tracks:
-                box = track.get("box")
-                if not isinstance(box, list) or len(box) < 4:
-                    continue
-                x, y, box_w, box_h = (int(round(float(v) * scale)) for v in box[:4])
-                speaking = bool(track.get("speaking"))
-                if speaking:
-                    color = (80, 210, 80)
-                elif track.get("stale") or stale:
-                    color = (85, 85, 255)
-                elif track.get("gaze"):
-                    color = (255, 220, 0)
-                elif track.get("named"):
-                    color = (40, 200, 40)
-                else:
-                    color = (255, 180, 0)
-                cv2.rectangle(canvas, (x, y), (x + box_w, y + box_h), color, 2)
-                # Session track ids climb as faces leave/re-enter; don't show them on named people.
-                name = track.get("name") or "?"
-                tid = track.get("id", "?")
-                mark = track.get("markers") or ""
-                prefix = f"[{mark}] " if mark else ""
-                base = f"{prefix}{name}" if name not in {"?", "Unknown", None} else f"{prefix}Person {tid}"
-                label = f"{base} speaking" if speaking else base
-                cv2.putText(
-                    canvas,
-                    label.strip(),
-                    (x, max(16, y - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    color,
-                    1,
-                    cv2.LINE_AA,
-                )
-            age_ms = 1000.0 * max(0.0, time.monotonic() - captured_at) if captured_at else 0.0
-            cv2.putText(
-                canvas,
-                f"annotated  frame={frame_id}  age={age_ms:.0f}ms",
-                (10, 24),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (240, 240, 240),
-                1,
-                cv2.LINE_AA,
-            )
-            y_hud = 46
-            for line in hud[:4]:
-                cv2.putText(
-                    canvas,
-                    line[:90],
-                    (10, y_hud),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (200, 200, 200),
-                    1,
-                    cv2.LINE_AA,
-                )
-                y_hud += 18
-        ok, encoded = cv2.imencode(
-            ".jpg",
-            canvas,
-            [int(cv2.IMWRITE_JPEG_QUALITY), _PREVIEW_JPEG_QUALITY],
-        )
-        if not ok:
-            return b""
-        return encoded.tobytes()
-
-    def _page_html(self) -> bytes:
-        """Primary: native H.264 + overlay.json. Fallback: SDK MJPEG diagnostics."""
-        if self._preview_mode == "mjpeg":
-            return self._page_html_mjpeg()
-        return self._page_html_h264()
-
-    def _page_html_mjpeg(self) -> bytes:
-        """Diagnostic UI: SDK get_frame JPEG stream (not the smooth path)."""
-        return """<!doctype html>
-<html><head>
-<meta charset="utf-8"/>
-<title>Reachy Mini camera (MJPEG diag)</title>
-<style>
-  html,body{margin:0;background:#000;color:#eee;font:14px/1.4 system-ui,sans-serif;overflow:hidden}
-  #bar{padding:8px 12px;background:#111;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
-  #bar a{color:#9cf}
-  #stage{position:relative;width:100vw;height:calc(100vh - 40px);background:#000}
-  #stage img,#stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
-  #boxes{pointer-events:none}
-  #status{color:#9f9}
-</style>
-</head><body>
-<div id="bar">
-  <strong>Reachy Mini camera</strong>
-  <span>MJPEG diagnostic mode - <span id="status">live</span></span>
-  <a href="/">H.264 preview</a>
-  <a href="/raw.mjpg">raw MJPEG</a>
-  <a href="/dashboard">Dashboard</a>
-</div>
-<div id="stage">
-  <img id="live" alt="Reachy camera" src="/raw.mjpg"/>
-  <canvas id="boxes"></canvas>
-</div>
-<script>
-const media = document.getElementById("live");
-const canvas = document.getElementById("boxes");
-const ctx = canvas.getContext("2d");
-const status = document.getElementById("status");
-function fitMetrics(srcW, srcH, viewW, viewH) {
-  const fit = Math.min(viewW / srcW, viewH / srcH);
-  const drawW = srcW * fit, drawH = srcH * fit;
-  return { ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH };
-}
-function resizeCanvas() {
-  const r = canvas.getBoundingClientRect();
-  const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
-  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-}
-function drawOverlay(data) {
-  resizeCanvas();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const srcW = Number(data.width) || media.naturalWidth || 1280;
-  const srcH = Number(data.height) || media.naturalHeight || 720;
-  const { ox, oy, drawW, drawH } = fitMetrics(srcW, srcH, canvas.width, canvas.height);
-  const sx = drawW / srcW, sy = drawH / srcH;
-  ctx.font = "15px sans-serif";
-  for (const t of (data.tracks || [])) {
-    const box = t.box || [];
-    if (box.length < 4) continue;
-    const [x, yy, w, h] = box;
-    const color = t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#2c2" : "#0af"));
-    ctx.strokeStyle = color; ctx.lineWidth = t.gaze ? 3 : 2;
-    ctx.strokeRect(ox + x * sx, oy + yy * sy, w * sx, h * sy);
-    ctx.fillStyle = color;
-    const name = t.name || "?";
-    const mark = t.markers ? "[" + t.markers + "] " : "";
-    const label = mark + (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
-    ctx.fillText(label, ox + x * sx, Math.max(14, oy + yy * sy - 6));
-  }
-}
-async function pollOverlay() {
-  try {
-    const res = await fetch("/overlay.json", { cache: "no-store" });
-    if (res.ok) {
-      const data = await res.json();
-      drawOverlay(data);
-      const age = Number(data.camera_age || 0);
-      status.textContent = (age >= 0.5 ? "CAMERA GAP " : "live ") + "frame=" + (data.frame_id || "?") + " age=" + age.toFixed(2) + "s";
-      status.style.color = age >= 0.5 ? "#f88" : "#9f9";
-    }
-  } catch (_) {}
-  setTimeout(pollOverlay, 120);
-}
-pollOverlay();
-</script>
-</body></html>
-""".encode("utf-8")
-
-    def _page_html_h264(self) -> bytes:
-        """InsightFace-style H.264 tester: mirrored video, side panel enroll, CV @5Hz."""
-        host = json.dumps(self._camera_host)
-        robot_audio = "true" if getattr(self, "_robot_audio_enabled", False) else "false"
-        robot_audio_mode = json.dumps(getattr(self, "_robot_audio_mode", "off"))
-        return f"""<!doctype html>
-<html><head>
-<meta charset="utf-8"/>
-<title>Reachy Mini · face insight</title>
-<style>
-  :root {{ --bg:#0b0d10; --panel:#151a21; --text:#e8eef7; --muted:#9aa7b8; --accent:#3dd6c6; --warn:#f0a060; }}
-  html,body{{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "IBM Plex Sans",system-ui,sans-serif;height:100%}}
-  #layout{{display:grid;grid-template-columns:1fr 320px;height:100vh}}
-  #stage{{position:relative;background:#000;min-width:0}}
-  video,#boxes{{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}}
-  video{{transform:scaleX(-1)}}
-  #boxes{{pointer-events:auto;background:transparent}}
-  #side{{background:var(--panel);padding:16px;overflow:auto;border-left:1px solid #243041}}
-  h1{{font:600 16px/1.2 "IBM Plex Sans",system-ui,sans-serif;margin:0 0 8px}}
-  .muted{{color:var(--muted)}}
-  .stat{{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid #243041}}
-  .stat b{{font-variant-numeric:tabular-nums}}
-  label{{display:block;margin:12px 0 4px;color:var(--muted);font-size:12px}}
-  input,button{{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:6px;border:1px solid #334155;background:#0f141b;color:var(--text)}}
-  button{{background:#1d4f4a;border-color:#2a7a70;cursor:pointer;margin-top:8px}}
-  button.secondary{{background:#1a2330}}
-  #status{{margin:8px 0;color:var(--accent)}}
-  #status.bad{{color:#f88}}
-  #tracks{{margin-top:12px}}
-  .track{{padding:8px;border:1px solid #334155;border-radius:6px;margin-bottom:8px;cursor:pointer}}
-  .track.selected{{border-color:var(--accent)}}
-  .track.speaking{{border-color:#3dd68c;color:#3dd68c;font-weight:600}}
-  #asdState{{font:600 15px/1.2 "IBM Plex Sans",system-ui,sans-serif;color:#3dd68c;margin:8px 0 4px}}
-  details.mp{{margin-top:14px;padding-top:10px;border-top:1px solid #243041}}
-  details.mp summary{{cursor:pointer;color:var(--muted);font-size:12px}}
-  #mpPeople .row{{font-size:12px;padding:4px 0;border-bottom:1px solid #1c2530}}
-  a{{color:var(--accent)}}
-  .warn{{color:var(--warn);font-size:12px;margin-top:12px}}
-</style>
-</head><body>
-<div id="layout">
-  <div id="stage">
-    <video id="live" autoplay playsinline muted disablepictureinpicture></video>
-    <canvas id="boxes"></canvas>
-  </div>
-  <aside id="side">
-    <h1>Face insight</h1>
-    <p class="muted">Reachy H.264 → JPEG @ ~5 Hz → YOLO track + InsightFace. Yellow dots = landmarks. Robot mic Opus is optional on this same WebRTC peer (flagged). Keep only this tab open for the camera.</p>
-    <div id="status">connecting…</div>
-    <div id="asdState">speaking: —</div>
-    <div class="stat"><span>Neural ASD</span><b id="neural">unavailable</b></div>
-    <div class="stat"><span>Speech raw / held</span><b id="speech">—</b></div>
-    <div class="stat"><span>Robot mic</span><b id="robotMic">—</b></div>
-    <div class="stat"><span>Latest words</span><b id="lastWords">—</b></div>
-    <div class="stat"><span>Wake phrase</span><b id="wakePhrase">—</b></div>
-    <h1 style="margin-top:14px;font-size:13px">Sound direction</h1>
-    <p class="muted" style="font-size:11px;margin:0 0 6px">ReSpeaker / XVF3800 · 0°=LEFT · 90°=FRONT · 180°=RIGHT · head-relative · no fake confidence</p>
-    <canvas id="doaCompass" width="280" height="160" style="width:100%;background:#0f141b;border:1px solid #334155;border-radius:6px"></canvas>
-    <pre id="doaConsole" class="muted" style="font:11px/1.35 ui-monospace,Menlo,monospace;white-space:pre-wrap;margin:8px 0;min-height:5.5em;background:#0f141b;padding:8px;border-radius:6px;border:1px solid #1c2530">waiting for DoA…</pre>
-    <div class="stat"><span>DoA status</span><b id="doaStatus">—</b></div>
-    <div class="stat"><span>DoA rad / deg / bin</span><b id="doaAngles">—</b></div>
-    <div class="stat"><span>DoA age / latency</span><b id="doaAge">—</b></div>
-    <div class="stat"><span>DoA polls ok/fail/timeout</span><b id="doaCounts">—</b></div>
-    <div class="stat"><span>Last speech angle</span><b id="doaLastSpeech">—</b></div>
-    <div class="stat"><span>Proposed gaze yaw</span><b id="doaGaze">—</b></div>
-    <div class="stat"><span>Audio/DoA align</span><b id="doaAlign">—</b></div>
-    <div class="stat"><span>Voice attention</span><b id="voiceAttn">off</b></div>
-    <div class="stat"><span>Attention reason</span><b id="attnReason">—</b></div>
-    <div class="stat"><span>DoA cal</span><b id="doacal">—</b></div>
-    <div class="stat"><span>ASD state</span><b id="asd">—</b></div>
-    <div class="stat"><span>Backend</span><b id="backend">—</b></div>
-    <div class="stat"><span>Source</span><b id="source">—</b></div>
-    <div class="stat"><span>Frame age</span><b id="age">—</b></div>
-    <div class="stat"><span>Frame id</span><b id="fid">—</b></div>
-    <div class="stat"><span>Gallery</span><b id="gallery">∅</b></div>
-    <label>Name for selected track</label>
-    <input id="name" placeholder="e.g. Sraghvi" value="Sraghvi"/>
-    <button id="enroll">Enroll selected track</button>
-    <button id="refreshPeople" class="secondary">Refresh gallery</button>
-    <button id="emergencyStop" style="background:#b00020;color:#fff;font-weight:700;margin-left:8px;">STOP MOTION</button>
-    <span id="emergencyStopStatus" style="margin-left:8px;font-size:12px;opacity:0.85;"></span>
-    <div id="tracks"></div>
-    <details class="mp">
-      <summary>Social Attention dry-run (optional)</summary>
-      <div class="stat"><span>Mode</span><b id="mpMode">dry-run</b></div>
-      <div class="stat"><span>ACTUAL / PROPOSED</span><b id="mpActual">— / —</b></div>
-      <div class="stat"><span>Reason</span><b id="mpWhy">—</b></div>
-      <div class="stat"><span>Speaker src</span><b id="mpSpkSrc">none</b></div>
-      <pre id="socialAttention" class="muted"></pre>
-      <div id="mpPeople" class="muted">No multiparty rows yet</div>
-      <div id="mpEvents" class="muted" style="max-height:120px;overflow:auto;font-size:11px;white-space:pre-wrap">No events yet</div>
-      <p class="muted" style="font-size:11px">Export: <a href="/attention_dryrun.json" target="_blank">JSON</a> · <a href="/attention_dryrun.jsonl" target="_blank">JSONL</a></p>
-    </details>
-    <p class="warn">Open via <code>http://127.0.0.1:8765/</code> for enroll. Full log: <a href="/dashboard">/dashboard</a></p>
-  </aside>
-</div>
-<script type="module">
-import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";
-const host = {host};
-const ROBOT_AUDIO = {robot_audio};
-const ROBOT_AUDIO_MODE = {robot_audio_mode};
-const video = document.getElementById("live");
-const canvas = document.getElementById("boxes");
-const ctx = canvas.getContext("2d");
-const status = document.getElementById("status");
-const grabCanvas = document.createElement("canvas");
-let session = null;
-let visionBusy = false;
-let lastVisionPost = 0;
-let visionOk = 0;
-let selectedTrack = null;
-let lastOverlay = null;
-let sessionReady = false;
-let audioCtx = null;
-let audioWorkletNode = null;
-let audioTrack = null;
-let micSilentGain = null;
-let robotMicPrimeEl = null;
-let micPostBusy = false;
-let micChunksOk = 0;
-let micPendingPcm = null;
-let micPendingMeta = null;
-let micLastRms = 0;
-let micCaptureRate = 0;
-
-function setStatus(text, ok=true) {{
-  status.textContent = text;
-  status.className = ok ? "" : "bad";
-}}
-async function ensureSession() {{
-  if (sessionReady) return true;
-  try {{
-    const res = await fetch("/api/session/open", {{ method: "POST", credentials: "same-origin" }});
-    sessionReady = res.ok;
-    return sessionReady;
-  }} catch (_) {{
-    return false;
-  }}
-}}
-ensureSession();
-async function refreshGallery() {{
-  try {{
-    await ensureSession();
-    const res = await fetch("/api/people", {{ cache: "no-store", credentials: "same-origin" }});
-    if (!res.ok) return;
-    const data = await res.json();
-    const names = (data.profiles || []).map(p => p.name || p.display_name || p.id).filter(Boolean);
-    document.getElementById("gallery").textContent = names.length ? names.join(", ") : "∅";
-  }} catch (_) {{}}
-}}
-refreshGallery();
-document.getElementById("refreshPeople").onclick = () => refreshGallery();
-document.getElementById("emergencyStop").onclick = async () => {{
-  const statusEl = document.getElementById("emergencyStopStatus");
-  statusEl.textContent = "stopping…";
-  try {{
-    const res = await fetch("/api/emergency_stop", {{ method: "POST", credentials: "same-origin" }});
-    const data = await res.json().catch(() => ({{}}));
-    if (res.ok && data.ok) {{
-      statusEl.textContent = "STOPPED — head tracking off";
-      statusEl.style.color = "#f87171";
-      setStatus("EMERGENCY STOP — motion disabled", false);
-    }} else {{
-      statusEl.textContent = "stop failed: " + (data.error || res.status);
-      statusEl.style.color = "#fbbf24";
-    }}
-  }} catch (err) {{
-    statusEl.textContent = "stop unreachable";
-    statusEl.style.color = "#fbbf24";
-  }}
-}};
-
-function tuneLowLatency(session) {{
-  const pc = session.rtcPeerConnection;
-  if (!pc) return;
-  for (const receiver of pc.getReceivers()) {{
-    if (receiver.track && receiver.track.kind === "video") {{
-      try {{ receiver.jitterBufferTarget = 0; }} catch (_) {{}}
-      try {{ receiver.track.contentHint = "motion"; }} catch (_) {{}}
-    }}
-  }}
-  try {{ video.latencyHint = "interactive"; }} catch (_) {{}}
-}}
-function downsampleTo16k(int16, inRate) {{
-  if (inRate === 16000) return int16;
-  const ratio = inRate / 16000;
-  const outLen = Math.max(1, Math.floor(int16.length / ratio));
-  const out = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++) {{
-    out[i] = int16[Math.min(int16.length - 1, Math.floor(i * ratio))];
-  }}
-  return out;
-}}
-function pcmRms(int16) {{
-  if (!int16 || !int16.length) return 0;
-  let sum = 0;
-  for (let i = 0; i < int16.length; i++) {{
-    const v = int16[i] / 32768;
-    sum += v * v;
-  }}
-  return Math.sqrt(sum / int16.length);
-}}
-function pcmBody(int16) {{
-  // Exact view bytes — never post a larger underlying ArrayBuffer.
-  return int16.buffer.slice(int16.byteOffset, int16.byteOffset + int16.byteLength);
-}}
-async function postMicPcm(pcm, meta) {{
-  if (micPostBusy) {{
-    micPendingPcm = pcm;
-    micPendingMeta = meta;
-    return;
-  }}
-  micPostBusy = true;
-  try {{
-    const rms = pcmRms(pcm);
-    micLastRms = rms;
-    await fetch("/mic_pcm", {{
-      method: "POST",
-      headers: {{
-        "Content-Type": "application/octet-stream",
-        "X-Sample-Rate": "16000",
-        "X-Capture-Rate": String((meta && meta.captureRate) || micCaptureRate || 0),
-        "X-Pcm-Rms": rms.toFixed(5),
-        "X-Audio-Source": "robot_webrtc_opus",
-        "X-Audio-Track": "robot",
-      }},
-      body: pcmBody(pcm),
-      cache: "no-store",
-    }});
-    micChunksOk += 1;
-  }} catch (_) {{
-  }} finally {{
-    micPostBusy = false;
-    if (micPendingPcm) {{
-      const next = micPendingPcm;
-      const nextMeta = micPendingMeta;
-      micPendingPcm = null;
-      micPendingMeta = null;
-      postMicPcm(next, nextMeta);
-    }}
-  }}
-}}
-async function setupRobotMicFromTrack(track) {{
-  if (!ROBOT_AUDIO || !track) return;
-  // Rebuild if a new unmuted track arrives after an empty/muted first bind.
-  if (audioTrack && audioTrack.id === track.id && audioWorkletNode) return;
-  try {{
-    stopRobotMic();
-    audioTrack = track;
-    try {{ track.enabled = true; }} catch (_) {{}}
-    try {{ track.contentHint = "speech"; }} catch (_) {{}}
-    const onTrackState = () => {{
-      try {{
-        setStatus(
-          "H.264 + robot mic · track "
-          + (track.readyState || "?")
-          + (track.muted ? " muted" : " live")
-          + " · RMS " + (micLastRms ? micLastRms.toFixed(3) : "—"),
-          !track.muted
-        );
-      }} catch (_) {{}}
-    }};
-    try {{ track.addEventListener("mute", onTrackState); }} catch (_) {{}}
-    try {{ track.addEventListener("unmute", onTrackState); }} catch (_) {{}}
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    micCaptureRate = audioCtx.sampleRate || 48000;
-    // Suspended AudioContext yields silent PCM (common until a user gesture).
-    if (audioCtx.state === "suspended") {{
-      try {{ await audioCtx.resume(); }} catch (_) {{}}
-    }}
-    const resume = () => {{ try {{ if (audioCtx && audioCtx.state === "suspended") audioCtx.resume(); }} catch (_) {{}} }};
-    document.addEventListener("click", resume, {{ once: false }});
-    document.addEventListener("keydown", resume, {{ once: false }});
-    await audioCtx.audioWorklet.addModule("/static/audio_worklet.js");
-    // Chromium receives Opus RTP but keeps totalSamplesReceived=0 (and the
-    // AudioWorklet taps pure digital silence) unless a real sink pulls the
-    // remote track. AudioWorklet alone does NOT count. Prime with a hidden
-    // <audio> element + a zero-gain destination pull so decode starts without
-    // audible laptop playback. Live proof: packetsReceived↑ with
-    // totalSamplesReceived=0 → after prime, samples emit and Face Insight RMS
-    // leaves 0.000.
-    const micStream = new MediaStream([track]);
-    robotMicPrimeEl = document.getElementById("robotMicPrime") || document.createElement("audio");
-    robotMicPrimeEl.id = "robotMicPrime";
-    robotMicPrimeEl.autoplay = true;
-    robotMicPrimeEl.playsInline = true;
-    robotMicPrimeEl.muted = true;
-    robotMicPrimeEl.volume = 0;
-    robotMicPrimeEl.style.cssText = "display:none;width:0;height:0;";
-    robotMicPrimeEl.srcObject = micStream;
-    if (!robotMicPrimeEl.parentNode) document.body.appendChild(robotMicPrimeEl);
-    try {{ await robotMicPrimeEl.play(); }} catch (_) {{}}
-    const src = audioCtx.createMediaStreamSource(micStream);
-    // ~200 ms batches cut HTTP/main-thread load vs 100 ms posts.
-    const frames = Math.max(3200, Math.round(micCaptureRate * 0.2));
-    audioWorkletNode = new AudioWorkletNode(audioCtx, "pcm-tap", {{
-      processorOptions: {{ frames }},
-    }});
-    audioWorkletNode.port.onmessage = (ev) => {{
-      const raw = new Int16Array(ev.data);
-      const pcm = downsampleTo16k(raw, micCaptureRate || 48000);
-      // Still POST silence occasionally so HUD age/link_status stay honest;
-      // backend gates digital silence out of HF VAD.
-      postMicPcm(pcm, {{ captureRate: micCaptureRate }});
-    }};
-    src.connect(audioWorkletNode);
-    micSilentGain = audioCtx.createGain();
-    micSilentGain.gain.value = 0;
-    audioWorkletNode.connect(micSilentGain);
-    micSilentGain.connect(audioCtx.destination);
-    onTrackState();
-    const label = (track.label || track.id || "robot").slice(0, 48);
-    setStatus("H.264 + robot mic Opus (" + label + ") — CV @5Hz · PCM→STT");
-  }} catch (err) {{
-    console.warn("robot mic setup failed", err);
-    setStatus("H.264 live (mic bridge failed) — " + (err && err.message ? err.message : err), false);
-  }}
-}}
-function stopRobotMic() {{
-  try {{ if (audioWorkletNode) audioWorkletNode.port.onmessage = null; }} catch (_) {{}}
-  try {{
-    if (robotMicPrimeEl) {{
-      robotMicPrimeEl.srcObject = null;
-      robotMicPrimeEl.pause();
-    }}
-  }} catch (_) {{}}
-  try {{ if (audioCtx) audioCtx.close(); }} catch (_) {{}}
-  audioCtx = null;
-  audioWorkletNode = null;
-  micSilentGain = null;
-  robotMicPrimeEl = null;
-  audioTrack = null;
-  micPendingPcm = null;
-  micPendingMeta = null;
-}}
-function attachProducer(api, producer) {{
-  if (session) return;
-  setStatus("negotiating " + (producer.meta?.name || producer.id) + "…");
-  session = api.createConsumerSessionWithOfferOptions(producer.id, {{
-    offerToReceiveAudio: !!ROBOT_AUDIO,
-    offerToReceiveVideo: true,
-  }});
-  session.addEventListener("error", (ev) => setStatus("WebRTC error: " + (ev.message || ev.type), false));
-  session.addEventListener("closed", () => {{
-    session = null;
-    video.srcObject = null;
-    stopRobotMic();
-    setStatus("stream closed — reconnecting…", false);
-    setTimeout(() => {{ for (const p of api.getAvailableProducers()) attachProducer(api, p); }}, 500);
-  }});
-  session.addEventListener("streamsChanged", () => {{
-    const streams = session.streams;
-    if (!streams.length) return;
-    const vtracks = streams[0].getVideoTracks();
-    for (const t of vtracks) {{ try {{ t.contentHint = "motion"; }} catch (_) {{}} }}
-    // Keep video element video-only + muted (no local speaker loopback).
-    video.srcObject = new MediaStream(vtracks);
-    tuneLowLatency(session);
-    video.play().catch(() => {{}});
-    if (ROBOT_AUDIO) {{
-      const atr = streams[0].getAudioTracks();
-      if (atr && atr[0]) setupRobotMicFromTrack(atr[0]);
-      else setStatus("H.264 live — robot audio track missing", false);
-    }} else {{
-      setStatus("H.264 live — feeding CV @ ~5 Hz (mic flag off)");
-    }}
-    startVisionPump();
-  }});
-  // Late audio track (some producers add Opus after the first video-only stream).
-  try {{
-    const pc = session.rtcPeerConnection;
-    if (pc && ROBOT_AUDIO) {{
-      pc.addEventListener("track", (ev) => {{
-        if (ev.track && ev.track.kind === "audio") setupRobotMicFromTrack(ev.track);
-      }});
-    }}
-  }} catch (_) {{}}
-  session.connect();
-}}
-const api = new GstWebRTCAPI({{
-  signalingServerUrl: "ws://" + host + ":8443",
-  meta: {{ name: "reachy-face-preview" }},
-  webrtcConfig: {{ iceTransportPolicy: "all", bundlePolicy: "max-bundle" }},
-}});
-api.registerConnectionListener({{
-  connected(id) {{ setStatus("signaling ok — waiting for robot camera…"); }},
-  disconnected() {{ setStatus("signaling disconnected", false); session = null; }},
-}});
-api.registerPeerListener({{ producerAdded(producer) {{ attachProducer(api, producer); }} }});
-for (const producer of api.getAvailableProducers()) attachProducer(api, producer);
-
-async function postVisionFrame() {{
-  if (visionBusy || !video.videoWidth || video.readyState < 2) return;
-  const now = performance.now();
-  if (now - lastVisionPost < 200) return;
-  visionBusy = true;
-  lastVisionPost = now;
-  try {{
-    const w = video.videoWidth, h = video.videoHeight;
-    if (grabCanvas.width !== w || grabCanvas.height !== h) {{
-      grabCanvas.width = w; grabCanvas.height = h;
-    }}
-    grabCanvas.getContext("2d", {{ willReadFrequently: true }}).drawImage(video, 0, 0, w, h);
-    const blob = await new Promise((resolve) => grabCanvas.toBlob(resolve, "image/jpeg", 0.6));
-    if (!blob) return;
-    const res = await fetch("/vision_frame", {{
-      method: "POST",
-      headers: {{ "Content-Type": "image/jpeg" }},
-      body: blob,
-      cache: "no-store",
-    }});
-    if (res.ok || res.status === 204) {{
-      visionOk += 1;
-      if (visionOk % 15 === 1) setStatus("H.264 live (" + w + "x" + h + ") · CV @5Hz");
-    }}
-  }} catch (_) {{
-  }} finally {{
-    visionBusy = false;
-  }}
-}}
-let visionPumpStarted = false;
-function startVisionPump() {{
-  if (visionPumpStarted) return;
-  visionPumpStarted = true;
-  setInterval(() => {{ postVisionFrame(); }}, 200);
-}}
-
-function fitMetrics(srcW, srcH, viewW, viewH) {{
-  const fit = Math.min(viewW / srcW, viewH / srcH);
-  const drawW = srcW * fit, drawH = srcH * fit;
-  return {{ ox: (viewW - drawW) / 2, oy: (viewH - drawH) / 2, drawW, drawH, fit }};
-}}
-function resizeCanvas() {{
-  const r = canvas.getBoundingClientRect();
-  const w = Math.max(1, Math.round(r.width)), h = Math.max(1, Math.round(r.height));
-  if (canvas.width !== w || canvas.height !== h) {{ canvas.width = w; canvas.height = h; }}
-}}
-function drawOverlay(data) {{
-  lastOverlay = data;
-  resizeCanvas();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const srcW = Number(data.width) || video.videoWidth || 1280;
-  const srcH = Number(data.height) || video.videoHeight || 720;
-  const {{ ox, oy, fit }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
-  // Video is CSS-mirrored; canvas is not — flip X so boxes/dots stay on the face.
-  const mxBox = (x, w) => srcW - x - w;
-  const mxPt = (x) => srcW - x;
-  for (const t of (data.tracks || [])) {{
-    const box = t.box || [];
-    if (box.length < 4) continue;
-    const [x, yy, w, h] = box;
-    const dx = mxBox(x, w);
-    const speaking = !!t.speaking;
-    const color = speaking ? "#3dd68c"
-      : (t.stale ? "#55f" : (t.gaze ? "#0df" : (t.named ? "#3dd6c6" : "#6ea8fe")));
-    ctx.strokeStyle = color;
-    ctx.lineWidth = (speaking || t.gaze || t.id === selectedTrack) ? 3 : 2;
-    ctx.strokeRect(ox + dx * fit, oy + yy * fit, w * fit, h * fit);
-    // InsightFace 5-point landmarks (eyes, nose tip, mouth corners) — same as the tester.
-    if (t.landmarks && t.landmarks.length) {{
-      ctx.fillStyle = "#ffe08a";
-      for (const pt of t.landmarks) {{
-        if (!pt || pt.length < 2) continue;
-        ctx.beginPath();
-        ctx.arc(ox + mxPt(pt[0]) * fit, oy + pt[1] * fit, 3, 0, Math.PI * 2);
-        ctx.fill();
-      }}
-    }}
-    ctx.fillStyle = color;
-    ctx.font = "13px IBM Plex Sans, system-ui, sans-serif";
-    const name = t.name || "?";
-    const mark = t.markers ? "[" + t.markers + "] " : "";
-    const who = (name !== "?" && name !== "Unknown" ? name : ("Person " + t.id));
-    const label = mark + who + (speaking ? " · speaking" : "");
-    ctx.fillText(label, ox + dx * fit, Math.max(14, oy + yy * fit - 6));
-  }}
-  const asd = data.asd || {{}};
-  const mp = data.multiparty || {{}};
-  const social = mp.social;
-  document.getElementById("socialAttention").textContent = social ? [
-    social.mode + " · " + social.intent + " · " +
-      (mp.social_actuation ? "adapter: " + mp.social_actuation.reason : social.motor_status),
-    "Primary " + (social.primary ?? "—") + " · glance " + (social.glance ?? "—"),
-    social.reason + " · dwell " + social.remaining_dwell.toFixed(1) + "s",
-    ...social.people.map(p => "#" + p.track_id + " " + p.role + " · " + p.evidence),
-  ].join("\\n") : "Research policy shadow is off";
-  const names = (asd.active_names && asd.active_names.length)
-    ? asd.active_names.join(", ")
-    : "—";
-  const neuralOk = !!asd.neural_asd_available;
-  const backend = asd.asd_backend || (neuralOk ? "lrasd" : "doa_only");
-  document.getElementById("asdState").textContent = "speaking: " + names
-    + (names !== "—" ? "" : (" (" + (asd.state || "silence") + ")"));
-  const neuralEl = document.getElementById("neural");
-  if (neuralEl) {{
-    neuralEl.textContent = neuralOk ? ("available · " + backend) : ("DoA margin · " + backend);
-    neuralEl.style.color = names !== "—" ? "#3dd68c" : (neuralOk ? "#3dd68c" : "#f0a060");
-  }}
-  const speechRaw = asd.speech_detected_raw;
-  const speechHeld = asd.speech_detected_held;
-  document.getElementById("speech").textContent =
-    (speechRaw == null ? "—" : String(speechRaw)) + " / " +
-    (speechHeld == null ? "—" : String(speechHeld));
-  const doa = asd.doa || {{}};
-  const doaStatus = doa.status || (asd.doa_ok ? "LIVE" : "UNAVAILABLE");
-  const doaStatusEl = document.getElementById("doaStatus");
-  if (doaStatusEl) {{
-    const err = doa.last_error || asd.doa_error || "";
-    doaStatusEl.textContent = doaStatus + (err ? (" · " + err) : "");
-    doaStatusEl.style.color = doaStatus === "LIVE" ? "#3dd68c" : (doaStatus === "STALE" ? "#f0a060" : "#e35d6a");
-  }}
-  const doaAnglesEl = document.getElementById("doaAngles");
-  if (doaAnglesEl) {{
-    const fresh = doa.fresh_angle_rad;
-    const deg = doa.fresh_angle_deg;
-    const bin = doa.direction_bin || "?";
-    const fmtR = (v) => v == null ? "—" : (Number(v).toFixed(3) + " rad");
-    const fmtD = (v) => v == null ? "—" : (Number(v).toFixed(1) + "°");
-    doaAnglesEl.textContent = fmtR(fresh) + " / " + fmtD(deg) + " / " + bin
-      + (doa.speech_detected ? " · SPEAK" : " · quiet");
-  }}
-  const doaAgeEl = document.getElementById("doaAge");
-  if (doaAgeEl) {{
-    const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms
-      : (doa.observation_age_s != null ? Math.round(Number(doa.observation_age_s) * 1000) : null);
-    const lat = doa.poll_latency_ms != null ? doa.poll_latency_ms : asd.doa_latency_ms;
-    doaAgeEl.textContent =
-      (ageMs == null ? "—" : (Number(ageMs) + " ms"))
-      + " / "
-      + (lat == null ? "—" : (Number(lat).toFixed(0) + " ms"));
-  }}
-  const doaCountsEl = document.getElementById("doaCounts");
-  if (doaCountsEl) {{
-    doaCountsEl.textContent =
-      (doa.poll_success_count ?? 0) + " / "
-      + (doa.poll_failure_count ?? 0) + " / "
-      + (doa.poll_timeout_count ?? 0)
-      + " (to=" + (doa.timeout_rate ?? 0) + ")"
-      + (doa.polling ? " · polling" : " · stopped");
-  }}
-  const lastSp = document.getElementById("doaLastSpeech");
-  if (lastSp) {{
-    const hist = doa.last_speech_angle_rad;
-    const histDeg = doa.last_speech_angle_deg;
-    if (hist == null) lastSp.textContent = "—";
-    else {{
-      lastSp.textContent = Number(hist).toFixed(3) + " rad (" + Number(histDeg).toFixed(1) + "°)"
-        + (doa.last_speech_is_current ? " · current" : " · historical only");
-      lastSp.style.color = doa.last_speech_is_current ? "#3dd68c" : "#9aa7b8";
-    }}
-  }}
-  const gazeEl = document.getElementById("doaGaze");
-  if (gazeEl) {{
-    const g = doa.proposed_gaze || {{}};
-    const yw = g.proposed_world_yaw_rad != null ? g.proposed_world_yaw_rad : g.proposed_head_relative_rad;
-    const yd = g.proposed_world_yaw_deg != null ? g.proposed_world_yaw_deg : g.proposed_head_relative_deg;
-    if (yw == null) gazeEl.textContent = "— (" + (g.reason || "n/a") + ")";
-    else gazeEl.textContent = Number(yw).toFixed(3) + " rad (" + Number(yd).toFixed(1) + "°) · " + (g.reason || "");
-  }}
-  const va = asd.voice_attention || {{}};
-  const vaEl = document.getElementById("voiceAttn");
-  if (vaEl) {{
-    const ev = va.last_event;
-    if (!va.enabled) vaEl.textContent = "flag off";
-    else if (!ev) vaEl.textContent = "listening (dry-run)";
-    else vaEl.textContent = (ev.recognized_phrase || "?") + " → " + (ev.target_kind || "?");
-    const d = doa.interval_shadow || {{}};
-    if (d.reason) vaEl.textContent += " · " + d.reason + " · face " + (d.candidate_track_id ?? "—")
-      + " · world yaw " + (d.world_yaw_rad == null ? "—" : (d.world_yaw_rad * 180 / Math.PI).toFixed(1) + "°")
-      + " · head yaw " + (d.head_relative_yaw_rad == null ? "—" : (d.head_relative_yaw_rad * 180 / Math.PI).toFixed(1) + "°")
-      + " · " + (d.speech_flag_count ?? 0) + "/" + (d.sample_count ?? 0) + " flagged · shadow"
-      + " · primary " + (d.social_primary ?? "—");
-    const recent = (doa.history || []).slice(-6).filter(s => s.angle_rad != null);
-    if (recent.length) vaEl.textContent += " · recent " + recent.map(s =>
-      (s.angle_rad * 180 / Math.PI).toFixed(0) + "°" + (s.speech_detected ? "*" : "")
-    ).join(", ");
-  }}
-  const mic = asd.robot_mic || {{}};
-  const micEl = document.getElementById("robotMic");
-  if (micEl) {{
-    const link = mic.link_status
-      || ((mic.last_chunk_age_ms != null && mic.last_chunk_age_ms > 1500)
-        ? (mic.last_chunk_age_ms > 5000 ? "DISCONNECTED" : "STALE")
-        : (mic.connected ? "CONNECTED" : "DISCONNECTED"));
-    if (!mic.enabled && (mic.mode || ROBOT_AUDIO_MODE) === "off") {{
-      micEl.textContent = "flag off";
-      micEl.style.color = "#9aa7b8";
-    }} else {{
-      const rms = mic.rms != null ? Number(mic.rms).toFixed(3) : "—";
-      const dbfs = mic.dbfs != null ? (Number(mic.dbfs).toFixed(1) + " dBFS") : "—";
-      const speech = mic.speech_activity ? "SPEECH" : (mic.silent ? "SILENCE" : "—");
-      micEl.textContent = link
-        + (mic.muted ? " · muted" : "")
-        + " · RMS " + rms + " (" + dbfs + ")"
-        + " · " + speech
-        + " · age " + (mic.last_chunk_age_ms == null ? "—" : (mic.last_chunk_age_ms + "ms"));
-      micEl.style.color = link === "CONNECTED"
-        ? (mic.muted ? "#f0a060" : "#3dd68c")
-        : (link === "STALE" ? "#f0a060" : "#e35d6a");
-    }}
-  }}
-  const wordsEl = document.getElementById("lastWords");
-  if (wordsEl) {{
-    const delay = va.last_event && va.last_event.transcript_lag_s != null
-      ? (" · lag " + Number(va.last_event.transcript_lag_s).toFixed(2) + "s")
-      : "";
-    wordsEl.textContent = (va.last_transcript || (va.last_event && va.last_event.transcript) || "—") + delay;
-  }}
-  const wakeEl = document.getElementById("wakePhrase");
-  if (wakeEl) {{
-    const wp = va.last_wake_phrase || (va.last_event && va.last_event.recognized_phrase);
-    wakeEl.textContent = wp || "—";
-    wakeEl.style.color = wp ? "#3dd68c" : "#9aa7b8";
-  }}
-  const reasonEl = document.getElementById("attnReason");
-  if (reasonEl) {{
-    const ev = va.last_event;
-    reasonEl.textContent = ev
-      ? ((ev.reason || "?") + (ev.correlation_reason ? (" · " + ev.correlation_reason) : "")
-         + " · motors OFF")
-      : ("motors OFF" + (va.enabled ? " · listening" : ""));
-  }}
-  const alignEl = document.getElementById("doaAlign");
-  if (alignEl) {{
-    const ev = va.last_event;
-    if (!ev) alignEl.textContent = "—";
-    else {{
-      const lag = ev.transcript_lag_s != null ? (Number(ev.transcript_lag_s).toFixed(2) + "s lag") : "lag n/a";
-      const n = ev.doa_sample_count != null ? (ev.doa_sample_count + " samples") : "";
-      alignEl.textContent = (ev.correlation_reason || "?") + " · " + lag + (n ? (" · " + n) : "");
-    }}
-  }}
-  const cons = document.getElementById("doaConsole");
-  if (cons) {{
-    const fresh = doa.fresh_angle_rad;
-    const deg = doa.fresh_angle_deg;
-    const ageMs = doa.observation_age_ms != null ? doa.observation_age_ms : "—";
-    const ev = va.last_event;
-    const link = mic.link_status || (mic.connected ? "CONNECTED" : "DISCONNECTED");
-    const micLine = (!mic.enabled && (mic.mode || "off") === "off")
-      ? "Mic: flag off (DoA still LIVE via USB)"
-      : ("Mic: " + link + " robot WebRTC Opus"
-         + (mic.muted ? " (muted while speaking)" : "")
-         + (mic.rms != null ? (" · RMS " + Number(mic.rms).toFixed(3)) : ""));
-    if (doa.speech_detected && doaStatus === "LIVE" && fresh != null) {{
-      cons.textContent =
-        "SPEECH DETECTED\\n"
-        + "DoA: " + Number(fresh).toFixed(3) + " rad\\n"
-        + "Angle: " + Number(deg).toFixed(1) + "°\\n"
-        + "Direction: " + (doa.direction_bin || "?") + "\\n"
-        + "Age: " + ageMs + " ms\\n"
-        + "Conf: n/a (daemon field absent)\\n"
-        + micLine + "\\n"
-        + "Words: " + (va.last_transcript || "—") + "\\n"
-        + "Wake: " + (va.last_wake_phrase || (ev && ev.recognized_phrase) || "—") + "\\n"
-        + "Target: " + (ev ? (ev.target_kind + " · " + ev.reason) : "—") + "\\n"
-        + "Source: " + (doa.source_label || "Robot microphone array");
-      cons.style.color = "#3dd68c";
-    }} else {{
-      const hist = doa.last_speech_angle_rad;
-      cons.textContent =
-        (doaStatus === "LIVE" ? "QUIET" : doaStatus) + "\\n"
-        + "Fresh DoA: " + (fresh == null ? "—" : (Number(fresh).toFixed(3) + " rad")) + "\\n"
-        + "Last speech (historical): "
-        + (hist == null ? "—" : (Number(hist).toFixed(3) + " rad / " + Number(doa.last_speech_angle_deg).toFixed(1) + "°")) + "\\n"
-        + "Age: " + ageMs + " ms · conf: n/a (daemon field absent)\\n"
-        + micLine + "\\n"
-        + "Words: " + (va.last_transcript || "—") + "\\n"
-        + "Wake: " + (va.last_wake_phrase || "—") + "\\n"
-        + "Source: " + (doa.source_label || "Robot microphone array");
-      cons.style.color = "#9aa7b8";
-    }}
-  }}
-  const compass = document.getElementById("doaCompass");
-  if (compass) {{
-    const cctx = compass.getContext("2d");
-    const W = compass.width, H = compass.height;
-    cctx.clearRect(0, 0, W, H);
-    const cx = W / 2, cy = H - 18, R = Math.min(W, H) * 0.55;
-    cctx.strokeStyle = "#334155"; cctx.lineWidth = 2;
-    cctx.beginPath(); cctx.arc(cx, cy, R, Math.PI, 0); cctx.stroke();
-    cctx.fillStyle = "#9aa7b8"; cctx.font = "11px sans-serif";
-    cctx.fillText("LEFT 0°", 8, cy - 4);
-    cctx.fillText("FRONT 90°", cx - 28, cy - R - 6);
-    cctx.fillText("RIGHT 180°", W - 70, cy - 4);
-    const drawNeedle = (rad, color, historical) => {{
-      if (rad == null || !Number.isFinite(Number(rad))) return;
-      // SDK: 0=left … π=right on upper semicircle → screen angle from +X.
-      const t = Math.PI - Number(rad);
-      const x = cx + Math.cos(t) * (R - 8);
-      const y = cy - Math.sin(t) * (R - 8);
-      cctx.strokeStyle = color; cctx.fillStyle = color; cctx.lineWidth = historical ? 2 : 3;
-      cctx.beginPath(); cctx.moveTo(cx, cy); cctx.lineTo(x, y); cctx.stroke();
-      cctx.beginPath(); cctx.arc(x, y, historical ? 3 : 5, 0, Math.PI * 2); cctx.fill();
-    }};
-    // Historical last-speech (dim) then current live speech (bright).
-    if (!doa.last_speech_is_current) drawNeedle(doa.last_speech_angle_rad, "#4b5563", true);
-    if (doaStatus === "LIVE" && doa.speech_detected) drawNeedle(doa.fresh_angle_rad, "#3dd68c", false);
-    else if (doaStatus === "LIVE" && doa.fresh_angle_rad != null) drawNeedle(doa.fresh_angle_rad, "#f0a060", false);
-    cctx.fillStyle = "#e8eef7"; cctx.beginPath(); cctx.arc(cx, cy, 4, 0, Math.PI * 2); cctx.fill();
-  }}
-  const cal = asd.doa_calibrated_rad;
-  document.getElementById("doacal").textContent = cal == null
-    ? "—"
-    : (Number(cal).toFixed(3) + " rad (" + (Number(cal) * 180 / Math.PI).toFixed(1) + "°)");
-  document.getElementById("asd").textContent = asd.state || "—";
-  document.getElementById("backend").textContent = data.face_backend || "—";
-  document.getElementById("source").textContent = data.source || "—";
-  document.getElementById("age").textContent = (data.camera_age != null ? Number(data.camera_age).toFixed(2) + " s" : "—");
-  document.getElementById("fid").textContent = String(data.frame_id ?? "—");
-  const mpMode = document.getElementById("mpMode");
-  if (mpMode) {{
-    const on = !!mp.enabled;
-    const applied = !!mp.applied;
-    mpMode.textContent = on ? (applied ? "ON (applied)" : "ON") : "dry-run (flag off)";
-    const actual = mp.actual_gaze_track_id != null ? mp.actual_gaze_track_id : mp.baseline_preferred;
-    const proposed = mp.proposed_gaze_track_id != null ? mp.proposed_gaze_track_id : mp.gaze_track_id;
-    document.getElementById("mpActual").textContent =
-      (actual == null ? "—" : ("#" + actual)) + " / " + (proposed == null ? "—" : ("#" + proposed));
-    document.getElementById("mpWhy").textContent = mp.reason || "—";
-    const src = mp.speaker_source || "none";
-    document.getElementById("mpSpkSrc").textContent = src === "doa_uncertain" ? "doa_uncertain (not confirmed)" : src;
-    const peopleBox = document.getElementById("mpPeople");
-    const rows = mp.per_person || [];
-    if (!rows.length) {{
-      peopleBox.textContent = "No visible people";
-      peopleBox.className = "muted";
-    }} else {{
-      peopleBox.className = "";
-      peopleBox.innerHTML = rows.map((p) => {{
-        const bits = [];
-        if (p.is_gaze_target) bits.push("proposed");
-        if (actual != null && p.track_id === actual) bits.push("actual");
-        if (p.is_addressee) bits.push("addr");
-        if (p.is_speaker_claim) bits.push(p.speaker_source === "voice" || p.speaker_source === "verified" ? "spk" : "doa?");
-        return '<div class="row">#' + p.track_id + " " + (p.identity || "unknown")
-          + (bits.length ? (" [" + bits.join(",") + "]") : "") + "</div>";
-      }}).join("");
-    }}
-    const evBox = document.getElementById("mpEvents");
-    const events = mp.events || [];
-    if (!events.length) {{
-      evBox.textContent = "No proposed-attention events yet";
-    }} else {{
-      evBox.textContent = events.slice().reverse().slice(0, 8).map((e) => {{
-        const when = e.wall_time ? new Date(e.wall_time * 1000).toLocaleTimeString() : "?";
-        return when
-          + " prop=" + (e.proposed_gaze_track_id ?? "—")
-          + " act=" + (e.actual_gaze_track_id ?? "—")
-          + " why=" + (e.reason || "")
-          + " src=" + (e.evidence_source || "?");
-      }}).join("\\n");
-    }}
-  }}
-  const box = document.getElementById("tracks");
-  box.innerHTML = "";
-  for (const t of data.tracks || []) {{
-    const el = document.createElement("div");
-    el.className = "track"
-      + (t.id === selectedTrack ? " selected" : "")
-      + (t.speaking ? " speaking" : "");
-    const who = t.name || "Unknown";
-    el.textContent = "#" + t.id + " " + who
-      + (t.markers ? " [" + t.markers + "]" : "")
-      + (t.speaking ? " · speaking" : "");
-    el.onclick = () => {{ selectedTrack = t.id; drawOverlay(lastOverlay || data); }};
-    box.appendChild(el);
-  }}
-}}
-canvas.addEventListener("click", (ev) => {{
-  if (!lastOverlay) return;
-  const srcW = Number(lastOverlay.width) || video.videoWidth || 1280;
-  const srcH = Number(lastOverlay.height) || video.videoHeight || 720;
-  const {{ ox, oy, fit }} = fitMetrics(srcW, srcH, canvas.width, canvas.height);
-  const mx = srcW - (ev.offsetX - ox) / fit;
-  const my = (ev.offsetY - oy) / fit;
-  let hit = null;
-  for (const t of lastOverlay.tracks || []) {{
-    const box = t.box || [];
-    if (box.length < 4) continue;
-    const [x,y,w,h] = box;
-    if (mx >= x && mx <= x+w && my >= y && my <= y+h) hit = t.id;
-  }}
-  if (hit != null) {{ selectedTrack = hit; drawOverlay(lastOverlay); }}
-}});
-async function pollOverlay() {{
-  try {{
-    const res = await fetch("/overlay.json", {{ cache: "no-store" }});
-    if (res.ok) drawOverlay(await res.json());
-  }} catch (_) {{}}
-  setTimeout(pollOverlay, 100);
-}}
-window.addEventListener("resize", resizeCanvas);
-pollOverlay();
-
-document.getElementById("enroll").onclick = async () => {{
-  if (selectedTrack == null) {{ alert("Click a face/track first"); return; }}
-  const name = document.getElementById("name").value.trim();
-  if (!name) {{ alert("Enter a name"); return; }}
-  if (!(await ensureSession())) {{
-    alert("Open this page as http://127.0.0.1:8765/ to enroll");
-    return;
-  }}
-  const res = await fetch("/api/enroll", {{
-    method: "POST",
-    headers: {{ "Content-Type": "application/json" }},
-    credentials: "same-origin",
-    body: JSON.stringify({{ track_id: selectedTrack, name }}),
-  }});
-  const body = await res.json().catch(() => ({{}}));
-  if (!res.ok) {{ alert(body.error || "enroll failed"); return; }}
-  setStatus("Enrolled " + name + " from track #" + selectedTrack);
-  refreshGallery();
-}};
-</script>
-</body></html>
-""".encode("utf-8")
-
-    def _write_mjpeg(self, handler: BaseHTTPRequestHandler, *, annotated: bool) -> None:
-        boundary = b"reachyframe"
-        handler.send_response(200)
-        handler.send_header("Age", "0")
-        handler.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        handler.send_header("Pragma", "no-cache")
-        handler.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary.decode()}")
-        handler.end_headers()
-        last_frame_id = -1
-        while True:
-            with self._lock:
-                frame_id = self._frame_id
-                has_image = self._image is not None
-            if not has_image:
-                time.sleep(0.05)
-                continue
-            if frame_id == last_frame_id:
-                time.sleep(0.01)
-                continue
-            jpeg = self._encode_latest(annotated=annotated)
-            if not jpeg:
-                time.sleep(0.05)
-                continue
-            last_frame_id = frame_id
-            try:
-                handler.wfile.write(b"--" + boundary + b"\r\n")
-                handler.wfile.write(b"Content-Type: image/jpeg\r\n")
-                handler.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii"))
-                handler.wfile.write(jpeg)
-                handler.wfile.write(b"\r\n")
-                handler.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                return
-            time.sleep(0.03)
-
-    def start(self) -> None:
-        if self._server is not None:
-            return
-        preview = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                try:
-                    path = self.path.split("?", 1)[0]
-                    # Must run before DashboardRouter (which claims all /api/*).
-                    if path == "/api/emergency_stop":
-                        # User-triggered: cancel voice aim + disable face-follow.
-                        # Independent of the coding agent — click STOP on Face Insight.
-                        hook = preview._motion_stop_hook
-                        payload = {"ok": False, "error": "stop_hook_unavailable"}
-                        if callable(hook):
-                            try:
-                                payload = dict(hook())
-                            except Exception as exc:
-                                payload = {"ok": False, "error": str(exc)}
-                        body = json.dumps(payload).encode("utf-8")
-                        self.send_response(200 if payload.get("ok") else 500)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                    if preview._dashboard.handles(path):
-                        preview._dashboard.handle(self)
-                        return
-                    if path == "/mic_pcm":
-                        # Independent of /vision_frame — never blocks CV.
-                        from reachy_mini_conversation_app.audio.browser_robot_audio import (
-                            get_browser_audio_slot,
-                            browser_robot_audio_enabled,
-                        )
-
-                        if not browser_robot_audio_enabled():
-                            self.send_error(403, "REACHY_MINI_ROBOT_AUDIO is off")
-                            return
-                        length = int(self.headers.get("Content-Length", "0") or 0)
-                        raw = self.rfile.read(min(max(length, 0), 64_000)) if length > 0 else b""
-                        try:
-                            rate = int(float(self.headers.get("X-Sample-Rate", "16000") or 16000))
-                        except (TypeError, ValueError):
-                            rate = 16000
-                        source = (self.headers.get("X-Audio-Source") or "robot_webrtc_opus").strip()
-                        if source and "laptop" in source.lower():
-                            # Explicit laptop mic is not a substitute for robot mic.
-                            self.send_error(400, "laptop microphone not accepted as robot mic")
-                            return
-                        try:
-                            capture_rate = int(
-                                float(self.headers.get("X-Capture-Rate", "0") or 0)
-                            )
-                        except (TypeError, ValueError):
-                            capture_rate = 0
-                        try:
-                            reported_rms = float(self.headers.get("X-Pcm-Rms", "nan"))
-                        except (TypeError, ValueError):
-                            reported_rms = float("nan")
-                        slot = get_browser_audio_slot()
-                        ok = slot.push_int16(
-                            raw,
-                            sample_rate=rate,
-                            capture_rate=capture_rate or None,
-                            reported_rms=None if reported_rms != reported_rms else reported_rms,
-                        )
-                        if ok:
-                            slot.set_connected(True, source="robot_webrtc_opus_browser")
-                        self.send_response(204 if ok else 400)
-                        self.end_headers()
-                        return
-                    if path != "/vision_frame":
-                        self.send_error(404)
-                        return
-                    length = int(self.headers.get("Content-Length", "0") or 0)
-                    raw = self.rfile.read(min(max(length, 0), 2_500_000)) if length > 0 else b""
-                    if raw and preview._on_vision_frame is not None:
-                        arr = np.frombuffer(raw, dtype=np.uint8)
-                        image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                        if image is not None:
-                            preview._on_vision_frame(image)
-                    self.send_response(204)
-                    self.end_headers()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    return
-                except Exception:
-                    try:
-                        self.send_error(500)
-                    except Exception:
-                        return
-
-            def do_GET(self) -> None:
-                try:
-                    path = self.path.split("?", 1)[0]
-                    if preview._dashboard.handles(path):
-                        preview._dashboard.handle(self)
-                        return
-                    if path == "/overlay.json":
-                        with preview._lock:
-                            payload = preview._overlay_json
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Access-Control-Allow-Origin", "*")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-                        return
-                    if path in {"/attention_dryrun.json", "/attention_dryrun.jsonl"}:
-                        log = preview._multiparty_dryrun_log
-                        if log is None:
-                            self.send_error(503, "dry-run log not attached")
-                            return
-                        if path.endswith(".jsonl"):
-                            lines = [
-                                json.dumps(event, separators=(",", ":"))
-                                for event in log.recent(log.max_events)
-                            ]
-                            body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-                            ctype = "application/x-ndjson"
-                        else:
-                            body = json.dumps(log.export_json(), indent=2).encode("utf-8")
-                            ctype = "application/json"
-                        self.send_response(200)
-                        self.send_header("Content-Type", ctype)
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("Access-Control-Allow-Origin", "*")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                    if path in ("/raw.jpg", "/raw.jpeg"):
-                        payload = preview._encode_latest(annotated=False)
-                        if not payload:
-                            self.send_error(503)
-                            return
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/jpeg")
-                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-                        return
-                    if path in ("/annotated.jpg", "/annotated.jpeg", "/frame.jpg"):
-                        payload = preview._encode_latest(annotated=True)
-                        if not payload:
-                            self.send_error(503)
-                            return
-                        self.send_response(200)
-                        self.send_header("Content-Type", "image/jpeg")
-                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-                        return
-                    if path == "/raw.mjpg":
-                        preview._write_mjpeg(self, annotated=False)
-                        return
-                    if path in ("/annotated.mjpg", "/stream.mjpg"):
-                        preview._write_mjpeg(self, annotated=True)
-                        return
-                    if path in (
-                        "/static/gstwebrtc-api.esm.js",
-                        "/static/audio_worklet.js",
-                    ):
-                        name = path.rsplit("/", 1)[-1]
-                        script = _PREVIEW_STATIC / name
-                        if not script.is_file():
-                            self.send_error(404)
-                            return
-                        payload = script.read_bytes()
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/javascript; charset=utf-8")
-                        self.send_header("Cache-Control", "public, max-age=86400")
-                        self.send_header("Content-Length", str(len(payload)))
-                        self.end_headers()
-                        self.wfile.write(payload)
-                        return
-                    page = preview._page_html()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(page)
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    return
-
-            def log_message(self, format: str, *args: object) -> None:
-                return
-
-            def handle_one_request(self) -> None:
-                try:
-                    super().handle_one_request()
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    pass
-
-        class PreviewServer(ThreadingHTTPServer):
-            def handle_error(self, request: object, client_address: object) -> None:
-                exc = sys.exc_info()[1]
-                if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
-                    return
-                super().handle_error(request, client_address)
-
-        self._server = PreviewServer(("127.0.0.1", 8765), Handler)
-        threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
-        self._doa_hint.start()
-        logger.info(
-            "Face preview at http://127.0.0.1:8765 — %s display; CV from %s (%s); "
-            "dashboard at /dashboard; DoA speaking overlay on",
-            "H.264" if self._preview_mode == "h264" else "MJPEG",
-            (
-                "browser-grabbed H.264 frames"
-                if self._preview_mode == "h264"
-                else "SDK get_frame"
-            ),
-            self._camera_host,
-        )
-
-
-
 def _crop_face(frame: _Frame, box: tuple[int, int, int, int]) -> np.ndarray | None:
     """Crop a bounded face rectangle from a camera frame."""
     image = np.asarray(frame)
@@ -4966,3 +4341,31 @@ def _match_score(
 def _detect_faces(frame: _Frame) -> list[tuple[int, int, int, int, float]]:
     """Detect faces (YOLO by default) and return boxes in camera coordinates."""
     return detect_face_boxes(np.asarray(frame))
+
+
+def _gaze_behavior_label(phase: object, visible_count: object, interaction_state: object) -> str:
+    """One line for the dashboard: which gaze behavior is playing out."""
+    labels = {
+        "listening": "Listening for \u201cHey Reachy\u201d",
+        "turning_to_voice": "Turning toward the voice",
+        "looking_around": "Looking around for the voice",
+        "acquiring_face": "Found a face \u2014 centring",
+        "recentering": "Re-centring between interactions",
+    }
+    if phase in labels:
+        return labels[str(phase)]
+    if phase != "tracking":
+        return "Gaze idle"
+    count = visible_count if isinstance(visible_count, int) else None
+    detail = {
+        "SPEAKER_ATTENTION": " \u2014 looking at the speaker",
+        "CONVERSATIONAL_RESPONSE": " \u2014 looking at who it answers",
+        "GROUP_ATTENTION": " \u2014 sharing attention",
+    }.get(str(interaction_state), "")
+    if count is None or count == 0:
+        return "Holding \u2014 no one in view (waiting for frames)" if count is None else "Holding \u2014 no one in view"
+    if count == 1:
+        return "Individual gaze (one person)"
+    if count == 2:
+        return "Two people \u2014 social gaze" + detail
+    return f"Group gaze ({count} people)" + detail

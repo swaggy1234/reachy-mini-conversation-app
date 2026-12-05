@@ -10,6 +10,7 @@ Embeddings are a different space from DeepFace ArcFace — store under model tag
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from typing import Any
 
@@ -38,17 +39,19 @@ def _ensure_app() -> Any:
             return _app
         from insightface.app import FaceAnalysis
 
+        # CoreML model initialization can hang on macOS with the pinned runtime.
+        use_cpu = sys.platform == "darwin"
         app = FaceAnalysis(
             name=_PACK,
             allowed_modules=["detection", "recognition"],
+            providers=["CPUExecutionProvider"] if use_cpu else None,
         )
-        # ctx_id=0 → ORT auto (CoreML on this Mac when available).
-        app.prepare(ctx_id=0, det_size=(640, 640))
+        app.prepare(ctx_id=-1 if use_cpu else 0, det_size=(640, 640))
         _app = app
         try:
             import onnxruntime as ort
 
-            available = ort.get_available_providers()
+            available = ["CPUExecutionProvider"] if use_cpu else ort.get_available_providers()
             for preferred in (
                 "CoreMLExecutionProvider",
                 "CUDAExecutionProvider",

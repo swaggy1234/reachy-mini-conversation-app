@@ -1,15 +1,17 @@
 """Hardware-free tests for the read-only Person Intelligence Dashboard."""
 
 from __future__ import annotations
-
 import json
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
-from reachy_mini_conversation_app.dashboard import DashboardRouter
+from reachy_mini_conversation_app.people import PeopleGaze
 from reachy_mini_conversation_app.identity import LocalIdentityStore
+from reachy_mini_conversation_app.dashboard import DashboardRouter
 from reachy_mini_conversation_app.identity_observability import (
     CameraHealth,
     TrackSnapshot,
@@ -17,7 +19,6 @@ from reachy_mini_conversation_app.identity_observability import (
     label_from_evidence,
     reset_observatory_for_tests,
 )
-from reachy_mini_conversation_app.people import PeopleGaze
 
 
 def test_label_unknown_without_name_or_votes() -> None:
@@ -85,7 +86,9 @@ def test_empty_db_profiles_and_facts(tmp_path) -> None:
 def test_three_unknown_tracks_remain_unnamed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Acceptance fixture: three faces stay UNKNOWN with distinct track IDs; no profiles."""
     reset_observatory_for_tests()
+    monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot = MagicMock()
+    robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = np.zeros((720, 1280, 3), dtype=np.uint8)
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     boxes = [
@@ -95,6 +98,7 @@ def test_three_unknown_tracks_remain_unnamed(monkeypatch: pytest.MonkeyPatch) ->
     ]
     monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", lambda frame: boxes)
     tracker = PeopleGaze(robot, MagicMock(), instance_path=None)
+    tracker._step()  # provisional
     tracker._step()
     ids = [track.id for track in tracker.tracks() if track.visible]
     assert ids == [1, 2, 3]
@@ -185,15 +189,7 @@ def test_dashboard_requires_auth_and_localhost(tmp_path) -> None:
     assert tracks.status == 200
     assert "empty_db_note" in json.loads(tracks.wfile.getvalue().decode())
 
-    page = _FakeHandler(
-        path="/dashboard",
-        headers={"Host": "127.0.0.1:8765", "Cookie": f"reachy_dash_session={session}"},
-    )
-    router.handle(page)  # type: ignore[arg-type]
-    assert page.status == 200
-    html = page.wfile.getvalue().decode()
-    assert "Person Intelligence" in html
-    assert "UNKNOWN" in html
+    assert not router.handles("/dashboard")
 
     remote = _FakeHandler(path="/api/people", headers={"Host": "127.0.0.1:8765"})
     remote.client_address = ("192.168.1.50", 9)
@@ -212,14 +208,55 @@ def test_face_reinforce_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> 
     assert face_reinforce_enabled() is False
 
 
-def test_dashboard_html_uses_sdk_stills_and_overlay_canvas() -> None:
-    from reachy_mini_conversation_app.dashboard import _dashboard_html
+def test_face_insight_renders_sdk_preview_and_identity_panel(monkeypatch) -> None:
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    html = _dashboard_html().decode("utf-8")
-    assert 'src="/raw.jpg"' in html
-    assert 'id="cam-overlay"' in html
+    monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    html = FacePreview()._page_html().decode("utf-8")
     assert "/overlay.json" in html
-    assert "/raw.mjpg" not in html
+    assert "const SDK_PREVIEW = true;" in html
+    assert "/api/identity-events" in html
+
+
+def test_old_dashboard_url_reaches_face_insight(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep old bookmarks and SDK stills available through the live preview routes."""
+    from reachy_mini_conversation_app.face_preview import FacePreview
+
+    class LocalTestServer(ThreadingHTTPServer):
+        def __init__(self, address, handler):
+            super().__init__((address[0], 0), handler)
+
+    monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    monkeypatch.setattr("reachy_mini_conversation_app.face_preview.ThreadingHTTPServer", LocalTestServer)
+    preview = FacePreview()
+    monkeypatch.setattr(preview._doa_hint, "start", lambda: None)
+    preview.publish(np.zeros((32, 32, 3), dtype=np.uint8), [])
+    preview.start()
+    assert preview._server is not None
+    conn = HTTPConnection(*preview._server.server_address, timeout=2)
+    try:
+        conn.request("GET", "/dashboard")
+        redirect = conn.getresponse()
+        assert redirect.status == 302
+        assert redirect.getheader("Location") == "/"
+        redirect.read()
+        conn.request("GET", "/")
+        dashboard = conn.getresponse()
+        assert dashboard.status == 200
+        page = dashboard.read().decode("utf-8")
+        assert "Face Insight" in page
+        assert "/api/people" in page
+        assert "/api/identity-events" in page
+        assert 'id="boxes"' in page
+        assert "const SDK_PREVIEW = true;" in page
+        conn.request("GET", "/raw.jpg")
+        still = conn.getresponse()
+        assert still.status == 200
+        assert still.getheader("Content-Type") == "image/jpeg"
+        assert still.read().startswith(b"\xff\xd8")
+    finally:
+        conn.close()
+        preview.stop()
 
 
 def test_dashboard_enroll_names_visible_track(tmp_path) -> None:

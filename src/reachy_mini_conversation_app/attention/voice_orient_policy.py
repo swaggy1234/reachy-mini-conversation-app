@@ -11,25 +11,28 @@ import math
 import os
 from typing import Any
 
+HEAD_BODY_YAW_LIMIT_RAD = math.radians(65)
 
-def voice_orient_max_step_rad() -> float:
-    """First-test / safe default: ~15° of new voice-driven yaw per wake."""
-    raw = os.environ.get("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", "15").strip()
+
+def voice_orient_max_step_rad() -> float | None:
+    """Return the optional supervised-trial step cap."""
+    raw = os.environ.get("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", "").strip()
+    if not raw:
+        return None
     try:
         deg = float(raw)
     except ValueError:
-        deg = 15.0
-    deg = max(1.0, min(45.0, deg))
-    return math.radians(deg)
+        deg = 5.0
+    return math.radians(max(1.0, min(45.0, deg)) if math.isfinite(deg) else 5.0)
 
 
 def voice_orient_hold_s() -> float:
-    raw = os.environ.get("REACHY_MINI_VOICE_ORIENT_HOLD_S", "2.0").strip()
+    default = 4.0 if voice_orient_max_step_rad() is None else 2.0
     try:
-        hold = float(raw)
+        hold = float(os.environ.get("REACHY_MINI_VOICE_ORIENT_HOLD_S", str(default)))
     except ValueError:
-        hold = 2.0
-    return max(0.5, min(4.0, hold))
+        hold = default
+    return max(0.5, min(4.0, hold)) if math.isfinite(hold) else default
 
 
 def wrap_pi(angle: float) -> float:
@@ -40,7 +43,7 @@ def wrap_pi(angle: float) -> float:
     return a
 
 
-def evaluate_motor_evidence(event: Any) -> dict[str, Any]:
+def evaluate_motor_evidence(event: Any, *, supported_side: bool = False) -> dict[str, Any]:
     """Accept only speech-correlated, non-weak DoA for physical orientation.
 
     Preferred: firmware ``speech_detected`` samples in the utterance window
@@ -93,13 +96,13 @@ def evaluate_motor_evidence(event: Any) -> dict[str, Any]:
         out["decision"] = "reject_too_few_samples"
         return out
     # Temporally consistent: speech-flagged angles in the window should agree.
-    if isinstance(span, (int, float)) and math.isfinite(float(span)) and float(span) > 0.7:
+    if not supported_side and isinstance(span, (int, float)) and math.isfinite(float(span)) and float(span) > 0.7:
         out["decision"] = "reject_inconsistent_doa_span"
         out["detail"] = f"angle_span_rad={float(span):.3f} > 0.7"
         return out
 
     out["accepted"] = True
-    out["decision"] = "accept_speech_correlated"
+    out["decision"] = "accept_speech_side" if supported_side else "accept_speech_correlated"
     return out
 
 
@@ -109,47 +112,59 @@ def plan_clamped_voice_yaw(
     proposed_world_yaw_rad: float,
     max_step_rad: float | None = None,
     yaw_limit_rad: float = 0.85,
+    body_yaw_rad: float | None = None,
+    wake_side: int | None = None,
+    side_step_limit_rad: float | None = None,
 ) -> dict[str, Any]:
-    """Map proposed world yaw → a single bounded step from the current head yaw.
-
-    Never exceeds ``yaw_limit_rad`` or ``max_step_rad`` (default ~15°).
-    """
-    step_cap = float(voice_orient_max_step_rad() if max_step_rad is None else max_step_rad)
-    step_cap = max(0.0, min(math.pi, step_cap))
-    lim = max(0.05, float(yaw_limit_rad))
-    cur = float(current_yaw_rad)
-    prop = float(proposed_world_yaw_rad)
-    if not all(math.isfinite(v) for v in (cur, prop, step_cap, lim)):
+    """Clamp the corrected bearing to head-only travel and an optional trial step."""
+    step_cap = voice_orient_max_step_rad() if max_step_rad is None else float(max_step_rad)
+    lim = float(yaw_limit_rad)
+    cur, prop = float(current_yaw_rad), float(proposed_world_yaw_rad)
+    if (
+        not all(math.isfinite(v) for v in (cur, prop, lim)) or lim <= 0.0
+        or (step_cap is not None and (not math.isfinite(step_cap) or step_cap < 0.0))
+        or (body_yaw_rad is not None and not math.isfinite(body_yaw_rad))
+        or wake_side not in {None, -1, 1}
+    ):
         return {
             "ok": False,
-            "current_yaw_rad": cur,
-            "proposed_yaw_rad": prop,
             "commanded_yaw_rad": None,
-            "step_rad": None,
-            "clamped_to_limit": False,
-            "clamped_to_step": False,
-            "decision": "reject_nonfinite",
+            "decision": "reject_nonfinite_or_invalid_limit",
         }
-    delta = wrap_pi(prop - cur)
-    step = max(-step_cap, min(step_cap, delta))
-    clamped_step = abs(step) + 1e-12 < abs(delta)
-    commanded = cur + step
-    before_limit = commanded
-    commanded = max(-lim, min(lim, commanded))
-    clamped_limit = abs(commanded - before_limit) > 1e-9
+
+    bearing = wrap_pi(prop)
+    lower, upper = -lim, lim
+    if body_yaw_rad is not None:
+        lower = max(lower, body_yaw_rad - HEAD_BODY_YAW_LIMIT_RAD)
+        upper = min(upper, body_yaw_rad + HEAD_BODY_YAW_LIMIT_RAD)
+    if lower > upper:
+        return {"ok": False, "commanded_yaw_rad": None, "decision": "reject_head_body_limits"}
+    bounded_bearing = min(upper, max(lower, bearing))
+    if wake_side is not None:
+        side_step_limit = math.radians(10) if side_step_limit_rad is None else float(side_step_limit_rad)
+        step_cap = side_step_limit if step_cap is None else min(side_step_limit, step_cap)
+    if step_cap is not None:
+        lower = max(lower, cur - step_cap)
+        upper = min(upper, cur + step_cap)
+        if lower > upper:
+            return {"ok": False, "commanded_yaw_rad": None, "decision": "reject_trial_step_outside_limits"}
+    commanded = min(upper, max(lower, bounded_bearing))
+    step = commanded - cur
+    if wake_side is not None and step * wake_side <= 0:
+        return {"ok": False, "commanded_yaw_rad": None, "decision": "reject_no_room_for_side_step"}
     return {
         "ok": True,
         "current_yaw_rad": cur,
-        "proposed_yaw_rad": prop,
+        "proposed_world_yaw_rad": prop,
         "proposed_yaw_deg": math.degrees(prop),
         "commanded_yaw_rad": commanded,
         "commanded_yaw_deg": math.degrees(commanded),
         "step_rad": step,
         "step_deg": math.degrees(step),
-        "delta_before_step_rad": delta,
+        "delta_before_step_rad": bounded_bearing - cur,
         "max_step_rad": step_cap,
         "yaw_limit_rad": lim,
-        "clamped_to_limit": clamped_limit,
-        "clamped_to_step": clamped_step,
+        "clamped_to_limit": abs(bounded_bearing - bearing) > 1e-9,
+        "clamped_to_step": abs(commanded - bounded_bearing) > 1e-9,
         "decision": "command_step",
     }

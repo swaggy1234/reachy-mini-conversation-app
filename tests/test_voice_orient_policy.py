@@ -15,9 +15,9 @@ from reachy_mini_conversation_app.attention.voice_orient_policy import (
 )
 
 
-def test_max_step_default_about_fifteen_degrees(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_supervised_step_cap_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
-    assert voice_orient_max_step_rad() == pytest.approx(math.radians(15), abs=1e-6)
+    assert voice_orient_max_step_rad() is None
 
 
 def test_reject_weak_interval_doa() -> None:
@@ -114,3 +114,38 @@ def test_yaw_limit_still_enforced_after_step() -> None:
 
 def test_wrap_pi_signed() -> None:
     assert wrap_pi(math.pi + 0.1) == pytest.approx(-math.pi + 0.1, abs=1e-6)
+
+
+def test_side_only_orientation_limits_the_step_and_never_reverses_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Respect a tighter trial limit and hold if the intended side is no longer reachable."""
+    monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
+    coarse = plan_clamped_voice_yaw(current_yaw_rad=0.0, proposed_world_yaw_rad=-.6, wake_side=-1)
+    assert coarse["step_deg"] == pytest.approx(-10.0)
+    supervised = plan_clamped_voice_yaw(
+        current_yaw_rad=0.0, proposed_world_yaw_rad=-.6, max_step_rad=.1, wake_side=-1,
+    )
+    assert supervised["step_rad"] == pytest.approx(-.1)
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=-.86, proposed_world_yaw_rad=-1.0, wake_side=-1,
+    )["decision"] == "reject_no_room_for_side_step"
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=-.4, proposed_world_yaw_rad=-.3, wake_side=-1,
+    )["decision"] == "reject_no_room_for_side_step"
+
+
+def test_normal_voice_wake_uses_the_bearing_and_the_head_body_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the bearing unless a real range or an explicitly set trial cap applies."""
+    monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=0.0, proposed_world_yaw_rad=0.62, body_yaw_rad=0.0
+    )["commanded_yaw_rad"] == pytest.approx(0.62)
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=0.0, proposed_world_yaw_rad=1.06, body_yaw_rad=0.0
+    )["commanded_yaw_rad"] == pytest.approx(0.85)
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=0.0, proposed_world_yaw_rad=1.06, body_yaw_rad=math.radians(-35)
+    )["commanded_yaw_rad"] == pytest.approx(math.radians(30))
+    monkeypatch.setenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", "5")
+    assert plan_clamped_voice_yaw(
+        current_yaw_rad=0.1, proposed_world_yaw_rad=1.06, body_yaw_rad=0.0
+    )["commanded_yaw_rad"] == pytest.approx(0.1 + math.radians(5))

@@ -145,6 +145,7 @@ class GroupAttention:
 
         self._lock = threading.RLock()
         self._legacy = not social_attention_enabled()
+        self._group_sweep = os.getenv("REACHY_MINI_GROUP_SWEEP", "0").strip().lower() in {"1", "true", "on", "yes"}
         self._state: ConversationState = "IDLE"
         self._addressee_id: int | None = None
         self._speaker_id: int | None = None
@@ -413,7 +414,12 @@ class GroupAttention:
         elif self.target not in ordered_ids:
             self.target = ordered_ids[0]
             self.target_since = now
-        elif responding and len(ordered_ids) > 1 and now - self.target_since >= GROUP_SCAN_DWELL_S:
+        elif (
+            self._group_sweep
+            and responding
+            and len(ordered_ids) > 1
+            and now - self.target_since >= GROUP_SCAN_DWELL_S
+        ):
             index = ordered_ids.index(self.target) + self.direction
             if not 0 <= index < len(ordered_ids):
                 self.direction *= -1
@@ -457,7 +463,10 @@ class GroupAttention:
 
         if state == "SPEAKING":
             if audience == "group":
-                self._group_scan(ordered_ids, now)
+                if self._group_sweep:
+                    self._group_scan(ordered_ids, now)
+                else:
+                    self._hold_or_seed(ordered_ids, now, reason="speaking_to_group")
             else:
                 recipient = self._addressee_id
                 if audience == "speaker" and self._speaker_id in ordered_ids:

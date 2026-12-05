@@ -27,12 +27,12 @@ def read(url: str) -> tuple[dict[str, Any], float, str | None]:
         return {}, time.monotonic() - start, str(error)
 
 
-def summary(rows: list[dict[str, Any]], condition: str) -> dict[str, Any]:
+def summary(rows: list[dict[str, Any]], condition: str, references: dict[str, float] | None = None) -> dict[str, Any]:
     """Measure firmware flag coverage and angle statistics, keeping unknown age explicit."""
     valid = [row for row in rows if row["angle_deg"] is not None and type(row["speech_detected"]) is bool]
     hits = [row["angle_deg"] for row in valid if row["speech_detected"]]
     med = statistics.median(hits) if hits else None
-    expected = EXPECTED.get(condition)
+    expected = (EXPECTED if references is None else references).get(condition)
     gaps = [b["received_mono"] - a["received_mono"] for a, b in zip(rows, rows[1:])]
     return {
         "samples": len(rows),
@@ -74,7 +74,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
     parser.add_argument("--overlay", default="http://127.0.0.1:8765/overlay.json")
-    parser.add_argument("--condition", choices=(*CONDITIONS, "all", "uncontrolled"), default="all")
+    parser.add_argument("--condition", choices=(*CONDITIONS, "offscreen", "two_visitors", "all", "uncontrolled"), default="all")
+    parser.add_argument("--left-deg", type=float, default=0, help="Known left position in array degrees")
+    parser.add_argument("--right-deg", type=float, default=180, help="Known right position in array degrees")
     parser.add_argument("--hz", type=float, default=8)
     parser.add_argument("--seconds", type=float, default=12)
     parser.add_argument("--output", type=Path, required=True)
@@ -82,6 +84,9 @@ def main() -> None:
     args = parser.parse_args()
     if not (0 < args.hz <= 10 and 0 < args.seconds <= 120):
         parser.error("Use 0 < hz <= 10 and 0 < seconds <= 120.")
+    if not 0 <= args.left_deg <= 60 or not 120 <= args.right_deg <= 180:
+        parser.error("Left reference must be 0–60°, right reference 120–180°.")
+    references = {"left": args.left_deg, "front": 90.0, "right": args.right_deg}
     base = f"http://{args.host}:8000"
     output = {}
     conditions = CONDITIONS if args.condition == "all" else (args.condition,)
@@ -152,7 +157,7 @@ def main() -> None:
                 }
             )
             time.sleep(max(0.0, tick + 1 / args.hz - time.monotonic()))
-        output[condition] = {"summary": summary(rows, condition), "samples": rows}
+        output[condition] = {"summary": summary(rows, condition, references), "samples": rows}
         args.output.write_text(json.dumps(output, indent=2, allow_nan=False), encoding="utf-8")
         print(condition, output[condition]["summary"])
 

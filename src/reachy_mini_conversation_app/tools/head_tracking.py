@@ -31,5 +31,6 @@ class HeadTracking(Tool):
         """Toggle head tracking."""
         enabled = bool(kwargs.get("enabled", True))
         logger.info("Tool call: head_tracking enabled=%s", enabled)
-        deps.movement_manager.set_head_tracking(enabled)
+        if not deps.movement_manager.set_head_tracking(enabled):
+            return {"error": "Gaze is controlled by the operator. Select a mode in Face Insight."}
         return {"status": "following" if enabled else "stopped following"}

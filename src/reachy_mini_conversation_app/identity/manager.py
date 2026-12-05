@@ -50,6 +50,7 @@ class _TrackRecord:
     last_frame_id: int | None = None
     confirmation_source: str | None = None
     continuity_ok: bool = True
+    registry_conflict_profile_id: int | None = None
 
 
 @dataclass
@@ -273,15 +274,23 @@ class IdentityManager:
 
             # Strong recognition + votes → await conversational confirmation.
             # Never auto-confirm here.
+            released_conflict = (
+                rec.state == IdentityState.CONFLICTED
+                and rec.registry_conflict_profile_id is not None
+                and rec.registry_conflict_profile_id == evidence.best_profile_id
+                and self.registry.owner(rec.registry_conflict_profile_id) is None
+            )
             if (
                 evidence.above_strong
                 and rec.votes >= self._thresholds.required_votes
-                and rec.state
-                in {
-                    IdentityState.CANDIDATE,
-                    IdentityState.UNKNOWN,
-                    IdentityState.AWAITING_CONFIRMATION,
-                }
+                and (
+                    released_conflict
+                    or rec.state in {
+                        IdentityState.CANDIDATE,
+                        IdentityState.UNKNOWN,
+                        IdentityState.AWAITING_CONFIRMATION,
+                    }
+                )
             ):
                 claim = self.registry.claim(
                     evidence.best_profile_id or -1, evidence.track_id
@@ -502,6 +511,9 @@ class IdentityManager:
             )
             raise ValueError(f"Illegal identity transition {old} → {new_state}")
         rec.state = new_state
+        rec.registry_conflict_profile_id = (
+            rec.candidate_profile_id if reason == "registry_exclusive" else None
+        )
         logger.info(
             "identity_transition track=%s %s→%s reason=%s",
             rec.track_id,

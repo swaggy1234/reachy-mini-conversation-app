@@ -194,12 +194,19 @@ def test_two_consumers_share_one_poller_no_overlap(doa_http_server: tuple[str, t
         svc = get_shared_doa_service(url)
         assert svc.is_running
         assert svc._refs >= 2
-        # in_flight never stuck true after a poll settles
-        time.sleep(0.2)
-        assert svc.snapshot().in_flight is False
+        poller = svc._thread
+        completed = svc.snapshot().poll_success_count
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and svc.snapshot().poll_success_count < completed + 2:
+            time.sleep(0.02)
+        assert svc.snapshot().poll_success_count >= completed + 2
+        assert svc._thread is poller
     finally:
         a.stop()
         reader.close()
+    observation = svc.snapshot()
+    assert not observation.polling
+    assert not observation.in_flight
 
 
 def test_doa_only_never_verified_speaker() -> None:

@@ -20,6 +20,7 @@ def test_group_gaze_visits_five_faces_and_reverses_without_jumping(
 ) -> None:
     """Legacy presentation pauses at every face and reverses at the group edges."""
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", "0")
+    monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     visited = [attention.choose([1, 2, 3, 4, 5], tick * 3.1, responding=True, speaker=None) for tick in range(9)]
     assert visited == [1, 2, 3, 4, 5, 4, 3, 2, 1]

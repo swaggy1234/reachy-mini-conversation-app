@@ -74,10 +74,14 @@ def head_relative_unit_vector(angle_rad: float) -> NDArray[np.float64]:
 def world_yaw_from_doa(
     angle_rad: float,
     head_pose_4x4: NDArray[np.float64],
+    *,
+    reflect: bool = False,
+    yaw_offset_rad: float = 0.0,
 ) -> float:
-    """Rotate head-relative DoA into a world yaw (atan2) for gaze proposals."""
-    direction = head_pose_4x4[:3, :3] @ head_relative_unit_vector(angle_rad)
-    return float(math.atan2(float(direction[1]), float(direction[0])))
+    """Map the microphone convention into the measured head frame and rotate to world yaw."""
+    angle = math.pi - angle_rad if reflect else angle_rad
+    direction = head_pose_4x4[:3, :3] @ head_relative_unit_vector(angle)
+    return math.remainder(math.atan2(float(direction[1]), float(direction[0])) + yaw_offset_rad, math.tau)
 
 
 def proposed_gaze_payload(

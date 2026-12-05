@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from pathlib import Path
 from collections.abc import Callable, Awaitable
 
+import numpy as np
 from fastapi import FastAPI, Request, Response
 
 from reachy_mini import ReachyMini, ReachyMiniApp
@@ -124,6 +125,7 @@ def run(
     from reachy_mini_conversation_app.moves import MovementManager
     from reachy_mini_conversation_app.config import (
         HF_LOCAL_CONNECTION_MODE,
+        load_app_env,
         set_instance_path,
         get_hf_connection_selection,
         resolve_app_timeout_minutes,
@@ -141,11 +143,9 @@ def run(
 
     if instance_path is not None:
         try:
-            from dotenv import load_dotenv
-
             env_path = Path(instance_path) / ".env"
             if env_path.exists():
-                load_dotenv(dotenv_path=str(env_path), override=True)
+                load_app_env(env_path)
                 refresh_runtime_config_from_env()
                 logger.info("Loaded instance configuration from %s", env_path)
         except Exception as e:
@@ -165,6 +165,8 @@ def run(
     from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
     from reachy_mini_conversation_app.conversation_handler import ConversationHandler
 
+    os.environ.setdefault("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    os.environ.setdefault("REACHY_MINI_VISION_SOURCE", "sdk")
     if robot is None:
         try:
             robot_kwargs = {}
@@ -189,17 +191,33 @@ def run(
             logger.error("Please check your configuration and try again.")
             sys.exit(1)
 
-    robot.stop_head_tracking()
-    robot.disable_wobbling()
-    app_lifecycle.wake_up_if_sleeping(robot, logger)
-    # Wireless WebRTC video often stalls while motors stay in disabled control mode.
-    try:
-        robot.enable_motors()
-        logger.info("Motors enabled for live Reachy Mini camera / motion")
-    except Exception as exc:
-        logger.warning("Could not enable motors at startup: %s", exc)
-
-    movement_manager = MovementManager(current_robot=robot)
+    stationary = bool(getattr(args, "stationary", False))
+    no_startup_motion = bool(getattr(args, "no_startup_motion", False))
+    supervised_shadow = os.getenv("REACHY_MINI_SUPERVISED_SHADOW") == "1"
+    smoke_marker = None if stationary else os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER")
+    voice_arm_marker = getattr(args, "supervised_voice_arm_marker", None)
+    continuous_follow_voice = os.environ.get("REACHY_MINI_FOLLOW_VOICE_CONTINUOUS", "0").strip() == "1"
+    if voice_arm_marker:
+        if stationary or supervised_shadow or smoke_marker:
+            raise RuntimeError("Supervised Follow Voice cannot open an existing stationary, shadow or smoke-test lock")
+        os.environ["REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG"] = "5"
+    # Opt-in coordinated body and head orientation (head yaw limited relative to the body).
+    coordinated_body = os.getenv("REACHY_MINI_COORDINATED_BODY") == "1"
+    trial_step_deg = os.getenv("REACHY_MINI_SUPERVISED_TRIAL_STEP_DEG")
+    orient_test_deg = os.getenv("REACHY_MINI_SUPERVISED_ORIENT_DEG")
+    if orient_test_deg and not voice_arm_marker:
+        raise RuntimeError("REACHY_MINI_SUPERVISED_ORIENT_DEG requires the supervised ARM marker")
+    movement_manager = MovementManager(
+        current_robot=robot, supervised_shadow=supervised_shadow, stationary=stationary,
+        no_startup_motion=no_startup_motion,
+        supervised_head_test=bool(smoke_marker and not supervised_shadow),
+        supervised_voice_trial=bool(voice_arm_marker),
+        coordinated_body=coordinated_body,
+        trial_step_rad=math.radians(float(trial_step_deg)) if voice_arm_marker and trial_step_deg else None,
+        orient_test_rad=math.radians(float(orient_test_deg)) if orient_test_deg else None,
+        continuous_follow_voice=continuous_follow_voice and bool(voice_arm_marker),
+    )
+    movement_manager.prepare_for_start()
 
     deps = ToolDependencies(
         reachy_mini=robot,
@@ -259,6 +277,8 @@ def run(
 
     def go_to_sleep_and_stop_app() -> dict[str, Any]:
         """Put Reachy to sleep, then stop the current app."""
+        if voice_arm_marker:
+            return {"status": "sleep_unavailable_during_supervised_voice_trial"}
         if not go_to_sleep_lock.acquire(blocking=False):
             return {"status": "already_requested"}
 
@@ -271,14 +291,7 @@ def run(
             sleep_error: str | None = None
 
             try:
-                robot.disable_wobbling()
-            except Exception as e:
-                logger.debug("Error disabling wobbling before sleep: %s", e)
-
-            movement_manager.stop(reset_to_neutral=False)
-
-            try:
-                robot.goto_sleep()
+                movement_manager.sleep_robot()
             except Exception as e:
                 sleep_error = f"{type(e).__name__}: {e}"
                 logger.error("Failed to move Reachy Mini to sleep pose: %s", e)
@@ -329,8 +342,8 @@ def run(
 
     # Each async service → its own thread/loop
     # REACHY_MINI_HEAD_TRACKING=0 keeps camera/CV on but disables face-follow motors (camera A/B tests).
-    _head_tracking_env = os.environ.get("REACHY_MINI_HEAD_TRACKING", "1").strip().lower()
-    _enable_head_tracking = (not args.no_camera) and _head_tracking_env not in {
+    _head_tracking_env = os.environ.get("REACHY_MINI_HEAD_TRACKING", "0").strip().lower()
+    _enable_head_tracking = not (stationary or no_startup_motion or args.no_camera or smoke_marker or voice_arm_marker) and _head_tracking_env not in {
         "0",
         "false",
         "no",
@@ -355,24 +368,117 @@ def run(
             raise RuntimeError(f"look_at_image failed for bearing ({u},{v}): {exc}") from exc
         return math.atan2(float(pose[1, 0]), float(pose[0, 0]))
 
+    def captured_face_bearing(u: int, v: int, capture_pose: np.ndarray) -> float:
+        """Anchor the SDK camera ray to the measured pose at image capture."""
+        current = robot.get_current_head_pose()
+        projected = robot.look_at_image(u, v, perform_movement=False)
+        ray = capture_pose[:3, :3] @ current[:3, :3].T @ projected[:3, 0]
+        return math.atan2(float(ray[1]), float(ray[0]))
+
     people = PeopleGaze(
         robot,
         movement_manager,
         instance_path,
         sound_reader=SoundDirectionReader(robot) if not args.no_camera else None,
         face_bearing=face_bearing if not args.no_camera else None,
+        captured_face_bearing=captured_face_bearing if not args.no_camera else None,
         voice_enabled=getattr(args, "voice_identification", False),
     )
     deps.people = people
+    movement_manager.set_motion_feedback_source(people.measured_motor_feedback)
     people.parcs_host = deps.parcs_host
+    if not _enable_head_tracking:
+        people.set_operator_gaze_mode("off")
     people.start()
+    if voice_arm_marker:
+        def wait_for_voice_trial_arm() -> None:
+            marker = Path(voice_arm_marker)
+            logger.info("Supervised Follow Voice is locked until explicit local ARM")
+            while not (app_stop_event and app_stop_event.is_set()):
+                time.sleep(0.1)
+                try:
+                    confirmation = marker.read_text().strip()
+                    marker.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    logger.warning("Supervised Follow Voice arm unavailable: %s", exc)
+                    return
+                if confirmation != "verified_stop_containment_head_support_and_exclusive_control":
+                    logger.warning("Supervised Follow Voice arm rejected: missing physical safeguard confirmation")
+                    return
+                armed = people.set_operator_gaze_mode(
+                    "voice", offscreen=True, supervised_arm=True,
+                    microphone_ready=stream_manager.supervised_voice_microphone_ready,
+                )
+                if not armed["ok"]:
+                    logger.warning("Supervised Follow Voice arm rejected: %s", armed.get("error"))
+                    return
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm":
+                    time.sleep(0.02)
+                if continuous_follow_voice:
+                    # One ARM per session; MovementManager re-arms after timeouts and lost faces. A motion
+                    # fault waits for the operator: writing the same marker again requests clearance, which
+                    # succeeds only after verified recovery (fresh feedback, motors on, robot stationary).
+                    logger.info("Continuous Follow Voice armed; write the marker again to clear a motion fault")
+                    while not (app_stop_event and app_stop_event.is_set()):
+                        time.sleep(0.2)
+                        try:
+                            confirmation = marker.read_text().strip()
+                            marker.unlink()
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            continue
+                        if confirmation != "verified_stop_containment_head_support_and_exclusive_control":
+                            logger.warning("Motion fault clearance rejected: missing physical safeguard confirmation")
+                            continue
+                        result = "verifying_stationary"
+                        for _ in range(20):
+                            result = movement_manager.clear_motion_fault()
+                            if result not in {"verifying_stationary"}:
+                                break
+                            time.sleep(0.4)
+                        logger.info("Operator motion fault clearance: %s", result)
+                    return
+                # A successful handoff continues as face tracking until the caller leaves the view.
+                while movement_manager.get_status()["voice_trial_result"] in {
+                    "armed", "seeking", "face_handoff", "face_tracking",
+                }:
+                    time.sleep(0.1)
+                people.set_operator_gaze_mode("off")
+                return
+
+        threading.Thread(target=wait_for_voice_trial_arm, daemon=True, name="supervised-voice-arm").start()
+    if smoke_marker and not supervised_shadow:
+
+        def wait_for_supervised_smoke() -> None:
+            marker = Path(smoke_marker)
+            for _ in range(1200):
+                time.sleep(0.25)
+                try:
+                    marker.unlink()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    logger.warning("Head smoke test marker unavailable: %s", exc)
+                    return
+                status = people.operator_gaze_status()
+                if not status["camera_fresh"] or status["sdk_head_yaw_rad"] is None:
+                    logger.warning("Head smoke test rejected: SDK camera or measured head feedback is stale")
+                    return
+                movement_manager.request_head_smoke_test(people.measured_head_feedback, people.sdk_camera_fresh)
+                return
+
+        threading.Thread(target=wait_for_supervised_smoke, daemon=True).start()
     # Re-assert after tracker start in case a tool/startup race cleared it.
     if _enable_head_tracking:
         movement_manager.set_head_tracking(True)
     logger.info("Multi-person tracking is on; gaze follows attributed speech and the selected audience.")
 
     timeout_minutes = resolve_app_timeout_minutes()
-    if timeout_minutes is not None:
+    if timeout_minutes is not None and not stationary and not voice_arm_marker:
         _start_inactivity_timeout_thread(timeout_minutes, stream_manager, logger, app_stop_event, run_go_to_sleep_tool)
 
     def poll_stop_event() -> None:
@@ -411,14 +517,10 @@ def run(
         # the daemon returns it to neutral once the process exits.
         people.stop()
         movement_manager.stop(reset_to_neutral=False)
-        try:
-            robot.disable_wobbling()
-        except Exception as e:
-            logger.debug(f"Error disabling wobbling during shutdown: {e}")
 
         # Ensure media is explicitly closed before disconnecting
         try:
-            robot.media.close()
+            people.close_sdk_media()
         except Exception as e:
             logger.debug(f"Error closing media during shutdown: {e}")
 

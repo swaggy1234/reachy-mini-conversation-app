@@ -11,7 +11,7 @@ class AddressPeople(Tool):
 
     name = "address_people"
     description = (
-        "Choose who to look at while speaking: 'group' for a slow sweep across all visible faces, "
+        "Choose who to look at while speaking: 'group' to address everyone, "
         "'speaker' for the current speaker, or a recognized visible person's exact name. "
         "Use group when explaining or presenting to everyone. A new human speech turn interrupts group gaze."
     )

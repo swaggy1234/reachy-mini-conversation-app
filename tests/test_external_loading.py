@@ -60,7 +60,8 @@ def test_packaged_default_tools_load_with_external_profiles_root(
     core_tools_mod = _reload_core_tools()
 
     assert not (external_profiles_root / "default").exists()
-    assert "sweep_look" in core_tools_mod.ALL_TOOLS
+    assert "head_tracking" in core_tools_mod.ALL_TOOLS
+    assert {"sweep_look", "dance", "play_emotion", "move_head"}.isdisjoint(core_tools_mod.ALL_TOOLS)
 
 
 def test_missing_profile_raises_runtime_error_instead_of_exiting(
@@ -151,12 +152,14 @@ def test_external_tools_fail_on_duplicate_tool_names(tmp_path: Path, monkeypatch
         _reload_core_tools()
 
 
-def test_builtin_profile_can_load_shared_sweep_tool(
+def test_custom_profile_can_load_shared_sweep_tool(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A built-in profile can enable the shared sweep tool from its profile document."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    """A custom profile can explicitly enable the shared sweep tool."""
+    write_profile("show", tmp_path / "show", "Presentation profile.", ["sweep_look"])
+    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "show")
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -175,7 +178,7 @@ def test_tool_registry_reloads_when_profile_changes(monkeypatch: pytest.MonkeyPa
     core_tools_mod = _reload_core_tools()
 
     initial_tool_names = {spec["name"] for spec in core_tools_mod.get_tool_specs()}
-    assert "sweep_look" in initial_tool_names
+    assert "move_head" not in initial_tool_names
     assert "camera" in initial_tool_names
 
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "mars_rover")
@@ -200,7 +203,7 @@ def test_forced_tool_registry_reload_does_not_duplicate_shared_tool(
     core_tools_mod = _reload_core_tools()
     core_tools_mod.initialize_tools(force=True)
 
-    assert "sweep_look" in core_tools_mod.ALL_TOOLS
+    assert "camera" in core_tools_mod.ALL_TOOLS
 
 
 def test_tool_registry_reads_wait_for_forced_reload(

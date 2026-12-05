@@ -49,12 +49,13 @@ This launcher replaces the development-only commands and temporary environment p
 - [Overview](#overview)
 - [Architecture](#architecture)
 - [Installation](#installation)
-- [Configuration](#configuration)
+- [Configuration and movement tuning](#configuration)
 - [Local guest recognition](#local-guest-recognition)
 - [Running the app](#running-the-app)
 - [LLM tools](#llm-tools-exposed-to-the-assistant)
 - [Creating and adding tools](#creating-and-adding-tools)
 - [Advanced features](#advanced-features)
+- [Research and legacy paths](#research-and-legacy-paths)
 - [Contributing](#contributing)
 - [License](#license)
 
@@ -63,16 +64,142 @@ This launcher replaces the development-only commands and temporary environment p
 - Low-latency audio conversation through the Hugging Face realtime backend, using the built-in server or a local endpoint.
 - Local face tracking and opt-in returning-guest recognition, with voice matching on the robot.
 - Vision is handled by the realtime backend when the `camera` tool is used.
-- Layered motion system queues primary moves (dances, emotions, goto poses, breathing) while blending speech-reactive wobble.
+- MovementManager queues primary moves such as dances, emotions, pose changes and idle breathing when the active profile and movement mode allow them.
 - Async tools integrate motion, camera capture, and MCP Tool Spaces. The optional web UI (`--ui`) manages conversations, personalities, tools, and settings.
 
 ## Architecture
 
-The app connects the user, AI services, and robot hardware:
+The production launcher starts one SDK WebRTC session and leaves gaze Off.
+Reachy still performs its normal startup settling. Face Insight displays the
+SDK frames over MJPEG. Use the browser WebRTC mode only when you explicitly
+want to run the legacy video path.
 
-<p align="center">
-  <img src="docs/assets/conversation_app_arch.svg" alt="Architecture Diagram" width="600"/>
-</p>
+```mermaid
+flowchart LR
+    SDK["Reachy Mini SDK"]
+    Audio["SDK PCM, server VAD and ReSpeaker DoA"]
+    Vision["SDK camera, latest frame and face detection"]
+    Feedback["Measured head pose and feedback epoch"]
+    Attention["SocialAttentionPolicy and WakeBehavior"]
+    PARCS["PARCS conversation and addressee"]
+    Move["MovementManager and final safety gates"]
+    Preview["Face Insight snapshots and operator controls"]
+
+    SDK --> Audio
+    SDK --> Vision
+    SDK --> Feedback
+    Audio --> Attention
+    Vision --> Attention
+    Feedback --> Attention
+    PARCS --> Attention
+    Attention -->|Timestamped gaze target| Move
+    Feedback -->|Measured pose| Move
+    Move -->|SDK commands| SDK
+    Vision --> Preview
+    Attention --> Preview
+    Move --> Preview
+    Preview -->|Mode selection and STOP MOTION| Move
+```
+
+- **Audio.** `console.py` submits PCM from the SDK. `huggingface_realtime.py` aligns
+  server VAD intervals with the sent PCM and evaluates the original transcript
+  before PARCS routing. The shared DoA poller timestamps ReSpeaker observations
+  on the app's monotonic clock.
+- **Vision and UI.** `camera_pipeline.py` holds the latest frame and preserves its
+  capture timestamp through face detection. `people.py` associates tracks and
+  joins audio and faces. `face_preview.py` serves Face Insight and publishes
+  overlays on a separate thread from camera acquisition. Identity inference
+  remains on its own executor.
+- **Behavior.** `SocialAttentionPolicy` selects social attention. `WakeBehavior`
+  owns the lifetime of a confirmed off-camera wake and the transition to face
+  acquisition. PARCS owns conversation and the addressee. A side-only turn
+  carries a direction, without assigning a caller identity.
+- **Robot feedback.** `robot_feedback.py` reads the existing SDK control stream,
+  independently of face inference. It holds immutable measured head samples
+  and invalidates current feedback across a sample gap. Historical samples
+  locate speech in the robot's frame. A fresh sample is required at actuation.
+- **Motion.** `moves.py` owns startup, runtime, and sleep commands. It joins the
+  worker before delegating a sleep trajectory to the SDK. While the worker runs,
+  it arbitrates gestures, idle holds and gaze through the same motor writer.
+  It rechecks the movement owner, current motor gate, observation age, and
+  measured feedback for an off-camera turn before issuing a gaze command.
+  Continuous trajectories use the SDK's `set_target`. Startup and sleep use
+  SDK motion primitives while the worker is stopped.
+  [Reachy Mini 1.11 SDK reference](https://huggingface.co/docs/reachy_mini/v1.11.0/en/SDK/python-sdk)
+- **Configuration.** `start_app.py` owns the SDK and legacy media presets.
+  `--keep-env` retains explicitly supplied media options for diagnostics.
+  The parent `start.sh` forwards arguments to this launcher. Settings exposed
+  in Face Insight still enter through the movement owner.
+
+### Follow Voice states
+
+- **OFF** cancels the autonomous aim. **IDLE** waits for a new wake.
+- **ORIENTING** starts when a supported wake is eligible and lasts while its
+  bounded target is pending or in flight. Face Insight shows measured completion
+  once fresh yaw remains within 2° for at least 200 ms.
+- During a short gap on the same media peer, an unsubmitted wake can wait for
+  a fresh SDK frame within the existing camera gap and speech-evidence windows.
+  Measured feedback must remain current in the same epoch. A shared-media
+  rebuild invalidates the pending wake. A previously submitted turn is never
+  replayed when video returns.
+- **SEARCHING** looks for a fresh face consistent with the observed caller
+  direction. It holds the existing turn within its deadline. A new turn
+  requires a new eligible wake.
+- **TRACKING** reports a fresh face aim submitted by the active worker.
+- **FAULT** reports a rejected physical path. Mode Off, a new speech turn,
+  reconnects, expired observations, gesture ownership, SDK loss and STOP
+  MOTION can cancel or prevent gaze. Stale camera frames do not update faces.
+
+### Run and inspect
+
+From the parent checkout use `./start.sh`. From this checkout use
+`.venv/bin/python start_app.py --host 192.168.1.141`. Both use SDK media by
+default. Face Insight runs on [port 8765](http://127.0.0.1:8765/).
+`--legacy-h264` selects browser video without SDK conversation audio.
+Only start with `--head-tracking` after clearing and approving physical
+movement.
+
+Check **Active**, **Behavior**, **worker rejection**, and the measured head yaw
+in Face Insight. A target submission shows only that MovementManager wrote a
+command. To validate tracking, compare the SDK command with the daemon's target
+pose and joints and their measured values. An independent bounded test requires
+physical approval. Software tests can run with
+`.venv/bin/python -m pytest -q tests`.
+
+For camera stalls, compare RTP, H.264 parser and decoder buffers, appsink
+delivery and SDK frame IDs on the existing peer. A December 4 stall delivered
+521 RTP buffers to the depayloader and 33 H.264 buffers to the decoder
+while its output and the appsink count stayed flat. Decoder input PTS advanced
+by 1.15 seconds. The parser reported two discontinuities and no new IDR, SPS
+or PPS in that interval. Output briefly resumed before the next IDR. The
+cause of the decoder stall remains unverified.
+
+Two archived stalls led to signaling timeouts during the SDK rebuild. The
+closed camera handle was cleared and the acquisition loop stopped retrying.
+Recovery now retries serially at the existing three-second retry cadence,
+counted after the last attempt ends. A close failure retains the old handles
+and prevents a second peer from opening. No decoder, encoder, jitter-buffer
+or keyframe settings changed.
+
+A separate 5° head test at 2:45 p.m. ET on December 4 used the independent
+movement path. The starting yaw was +0.433°. The daemon accepted −4.526°.
+The measured yaw was −1.259° at the stop decision and settled at −1.355° in
+readback, for 1.79° of travel and 3.17° of residual undertracking. SDK camera
+frames continued arriving. Servo IDs 12, 14 and 16 differed from their goals
+by 18, 20 and 22 encoder counts. That trace shows a positioning error
+after target acceptance. It leaves the actuator-side cause open.
+
+Before another motion trial, confirm the recorded input-voltage flag with
+Pollen. Its controller 1.6.0 caps average applied motor voltage by limiting
+PWM duty. The recorded hold used about 3% duty, far below that cap.
+[Pollen motor voltage change](https://github.com/pollen-robotics/reachy-mini-motor-controller/pull/50)
+
+For the next separately approved movement verification, capture the SDK send,
+daemon target, measured pose and all six servo goal, trajectory and encoder
+values on one timeline. Compare a stationary face target to a bounded
+head-only target from the same starting pose. Face tracking can correct
+image error through repeated visual observations. Require measured encoder
+tracking, settling and divergence checks to pass before arming off-camera turns.
 
 ## Installation
 
@@ -124,9 +251,9 @@ pip install -e .[dev]                   # Development tools
 
 ## Configuration
 
-The default setup uses the Hugging Face backend and does not require an API key.
+`./start.sh` delegates to `start_app.py` for the Face Insight presets. `python run.py` is the generic checkout entry point and provisions the managed environment. The standard Face Insight preset enables SDK media, face identity, PARCS Host, speech-direction evidence and shadow proposals. It starts with autonomous gaze Off. Startup can still perform the SDK's normal wake or upright settling motion. The movement worker holds when the initial settle period ends.
 
-Copy `.env.example` to `.env` when you want to point Hugging Face at your own local endpoint.
+The dashboard selects physical gaze after startup. Explicit process values for launch-critical media and movement settings take priority over root and instance `.env` values. Saved backend and profile settings still load as usual. To vary the preset itself, use `start_app.py --keep-env` with a deliberate environment. The wireless launcher derives the preview and frame source from the selected media owner. `.env.example` provides example settings.
 
 | Variable | Description |
 |----------|-------------|
@@ -135,6 +262,38 @@ Copy `.env.example` to `.env` when you want to point Hugging Face at your own lo
 | `HF_REALTIME_WS_URL` | Direct websocket endpoint for your own Hugging Face backend. Accepts either a base URL like `ws://127.0.0.1:8765/v1` or the full websocket URL `ws://127.0.0.1:8765/v1/realtime`. Used when `HF_REALTIME_CONNECTION_MODE=local`. |
 | `HF_TOKEN` | Optional token for Hugging Face access. Local endpoints receive only this explicitly configured token. |
 | `REACHY_MINI_APP_TIMEOUT_MINUTES` | Minutes of inactivity before Reachy goes to sleep and the app stops. Defaults to `1440` (one day); set to `0` to disable. |
+
+### Media and startup settings
+
+- `REACHY_MINI_HOST` or `--host` chooses the wireless robot. The standard launcher defaults to `192.168.1.141`. The wireless launcher copies the selected host to `REACHY_MINI_CAMERA_HOST` for DoA and preview signaling. The generic SDK entry point also supports auto-detection.
+- The SDK preset uses `REACHY_MINI_BROWSER_ONLY_VIDEO=0`, `REACHY_MINI_VISION_SOURCE=sdk`, `REACHY_MINI_PREVIEW_MODE=mjpeg`, and `REACHY_MINI_ROBOT_AUDIO=off`. Here `off` disables the browser PCM bridge and SDK audio remains active. Face Insight uses port 8765 and the settings UI uses port 7860.
+- `--legacy-h264` selects `REACHY_MINI_BROWSER_ONLY_VIDEO=1`, browser frame ingestion, and the H.264 preview. The browser owns the media peer, with SDK media disabled. This preset keeps the optional host and speech features under caller configuration. The experimental `REACHY_MINI_ROBOT_AUDIO=browser` PCM ingress is available for deliberate legacy launches. SDK playback requires SDK media.
+- `--head-tracking` sets `REACHY_MINI_HEAD_TRACKING=1` for ordinary face following at startup. The default is `0`. `REACHY_MINI_SUPERVISED_SHADOW=1` locks out physical gaze and queued gestures. The default is unset. `REACHY_MINI_SUPERVISED_SMOKE_MARKER` starts a separate, one-test diagnostic with physical gaze and gestures locked out. It skips wake, settling, and torque changes at startup and requires existing holding torque. The marker authorizes a 5° head-only step with measured-pose, camera, and tracking checks at each submission. An abort cancels the trajectory and retains the last successfully submitted target. The 2° settled-result check uses SDK feedback and still requires comparison with the daemon-accepted target and servo readbacks. Keep the marker unset outside authorized hardware checks.
+- `start_app.py --stationary` skips startup, shutdown, and worker motion writes while keeping SDK media, measured feedback, and operator-selected Shadow available. A stationary launch cannot run the supervised 5° test. The separate test refuses to start on a daemon that does not advertise the robot-side target lease.
+- `REACHY_MINI_SOFTWARE_H264=1` is an opt-in macOS decoder A/B option on the parent SDK launcher. `REACHY_MINI_TRACE_VIDEO=1` enables the receiver boundary trace, including late RTP packets at the video jitter buffer and frame duplication downstream of the decoder where GStreamer exposes those counters. Both options default Off and preserve the existing connection count and recovery guards.
+
+### Face detection and identity settings
+
+- `REACHY_MINI_FACE_DETECTOR=yolo` and `REACHY_MINI_FACE_BACKEND=insightface` are the preset and generic defaults. The YOLO cache lives under `cache/reachy-instance/models/faces/`. `REACHY_MINI_YOLO_FACE_MODEL` overrides the weights path. `REACHY_MINI_YOLO_FACE_CONFIDENCE` and `REACHY_MINI_YOLO_FACE_IOU` both default to `0.55`. DeepFace is an optional rollback dependency for ArcFace encoding or detectors such as `deepface_ssd` (`ssd` remains an alias).
+- `REACHY_MINI_FACE_IDENTITY=1` enables name matching and enrollment. Setting it to `0` keeps anonymous tracking and the saved profiles. `REACHY_MINI_FACE_AUTO_CONFIRM` defaults to `1` in the Face Insight preset and `0` in the generic entry point. It applies to strong voted matches. `REACHY_MINI_FACE_REINFORCE=0` is the default for the separate template-learning path.
+- `REACHY_MINI_FACE_SIMILARITY=0.55` is the candidate cosine floor, `REACHY_MINI_FACE_STRONG=0.70` the strong floor, `REACHY_MINI_FACE_MARGIN=0.08` the runner-up margin, `REACHY_MINI_FACE_MATCH_VOTES=3` the required observations, and `REACHY_MINI_FACE_KEEP_FLOOR=0.40` the continuity floor. Each model uses its own stored vectors. The optional `run.py --voice` extra enables local SpeechBrain voice matching and voice enrollment for attributable turns. It is separate from realtime speech, VAD, and wake localization.
+- Named profiles, model-tagged templates, facts, and speech notes live in the local instance database. `run.py --restore-memory` explicitly imports the bundled snapshot into a new instance. See [Local guest recognition](#local-guest-recognition) for enrollment and deletion.
+
+### Attention, visitor host, and diagnostics settings
+
+- `REACHY_MINI_SOCIAL_ATTENTION=1` uses ordinary conversational gaze rules. `REACHY_MINI_GROUP_SWEEP=0` holds a group reply's target by default. The optional legacy sweep and `REACHY_MINI_MULTIPARTY_ATTENTION=1` comparison policy apply in the ordinary visual path.
+- `REACHY_MINI_SOCIAL_ATTENTION_SHADOW`, `REACHY_MINI_SPEECH_DIRECTION`, and `REACHY_MINI_VOICE_ATTENTION` default to `1` in the Face Insight preset, `0` in generic launches. `REACHY_MINI_SPEECH_DIRECTION_REFLECT` defaults to `0`. Enable reflection on this unit only for the verified direction convention. `REACHY_MINI_DOA_POLL_HZ=4`, `REACHY_MINI_DOA_HTTP_TIMEOUT_S=0.8`, and `REACHY_MINI_DOA_STALE_AFTER_S=1.5` tune the shared read-only poller.
+- `REACHY_MINI_SOCIAL_ATTENTION_MOTORS`, `REACHY_MINI_SPEECH_DIRECTION_MOTORS`, and `REACHY_MINI_PARCS_SOCIAL_GAZE_MOTORS` default to `0`. They remain legacy opt-ins for launches that use those paths. In the standard preset, the dashboard's selected mode owns physical gaze. `REACHY_MINI_SOCIAL_GLANCES` defaults to `1` in the preset and `0` in generic launches. `REACHY_MINI_SOCIAL_BACKCHANNELS=0` controls shadow nod proposals. Physical glances still require the Social Group Gaze owner and the applicable lease and playback guards.
+- `REACHY_MINI_VOICE_ORIENT_MOTORS=0` closes off-camera movement by default. Enabling that launch gate also requires an explicit dashboard opt-in under **Follow Faces**, **Turn Toward Voice**, or **Social Group Gaze**. An authorized legacy adapter-disabled research launch can use the older one-shot path. `REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG` is unset for the regular yaw range, with an optional smaller supervised cap. `REACHY_MINI_VOICE_ORIENT_HOLD_S` defaults to `4` seconds, or `2` with a trial cap, and the implementation bounds it to `0.5–4` seconds.
+- `REACHY_MINI_PARCS_HOST` defaults to `1` in the preset and `0` in generic launches. `REACHY_MINI_PARCS_PROACTIVE_GREETING=1` allows stable-face invitations in host mode. `REACHY_MINI_PARCS_GREETING_STABLE_SECONDS=1.5` and `REACHY_MINI_PARCS_GREETING_COOLDOWN_SECONDS=45` set the invitation timing. A tour requires operator start or an attributable visitor response.
+- `REACHY_MINI_ATTENTION_DRYRUN_DIR` defaults to `/tmp/reachy_attention_dryrun`. `REACHY_MINI_AV_LEARNING=1` enables the optional local calibration exercise, separate for raw and reflected bearings. `REACHY_MINI_PCM_DIAGNOSTIC_DIR` enables the opt-in consented PCM diagnostic when set. Keep both unset for normal use. `REACHY_MINI_DASHBOARD_TOKEN` is optional and generated at startup when absent.
+- `REACHY_MINI_CUSTOM_PROFILE`, `REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY`, `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`, and `AUTOLOAD_EXTERNAL_TOOLS` control profile selection and tool discovery. The bundled default profile applies when no choice is saved. External tool autoload is Off by default. The settings UI can save a profile and a voice for the instance.
+
+### Movement tuning and safeguards
+
+`head_control.py` owns `TrackingSettings`. Defaults are `kp=1.8`, `ki=0`, a 0.16-second filter constant, a 0.02-radian dead zone and a 0.1-radian integral limit. Each head tracking axis uses up to 0.55 rad/s and 1.1 rad/s². Yaw and pitch limits are ±0.85 and ±0.55 radians. The aim age limit is 0.6 seconds. Initial tracking settle is 0.35 seconds. The opt-in legacy base search uses ±0.18-radian offsets and a six-second budget.
+
+`MovementManager` owns base assistance. It starts when neck yaw reaches 20° and releases within 8°, with limits of 0.3 rad/s and 0.6 rad/s². It preserves world-relative aim while the base moves. An off-camera turn uses head-only limits. The final write checks ownership, gesture priority, observation freshness, and daemon motor state. Voice turns also require current measured yaw. STOP MOTION cancels the active aim and queued moves. The separate SDK joint and actuator limits continue to apply.
 
 ### Hugging Face Connection Modes
 
@@ -177,10 +336,6 @@ HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime
 
 In the web UI's Settings view, the Connection section lets you choose either the built-in server or a local `host:port` target. The UI writes `HF_REALTIME_CONNECTION_MODE` for you, and the local path writes `HF_REALTIME_WS_URL` with a default of `localhost:8765`.
 
-Startup smoothly returns an already-awake head to an upright neutral pose before searching or tracking. The default profile keeps replies in English unless a language change is explicitly requested.
-
-During face tracking, the base gently follows when head yaw relative to the base exceeds 20°, stopping assistance within 8°. The head keeps its world-relative aim while the base moves. Assistance uses the existing speed and acceleration limits and decelerates when face observations expire. These thresholds are comfort tuning values, not hardware limits.
-
 ## Multi-person conversations
 
 Run `python run.py --voice --host reachy-mini.local` (or the robot's IP) to enable local voice identification alongside face recognition. The voice extra uses matched Torch/Torchaudio versions and downloads a SpeechBrain speaker model on first use. Normal speech conversation without local speaker recognition still works without `--voice`.
@@ -190,9 +345,9 @@ Run `python run.py --voice --host reachy-mini.local` (or the robot's IP) to enab
 - With `--voice`, an unambiguous self-introduction also links that turn's voice embedding to the face. Each person should face Reachy, speak alone for at least two seconds, and introduce themselves before group testing. If initial group attribution fails, introduce each person alone. Voice matching requires a threshold and a margin over other profiles. Face memory alone does not supply a voice template.
 - Speech-turn IDs bind asynchronous memory tools to their original speaker. Delayed voice results cannot label a later turn. Unattributed statements are not silently assigned to the largest face, to the last speaker, or to a name mentioned in a question.
 - The conversation receives a labeled roster of recognized visible people and their separate saved facts/recent speech. After Ruby has been identified and shared that she attends Northeastern, another participant can ask where Ruby studies. “The other person” is only unambiguous in a two-person scene.
-- The `address_people` tool chooses `speaker`, an exact recognized name, or `group`. Group mode visits visible faces in image order, waits three seconds at each, and reverses at the edges. Incoming speech interrupts group mode. All targets still pass through the existing acceleration/speed-limited head and base controller.
+- The `address_people` tool chooses `speaker`, an exact recognized name, or `group`. Ordinary visual gaze holds a group addressee by default. The optional `REACHY_MINI_GROUP_SWEEP=1` presentation policy visits visible faces in image order. Incoming speech interrupts the sweep. During a PARCS tour, the host supplies the addressee to Social Group Gaze. MovementManager applies the head and base limits in every mode.
 
-This is best-effort speaker association, not full overlapping-speech diarization. Direction can be unreliable with echoes or closely spaced people; short utterances may not provide enough voice audio. A check for different voices at the beginning/end of long turns rejects some speaker changes, but does not reliably detect simultaneous speech. Ask people to speak one at a time. Gaze targets are limited to currently visible faces, not a persistent map of people outside the camera view. Multi-person physical accuracy must be measured on the robot; passing software tests does not establish recognition accuracy.
+This is best-effort speaker association, not full overlapping-speech diarization. Direction can be unreliable with echoes or closely spaced people; short utterances may not provide enough voice audio. A check for different voices at the beginning/end of long turns rejects some speaker changes, but does not reliably detect simultaneous speech. Ask people to speak one at a time. Named gaze targets require a currently visible recognized face. An off-camera wake can supply a temporary direction without assigning an identity. Multi-person physical accuracy must be measured on the robot; passing software tests does not establish recognition accuracy.
 
 Face/voice templates and facts are personal data. New runtime profiles stay in the local instance database unless deliberately exported. The already committed database snapshot does not automatically receive new participants' information.
 
@@ -200,13 +355,13 @@ Face/voice templates and facts are personal data. New runtime profiles stay in t
 
 A single visible person can say **"My name is Sraghvi"**, **"oh my name is Sraghvi"**, or **"I am Sraghvi"** to name and enroll their face. Until then the preview shows `Unknown`. Introductions require an attributable speaker: one unambiguous visible person, or a consistently sound-selected face in the group. They are rejected when the selected person changes during the speech turn. After a brief tracking gap, enrollment compares face embeddings from the start and end of speech before accepting the name. Failed or pending saves are included in conversation context; a spoken greeting alone does not confirm persistence. Duplicate names with a different face are rejected instead of merging two people's history.
 
-Face identity uses [DeepFace](https://github.com/serengil/deepface) ArcFace embeddings. Detection defaults to [Lindevs YOLOv8n-Face](https://github.com/lindevs/yolov8-face) ONNX through OpenCV DNN (`REACHY_MINI_FACE_DETECTOR=yolo`). Weights live under gitignored `cache/reachy-instance/models/faces/` (override with `REACHY_MINI_YOLO_FACE_MODEL`). DeepFace `ssd` remains available as rollback via `deepface_ssd` (or legacy `ssd`). `opencv` and `yunet` are refused. On the YOLO path, frames are padded to a square, run at 640×640, then boxes are NMS'd and mapped back to camera pixels. ArcFace embeddings of an already cropped face still use `detector_backend="skip"`. Models load once. Recognition runs on a worker about every 0.4 seconds and does not command the head; the gaze thread only publishes aims to the existing movement loop. Returning faces need two agreeing matches. ArcFace matching defaults to cosine similarity 0.45 on L2-normalized vectors (stricter than DeepFace's published 0.32), plus a margin over the next candidate. Override with `REACHY_MINI_FACE_SIMILARITY`. Cosine 0.9 is not a "90% match" and will almost never accept a live webcam face. These are conservative starting settings, not a guarantee of recognition accuracy. Older OpenCV SFace vectors stay in the database and are never compared with ArcFace; that person needs to introduce themselves again.
+Face detection uses Lindevs YOLOv8n-Face through OpenCV DNN. The model takes a padded 640×640 input, suppresses overlapping boxes and maps detections back to camera pixels. InsightFace `buffalo_l` supplies the default embeddings. Its encoder uses CPU on macOS and redetects and aligns the face within its crop. DeepFace ArcFace and DeepFace detectors remain optional rollback paths. Recognition runs on its own worker with a 0.4-second minimum recognition interval. Templates remain separated by model tag, including older SFace or DeepFace templates. Use the corresponding backend or enroll a new template when changing model families. Distant faces can appear in the preview while their boxes fall below the 0.8% frame-area threshold for movement aims. Recognition range still needs measurement at the intended distances, lighting and head angles. [Face detection and identity settings](#face-detection-and-identity-settings)
 
 When a speech turn is attributed to an identified person, their completed speech is stored as dated notes (up to 200 per person). The `remember` tool also saves up to 60 concise facts or plans. Each recognized visible participant's labeled facts and latest eight speech notes can enter the group conversation context. Memory writes remain scoped to the attributed speaker. An unrecognized face cannot retrieve a profile from a spoken name alone; group context only includes face-recognized visible attendees. Times such as "an errand at 12:00" are notes, **not scheduled alarms**; date and AM/PM still need clarification. `forget` removes matching facts/notes, and `forget_guest` deletes the person's face, optional voice, and all associated memory.
 
 Local voice matching uses [SpeechBrain ECAPA-TDNN](https://huggingface.co/speechbrain/spkrec-ecapa-voxceleb) on CPU. With `--voice`, a clear attributable self-introduction links the voice automatically. The legacy explicit phrase **"I consent to save my face and voice as <name>."** remains available through `remember_guest` with one face in view. Without voice identification enabled or existing voice profiles, ordinary face-only introductions do not load the voice model.
 
-Vectors and personal memory are stored in the local `guest_profiles.sqlite3` with owner-only file permissions. New face enrollments store ArcFace vectors tagged with the model name, not image crops. Existing legacy LBPH samples, SFace vectors, and voice profiles are preserved. Legacy faces need a fresh introduction to acquire ArcFace vectors. Raw audio and enrollment crops remain temporary in memory. The identity pipeline does not upload face images or vectors; current-person names and notes are included in the configured conversation backend's context. Existing conversation audio and explicitly requested camera-tool images still use that backend. Recognition is personalization, not authentication.
+Vectors and personal memory are stored in the local `guest_profiles.sqlite3` with owner-only file permissions. New face enrollments store model-tagged vectors. Existing legacy LBPH samples, SFace vectors and voice profiles remain on disk. A profile may need a new enrollment for the active model. Raw audio and enrollment crops remain temporary in memory. The identity pipeline does not upload face images or vectors; current-person names and notes are included in the configured conversation backend's context. Existing conversation audio and explicitly requested camera-tool images still use that backend. Recognition is personalization, not authentication.
 
 ## Running the app
 
@@ -242,16 +397,7 @@ reachy-mini-conversation-app --ui
 
 ## LLM tools exposed to the assistant
 
-The default profile exposes these tools. Use Tools → Tool access to customize any profile.
-Every bundled profile enables `head_tracking` by default; users can still disable it per personality.
-
-On startup, the movement worker begins at the measured robot pose, settles for 0.8 seconds, and performs one slow base sweep left, right, and back. The head keeps its roll, pitch, height, and orientation relative to the base during the sweep. If nobody appears, it stops and holds. Saying **"Hi Reachy"**, **"Hey Reachy"**, or **"Hello Reachy"** requests another sweep through the existing completed-transcription path; this is not an offline wake-word detector. A face entering the camera view can also resume tracking without a new greeting.
-
-The app disables daemon tracking, automatic body-yaw selection, and audio wobbling while it owns movement. Idle breathing is suppressed during tracking/search/hold. The camera worker targets 20 detections per second; the movement owner runs at 60 Hz. These rates intentionally differ. Face observations carry receipt times and the head pose before detection, so projection can compensate for movement during inference. The SDK does not expose the camera exposure timestamp here, so camera/network latency still requires on-robot measurement. Old observations cause smooth deceleration rather than repeated correction from stale pixels. Face recognition runs separately at at most 2.5 Hz and never queues a backlog of frames.
-
-Tracking acquires the largest face and retains its id through brief gaps. It filters angular error and limits angular velocity and acceleration, including braking near angle limits. Dances and explicit moves take priority, with a 0.5-second transition into the gesture; tracking resumes from its last commanded pose and requires a new observation. Speaking alone does not interrupt tracking.
-
-`TrackingSettings` in `head_control.py`, optionally passed to `MovementManager`, contains the tuning values. Defaults: `kp=2.0`, `ki=0.0`, `filter_tau=0.12` seconds, `max_speed=0.6` rad/s, `max_acceleration=1.2` rad/s² per head axis, and a 0.3-second observation timeout. Targets are bounded to ±0.9 radians yaw and ±0.45 radians pitch. Search uses ±0.45-radian base offsets, a maximum base speed of 0.3 rad/s, and 0.6 rad/s² acceleration. The scan ends within the 18-second search budget plus deceleration. Integral action includes anti-windup but is disabled initially. Debug logging reports observation age and commanded angular velocities. Physical smoothness, camera latency, and face-match thresholds still require testing on your robot; explicit gestures are not constrained by these tracking limits.
+Bundled profiles define their own tool sets. The following tools are available through the tool registry. Use **Tool access** to customize a profile. The bundled default omits dance, emotion, explicit head-motion and sweep tools. PARCS Host separately restricts direct motion tools during a tour. Face Insight operator modes take priority over `head_tracking` tool requests. To keep the profile in control of the ordinary face-follow toggle, use the optional `--head-tracking` launch and leave the dashboard mode unselected.
 
 | Tool | Action | Dependencies |
 |------|--------|--------------|
@@ -264,7 +410,7 @@ Tracking acquires the largest face and retains its id through brief gaps. It fil
 | `move_head` | Queue a head pose change (left/right/up/down/front). | Core install only. |
 | `head_tracking` | Follow the user's face with the head, or stop following. | App people detector, calibrated camera, and SDK daemon tracking-disable support. |
 | `go_to_sleep` | Run Reachy's sleep movement and stop the current app after an explicit user request. | Core install only. |
-| `sweep_look` | Sweep Reachy's head left, right, and back to center. | Shared tool, enabled by default in the default profile. |
+| `sweep_look` | Sweep Reachy's head left, right, and back to center. | Shared tool available to profiles that enable it. |
 | `remember` | Save a useful fact or plan for the identified person. | One identified face; stored in local person memory. |
 | `forget` | Remove a saved memory fact by matching a short query. | Core install only. |
 | `volume_control` | Read or change Reachy's speaker or microphone volume. | Core install only. Uses the daemon REST API; setting the speaker volume plays a short confirmation sound. |
@@ -274,7 +420,7 @@ Tracking acquires the largest face and retains its id through brief gaps. It fil
 | `pollen_robotics_reachy_mini_time_tool__get_time` | Report the current time for a timezone or the user's local time, or the difference between two timezones. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-time-tool`. |
 
 > [!NOTE]
-> `remember`/`forget` facts are stored in `memory.v1.json` inside the app's instance data directory (`~/.local/share/reachy_mini_conversation_app/` by default, or the instance path used by the desktop launcher). `forget` only removes facts matched by query. To reset all remembered facts, delete this file.
+> Identified guest facts and notes use the instance SQLite database. The separate generic memory store is `memory.v1.json` for contexts that use app-level memory. Guest deletion is available through `forget_guest`.
 
 ## Creating and adding tools
 
@@ -483,83 +629,18 @@ This private repository includes `data/guest_profiles.sqlite3`, an explicitly re
 
 To restore it, stop the app, back up the destination database, and copy the snapshot to `guest_profiles.sqlite3` inside the app's instance directory. The current Mac launcher uses `cache/reachy-instance/`. Restart with that same instance directory. Model downloads and credentials are not part of this snapshot.
 
-## Research social attention (offline and shadow)
+## Research and legacy paths
 
-```mermaid
-flowchart LR
-    P["Existing face tracker and identity"] --> E["Existing SpeakerEvidenceAdapter"]
-    A["Existing SharedDoAService and speech evidence"] --> E
-    A --> V["Existing DoAHistoryBuffer and VoiceAttentionBridge"]
-    E --> G["Existing GroupAttention and multiparty policy"]
-    G --> M["Existing MovementManager and head_control"]
-    V --> O["Existing independent voice-orient gate"]
-    O --> M
-    E --> S["New social attention policy and scheduler"]
-    V --> S
-    D["Existing dialogue state and explicit addressee"] --> G
-    D --> S
-    C["Existing isolated crowd simulator"] --> S
-    S --> U["Face Insight diagnostics and simulated timeline"]
-```
+- `GroupAttention` is the ordinary visual gaze policy. It prioritizes supported speakers and explicit addressees and holds a target during brief face loss. `MultipartyAttentionPolicy` also logs a comparison timeline. Its separate flag allows it to propose the ordinary track preference for a legacy research run.
+- `SocialAttentionPolicy` generates shadow proposals in the standard launch. In the dashboard's Turn Toward Voice and Social Group Gaze modes, one selector publishes a target through MovementManager. `SpeechDirectionAdapter` combines acoustic evidence with measured pose and visible bearings. A verified off-camera wake may also publish a bounded turn when its separate gate is enabled. The older one-shot voice path is retained for adapter-disabled research launches with explicit motor authorization. Simulated nods remain proposals.
+- `scripts/crowd_sim_server.py`, `simulation.parcs_demo`, `simulation.speech_direction_demo` and `scripts/multiparty_dryrun_probe.py` replay controlled evidence. `scripts/live_parcs_shadow.py` records the running app's evidence for comparison with operator annotations. The parent repository's `experiments/active_speaker/` includes the separate LR-ASD experiment. Default Face Insight uses DoA-based observations. Keep these consumers separate from the production media session.
+- The parent Haar demonstration and the legacy browser H.264 launch are distinct. The Haar demo can delegate physical tracking to the daemon. The browser H.264 launch keeps this app's movement owner and relays browser frames for CV. Run one app and one WebRTC consumer at a time.
 
-`attention/social_attention.py` owns transient participant roles, dwell and speaker hysteresis,
-glance scheduling, and visual backchannel proposals. `people.py` passes the existing
-speaker adapter output, dialogue state and a short-lived copy of approved-to-propose
-offscreen voice events to this policy. The shadow receives the latest observation at
-most every 200 ms. It does not schedule catch-up ticks. The production gaze selection
-and the existing VoiceAttentionBridge motor gate continue through their existing paths.
-
-Enable the diagnostics on a future local startup with
-`REACHY_MINI_SOCIAL_ATTENTION_SHADOW=1`. The existing `REACHY_MINI_SOCIAL_ATTENTION`
-setting already selects behavior inside GroupAttention. The two shadow-only options,
-`REACHY_MINI_SOCIAL_GLANCES=1` and `REACHY_MINI_SOCIAL_BACKCHANNELS=1`, expose additional
-proposals. Their defaults are off. The offline simulator enables both to exercise the full
-proposal repertoire. The separate, default-off group gaze adapter is described below.
-
-### Research and tuning
-
-- Oertel et al. motivate estimated speaker, attentive participant, side participant, and
-  bystander roles, temporal stability and context-dependent visual feedback. Their
-  experiment used human-marked feedback opportunities. Here, a quiet turn ending is
-  a conservative substitute for a nod proposal. Reachy has no precise eye-gaze
-  observations in this policy. [Oertel et al., especially §4.4 and §5.4](https://www.frontiersin.org/journals/robotics-and-ai/articles/10.3389/frobt.2021.555913/full)
-- Furhat separates the conversation partner from a momentary glance and supports
-  group attention and head-motion slack. Reachy preserves the partner across glances
-  and suppresses glance proposals when fresh bearings are within six degrees. Any
-  future physical deadband belongs in the existing motion arbitration path.
-  [Furhat users and attention](https://docs.furhat.io/skill-development/reference/users)
-- REP-155 motivates treating a face track, persistent identity and voice evidence as
-  separate records. This policy keys on transient tracks. Speaker and role inference
-  use temporal speech support or explicit address. A visible face can remain a
-  bystander. [REP-155](https://reps.openrobotics.org/rep-0155/)
-
-The timings in `SocialConfig` are engineering starting points. Three seconds of primary
-dwell and 0.6 seconds of continuous speaker support suppress short competing claims.
-An arrival needs 0.8 seconds of visibility, can receive one 0.6-second glance, and shares a
-four-second glance cooldown. The one-second loss grace matches the existing face coast.
-Participation history expires after 45 seconds. DoA alone cannot assert a speaker,
-and overlapping audio depends on upstream ambiguity reporting. Quiet unengaged groups
-receive a stable group-orientation proposal without a geometric target.
-
-### Validation before physical activation
-
-1. Replay the existing crowd simulator catalog and `social_arrival_and_occlusion`,
-   `social_uncertain_and_offscreen` and `social_single_to_group_reply` scenarios. Review social events alongside the
-   simulator's baseline gaze timeline.
-2. In a separately approved maintenance window, enable shadow diagnostics and record
-   scripted sessions with two, three and five people. Include long turns, overlapping
-   speech, bystanders, arrivals, brief occlusion and explicitly addressed replies.
-3. Compare primary target continuity, supported-switch latency, mistaken glances,
-   face-loss recovery, and missed acknowledgements against annotated observations.
-   Verify how often speech evidence is ambiguous before tuning dwell or persistence.
-4. Before any physical test, integrate a single motion-owner adapter, connect actual
-   completion and cancel signals, and validate angular deadband and existing emergency
-   stop behavior offline. Review separate approvals for social turns, glances, nods,
-   and offscreen orientation. Start with supervised single-axis trials.
+The social-policy role and timing model draws on work by [Oertel et al.](https://www.frontiersin.org/journals/robotics-and-ai/articles/10.3389/frobt.2021.555913/full), [Furhat's attention model](https://docs.furhat.io/skill-development/reference/users), and [REP-155](https://reps.openrobotics.org/rep-0155/). The simulator and real robot have different evidence and timing. Record speaker handoffs, overlapping speech, passersby, occlusion, and replay vs. live decisions before drawing accuracy conclusions.
 
 ## PARCS Lab visitor host
 
-The default-off host uses the existing Hugging Face realtime session for speech,
+The standard Face Insight launch enables the host. The generic entry point leaves it off unless configured. The host uses the existing Hugging Face realtime session for speech,
 turn-taking, context and generation. Its `parcs_lookup` tool ranks a reviewed
 local corpus with a weighted inverted index, returns up to three passages with
 source URLs, and can return `insufficient_evidence`. The snapshot is maintained
@@ -592,7 +673,7 @@ response and invalidates its pending social acknowledgement. The new decisions
 appear in shadow diagnostics. Existing gaze arbitration remains the sole source
 of physical targets.
 
-For a future approved run, opt in with `REACHY_MINI_PARCS_HOST=1`. Use the
+The standard Face Insight launch exposes **Start PARCS tour** and **Stop PARCS tour**. For generic launches enable `REACHY_MINI_PARCS_HOST=1`. The
 existing console JSON-RPC endpoint, method `parcs.control`, with
 `{"action":"standard"}` for a standard introduction. Other actions are
 `short`, `detailed`, `qa`, `resume`, `close`, and `stop`. The operator sends
@@ -627,13 +708,11 @@ in an approved shadow session. Physical group gaze requires a separate approval.
 
 ## Group gaze adapter and hardware validation
 
-`REACHY_MINI_SOCIAL_ATTENTION_MOTORS=0` is the default. The opt-in adapter
-uses the same calibrated tracking publication as single-person gaze. With
-group authority, it offers MovementManager one fresh face aim. GroupAttention
-and the older multiparty preference cannot also choose a target for that
-publication. A true singleton returns to the original face-centering path.
-A temporarily lost primary suppresses other face aims while the existing
-controller settles. The adapter accepts neither offscreen turns nor nods.
+The standard launch keeps physical gaze Off. The dashboard's **Follow Faces** uses `GroupAttention` and the existing calibrated visual controller. Adding **Allow one off-camera “Hey Reachy” turn** keeps that controller and its visible-person behavior. A supported wake for an unseen caller reserves a bounded turn. A fresh face consistent with the wake takes over through the same visual controller. If the caller is already matched, the ordinary visual target stays in control. Unchecking the option restores ordinary face-only tracking.
+
+The off-camera selector can retain a confirmed bearing during a brief pose feedback gap. It normally has 0.6 seconds from wake confirmation to get a fresh measured pose and camera frame. Even during camera recovery, the bearing expires 3.5 seconds after speech starts. A WebRTC reconnect or a recovered SDK control connection invalidates a wake from before the reconnect. After submission, loss of measured feedback still cancels the turn.
+
+**Turn Toward Voice** requires a supported speaker face for ordinary visible gaze. **Social Group Gaze** can also use PARCS arrival or addressee context. These two modes keep group authority even for one or zero tracks. During loss, they hold instead of choosing an unrelated visual target. **Shadow** and **Off** block physical gaze. Shadow records proposals, and Off may still validate a dry-run wake target while attention diagnostics are enabled.
 
 An eligible glance keeps the primary in social state and carries a deadline
 to MovementManager. Gestures have priority, the existing STOP MOTION and
@@ -674,13 +753,16 @@ on a demand-driven background thread, with a nominal 100 ms wait between
 reads in the installed SDK. `GET /api/state/doa` serves its cached angle and
 firmware speech bit. The endpoint supplies no hardware sample timestamp or
 confidence. Repeated identical replies can be a steady angle or repeated
-cache reads. The app's shared REST poller defaults to 4 Hz, so a sufficiently
+cache reads. The app's shared REST poller targets 4 Hz between request starts,
+with one request in flight and backoff on failure. A sufficiently
 short firmware speech pulse can fall between application samples. The
 isolated sound dashboard makes separate REST requests to the same cache.
 Browser PCM, server VAD, and transcription are independent of the array bit.
 
-The application history uses local monotonic receipt time and the VAD
-event window. The shadow interval analysis combines a finalized transcript,
+The direction history uses local monotonic HTTP receipt time. For Hugging Face
+realtime, the app aligns the server VAD audio offsets with monotonic SDK PCM
+delivery times for the same turn. VAD event receipt times are the fallback when
+that mapping is unavailable. The shadow interval analysis combines a finalized transcript,
 a recent closed VAD interval, consistent directions, and near-interval face
 bearings. It suppresses a face claim if the head changed orientation between
 the measured interval endpoints, the match is ambiguous, or the turn overlaps
@@ -720,6 +802,39 @@ recorded head pose changes.
 The report includes valid polls, firmware speech percentage, median and
 spread on flagged polls, error from the expected fixed-angle reference,
 poll gaps, and short VAD-window coverage when the overlay exposes it.
-Firmware sample age is unknown. The current local browser-only launch may
-lack mic PCM/STT and output playback. The raw daemon capture still works in
-that launch. Report missing VAD or playback separately.
+Firmware sample age is unknown. In the optional legacy browser launch, raw daemon DoA remains available; check VAD and playback separately. The standard SDK launch keeps its microphone and speaker on the SDK connection.
+
+### Speech-directed group gaze preview
+
+Face Insight shows raw microphone angles and a provisional reflected view
+(`180° - raw`). The known-position recordings support that direction convention,
+while the left-side spread failed calibration. The display is head-relative,
+with 90° forward and smaller reflected angles to Reachy's left. The adapter
+uses measured pose to compare sound and faces in the robot's kinematic
+reference frame. The reference is relative to the robot's neutral base, with
+positive yaw to its left. It does not establish an absolute room heading.
+
+Replay from this app directory with
+`.venv/bin/python -m reachy_mini_conversation_app.simulation.speech_direction_demo > /tmp/reachy-speech-direction-replay.json`.
+
+For a separately approved shadow launch, use the standard SDK preset with `REACHY_MINI_SUPERVISED_SHADOW=1` and select **Shadow** in Face Insight. On the calibrated unit, set `REACHY_MINI_SPEECH_DIRECTION_REFLECT=1` after confirming the direction convention. Leave the off-camera motor gate closed for stationary validation. The SDK VAD and firmware speech bit are separate evidence.
+
+The wake path accepts supported salutation variants such as “Hey Reachy” and “Hey Richie.” The experimental voice-only mode also accepts a standalone “Hey” when no face is visible and the aligned speech window has fresh corroborating direction evidence. A reliable bearing uses the regular head-only range. Side-only evidence can yield a single 10° step and requires separate evidence before associating a caller. The selector rejects stale camera or head feedback and overlap or self-audio. Physical Follow Voice still requires separate approval and successful measured positioning. Review the hardware evidence in [Run and inspect](#run-and-inspect).
+
+### Diagnose server VAD with submitted PCM
+
+For an approved, supervised diagnostic launch, set
+`REACHY_MINI_PCM_DIAGNOSTIC_DIR` to a new private temporary directory created
+with `mktemp -d`. Keep it empty until the consenting speaker is alone. Create
+the empty `arm` file in that directory, allow two seconds of room tone, then
+say the test phrase with pauses between attempts. The app consumes the marker
+once and captures up to 12 seconds of successfully submitted 16 kHz mono PCM.
+It writes `submitted.wav` and `submitted.json` with private permissions.
+The index records local submission and append times, source layout, sample
+counts, and client/session identifiers for correlating SDK recovery and VAD
+logs. WAV playback concatenates submitted samples, so use the index to see
+timing gaps. Append success is a local send, not a server receipt acknowledgment.
+Delete the two files immediately after comparing the turns. The running app
+also deletes them after five minutes. If the app exits early, remove the
+files manually. Capture is disabled unless the directory is configured and
+armed.

@@ -25,6 +25,8 @@ from reachy_mini_conversation_app.multiparty_crowd_sim import (  # noqa: E402
     run_all_scenarios,
 )
 
+from reachy_mini_conversation_app.simulation.speech_direction_demo import replay  # noqa: E402
+
 HTML = r"""<!doctype html>
 <html><head>
 <meta charset="utf-8"/>
@@ -69,7 +71,7 @@ h3{font:600 12px/1.2 "IBM Plex Sans",system-ui;color:var(--accent);margin:12px 0
   <div id="stage">
     <canvas id="c" width="1280" height="720"></canvas>
     <div id="timelineWrap">
-      <p class="muted">Timeline — green: GT speaker · orange: detected · cyan: proposed gaze · ticks: switches</p>
+      <p class="muted">Timeline — green: GT speaker · orange: detected · cyan: legacy gaze · ticks: switches</p>
       <canvas id="tl" width="1280" height="84"></canvas>
     </div>
   </div>
@@ -78,9 +80,15 @@ h3{font:600 12px/1.2 "IBM Plex Sans",system-ui;color:var(--accent);margin:12px 0
       <div><span style="background:var(--gt)"></span>Ground-truth speaker</div>
       <div><span style="background:var(--det)"></span>Detected speaker (DoA/claim)</div>
       <div><span style="background:var(--ver)"></span>Verified speaker evidence</div>
-      <div><span style="background:var(--gaze)"></span>Proposed gaze</div>
+      <div><span style="background:var(--gaze)"></span>Legacy gaze</div>
       <div><span style="background:var(--addr)"></span>Intended addressee</div>
     </div>
+    <details id="directionReplay">
+      <summary>PARCS speech-direction replay</summary>
+      <p class="muted">Synthetic DoA, VAD and head pose through the production direction adapter.</p>
+      <label>Replay time <input id="directionFrame" type="range" min="0" value="0" disabled></label>
+      <div id="directionReadout" class="log" aria-live="polite"></div>
+    </details>
     <h3>Roles</h3>
     <div class="stat"><span>Scenario</span><b id="scName">—</b></div>
     <div class="stat"><span>Seed</span><b id="seed">—</b></div>
@@ -89,7 +97,9 @@ h3{font:600 12px/1.2 "IBM Plex Sans",system-ui;color:var(--accent);margin:12px 0
     <div class="stat"><span>Detected</span><b id="det">—</b></div>
     <div class="stat"><span>Verified</span><b id="ver">—</b></div>
     <div class="stat"><span>Evidence src</span><b id="src">—</b></div>
-    <div class="stat"><span>Proposed gaze</span><b id="gaze">—</b></div>
+    <div class="stat"><span>Legacy gaze</span><b id="gaze">—</b></div>
+    <div class="stat"><span>Social primary</span><b id="socialGaze">—</b></div>
+    <div class="stat"><span>Proposed group gaze</span><b id="groupGaze">—</b></div>
     <div class="stat"><span>Addressee</span><b id="addr">—</b></div>
     <div class="stat"><span>Reason</span><b id="why">—</b></div>
     <div class="stat"><span>Dwell</span><b id="dwell">0s</b></div>
@@ -192,6 +202,8 @@ function render(snap){
   document.getElementById('ver').textContent=idOrDash(L.verified_speaker_id);
   document.getElementById('src').textContent=(L.believed_source||'none')+(L.believed_verified?' (verified)':'');
   document.getElementById('gaze').textContent=idOrDash(L.proposed_gaze_id);
+  document.getElementById('socialGaze').textContent=idOrDash(L.social?.primary);
+  document.getElementById('groupGaze').textContent=idOrDash(L.group_selection?.target);
   document.getElementById('addr').textContent=idOrDash(L.addressee_id);
   document.getElementById('why').textContent=L.reason||'—';
   document.getElementById('dwell').textContent=(L.dwell_s??0)+'s';
@@ -249,6 +261,37 @@ document.getElementById('report').onclick=async()=>{
     '\nunknown_hold_mean='+rep.totals.unknown_hold_rate_mean+
     '\n(full JSON at /api/report)');
 };
+const replayPanel = document.getElementById('directionReplay');
+const replaySlider = document.getElementById('directionFrame');
+const replayReadout = document.getElementById('directionReadout');
+let directionFrames;
+function showDirectionFrame() {
+  const frame = directionFrames[Number(replaySlider.value)];
+  const actual = frame.overlapping ? 'overlap' : frame.offscreen ? 'offscreen' : frame.speaker_fixture ?? 'quiet';
+  replayReadout.textContent = [
+    `Time ${frame.t.toFixed(1)} s · head yaw ${frame.head_yaw_rad.toFixed(2)} rad`,
+    `Ground truth ${actual}`,
+    `Detector-attributed speaker ${frame.detected_speaker ?? 'UNKNOWN'}`,
+    `Directional face ${frame.direction.track_id ?? 'UNKNOWN'} · ${frame.direction.reason}`,
+    `Raw DoA ${frame.raw_doa_rad.toFixed(2)} rad · confidence ${frame.direction.confidence.toFixed(2)}`,
+    `Conversational addressee ${frame.addressee ?? '—'}`,
+    `Legacy gaze ${frame.legacy_gaze ?? '—'} · social primary ${frame.gaze.primary ?? '—'} · proposed group gaze ${frame.group_gaze ?? '—'}`,
+  ].join('\n');
+}
+replaySlider.addEventListener('input', showDirectionFrame);
+replayPanel.addEventListener('toggle', async () => {
+  if (!replayPanel.open || directionFrames) return;
+  try {
+    directionFrames = (await api('/api/speech-direction-replay')).frames;
+    replaySlider.max = directionFrames.length - 1;
+    replaySlider.disabled = false;
+    showDirectionFrame();
+  } catch {
+    directionFrames = undefined;
+    replayReadout.textContent = 'Replay unavailable. Reopen this section to retry.';
+  }
+});
+
 init();
 </script>
 </body></html>
@@ -297,6 +340,9 @@ def main() -> int:
             if path == "/api/state":
                 with lock:
                     self._json(200, sim.snapshot())
+                return
+            if path == "/api/speech-direction-replay":
+                self._json(200, {"frames": replay()})
                 return
             if path == "/api/report":
                 with lock:

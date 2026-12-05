@@ -19,8 +19,15 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
+
+import numpy as np
+from numpy.typing import NDArray
+
+from reachy_mini_conversation_app.attention.doa_history import DoASample
+from reachy_mini_conversation_app.attention.speech_direction import DirectionProposal, SpeechDirectionAdapter
 
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
@@ -415,6 +422,8 @@ class CrowdSimulator:
     interaction: InteractionOrchestrator | None = None
     offscreen_request: bool = False
     explicit_target: int | None = None
+    directional_target: int | None = None
+    direction_adapter: SpeechDirectionAdapter = field(default_factory=SpeechDirectionAdapter)
     audience: str = "speaker"
     frames: list[SimFrame] = field(default_factory=list)
     noise: PerceptionNoise = field(default_factory=PerceptionNoise)
@@ -451,6 +460,10 @@ class CrowdSimulator:
         self.responding = False
         self.offscreen_request = False
         self.explicit_target = None
+        self.directional_target = None
+        self.direction_adapter = SpeechDirectionAdapter(
+            reflect=self.direction_adapter.reflect, hold_s=self.direction_adapter.hold_s
+        )
         self.audience = "speaker"
         self.frames = []
         self.noise = PerceptionNoise(seed=self.seed)
@@ -540,7 +553,14 @@ class CrowdSimulator:
             tid = int(p["id"])
             if tid in self.people:
                 self.people[tid] = replace(self.people[tid], visible=False)
-            self.gt_speakers.discard(tid)
+            if kind == "leave":
+                self.gt_speakers.discard(tid)
+                self._gt_speak_started.pop(tid, None)
+                if tid in self.evidence_ids:
+                    self.evidence_ids.remove(tid)
+                if not self.gt_speakers:
+                    self.evidence_mode = "none"
+                    self.evidence_ids.clear()
         elif kind == "show":
             tid = int(p["id"])
             if tid in self.people:
@@ -638,11 +658,7 @@ class CrowdSimulator:
         doa = self.evidence_ids[0] if self.evidence_mode == "doa_uncertain" and self.evidence_ids else None
         # Speech activity from evidence channel / GT presence as activity only (boolean),
         # not as an identity label for the policy.
-        speech_active = bool(self.gt_speakers) or self.evidence_mode in {
-            "voice",
-            "doa_uncertain",
-            "sole_visible",
-        }
+        speech_active = bool(self.gt_speakers)
         if voice is not None and voice not in visible_ids:
             voice = None
         if doa is not None and doa not in visible_ids:
@@ -664,9 +680,31 @@ class CrowdSimulator:
         )
         evidence = packet.to_policy_evidence()
         verified = evidence.track_id if packet.verified else None
-        if detected is None and packet.detected_track_id is not None:
+        if not speech_active or overlapping:
+            detected = None
+        elif detected not in visible_ids:
             detected = packet.detected_track_id
         return evidence, detected, verified
+
+    def observe_direction(
+        self,
+        samples: Sequence[DoASample],
+        pose: NDArray[np.float64],
+        bearings: Mapping[int, float],
+        *,
+        vad: bool | None,
+        speech_started: float | None,
+        assistant_speaking: bool,
+        overlapping: bool,
+    ) -> DirectionProposal:
+        """Feed timestamped observations into the same direction adapter as live gaze."""
+        self.direction_adapter.observe_pose(self.t, pose)
+        proposal = self.direction_adapter.propose(
+            samples, bearings, now=self.t, vad=vad, speech_started=speech_started,
+            assistant_speaking=assistant_speaking, overlapping=overlapping,
+        )
+        self.directional_target = proposal.track_id
+        return proposal
 
     def tick(self) -> SimFrame | None:
         if self.paused or self.finished:
@@ -676,7 +714,14 @@ class CrowdSimulator:
         visible_people = self._perception_visible()
         evidence, detected, verified = self._evidence(visible_people)
         host_context = (
-            self.interaction.attention(evidence, now=self.t, speech_active=bool(self.gt_speakers))
+            self.interaction.attention(
+                evidence, now=self.t, speech_active=bool(self.gt_speakers) or self.directional_target is not None,
+                directional_track_id=(
+                    self.directional_target if self.adapter.social.last is not None and
+                    self.adapter.social.last.primary == self.directional_target and
+                    self.adapter.social.last.reason == "provisional_direction" else None
+                ),
+            )
             if self.interaction is not None else None
         )
         previous = self.adapter._last_gaze
@@ -749,7 +794,8 @@ class CrowdSimulator:
             ),
             addressee_id=self.addressee_id if host_context is None else host_context.addressee_id,
             responding=self.responding if host_context is None else host_context.responding,
-            speech_active=bool(self.gt_speakers),
+            speech_active=bool(self.gt_speakers) or self.directional_target is not None,
+            directional_target=self.directional_target,
             offscreen_request=self.offscreen_request,
             explicit_target=self.explicit_target if host_context is None else None,
             group_addressed=host_context is not None and host_context.group_addressed,

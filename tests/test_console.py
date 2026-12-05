@@ -823,7 +823,8 @@ async def test_change_voice_reports_handler_failure() -> None:
 
 def _audio_robot(**media_attrs: Any) -> SimpleNamespace:
     """Return a robot whose media exposes only the attributes a test drives."""
-    return SimpleNamespace(media=SimpleNamespace(audio=None, backend=None, **media_attrs))
+    audio = object() if {"get_audio_sample", "push_audio_sample"} & media_attrs.keys() else None
+    return SimpleNamespace(media=SimpleNamespace(audio=audio, backend=None, **media_attrs))
 
 
 def _stop_after(stream: LocalStream, value: Any) -> Callable[[], Any]:

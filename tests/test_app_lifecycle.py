@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, call
 import numpy as np
 
 from reachy_mini.reachy_mini import SLEEP_HEAD_POSE
+from reachy_mini_conversation_app.moves import MovementManager
 from reachy_mini_conversation_app import daemon_api, app_lifecycle
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
@@ -38,13 +39,16 @@ def test_wake_up_if_sleeping_enables_motors_before_wake_up() -> None:
     robot = MagicMock()
     robot.get_current_head_pose.return_value = SLEEP_HEAD_POSE.copy()
 
-    assert app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert MovementManager(robot).prepare_for_start()
 
     robot.get_current_joint_positions.assert_not_called()
     assert robot.method_calls == [
+        call.stop_head_tracking(),
+        call.disable_wobbling(),
         call.get_current_head_pose(),
         call.enable_motors(),
         call.wake_up(),
+        call.enable_motors(),
     ]
 
 
@@ -53,10 +57,10 @@ def test_startup_settles_non_sleep_head_pose_upright() -> None:
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
 
-    assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert not MovementManager(robot).prepare_for_start()
 
     robot.get_current_joint_positions.assert_not_called()
-    robot.enable_motors.assert_called_once_with()
+    assert robot.enable_motors.call_count == 2
     robot.wake_up.assert_not_called()
     np.testing.assert_array_equal(robot.goto_target.call_args.kwargs["head"], np.eye(4))
     assert robot.goto_target.call_args.kwargs["duration"] == 2.0
@@ -96,7 +100,7 @@ def test_wake_up_if_sleeping_handles_pose_read_failure() -> None:
     robot = MagicMock()
     robot.get_current_head_pose.side_effect = RuntimeError("no telemetry")
 
-    assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert not MovementManager(robot).prepare_for_start()
     robot.wake_up.assert_not_called()
 
 
@@ -106,26 +110,28 @@ def test_wake_up_if_sleeping_reports_wake_up_failure() -> None:
     robot.get_current_head_pose.return_value = SLEEP_HEAD_POSE.copy()
     robot.wake_up.side_effect = RuntimeError("motor fault")
 
-    assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert not MovementManager(robot).prepare_for_start()
     robot.wake_up.assert_called_once_with()
 
 
 def test_wake_up_if_sleeping_ignores_malformed_pose() -> None:
-    """A pose that cannot be coerced to a float array is treated as not-sleeping."""
+    """Missing measured feedback prevents startup motion."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = "not-a-pose"
 
-    assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert not MovementManager(robot).prepare_for_start()
     robot.wake_up.assert_not_called()
+    robot.goto_target.assert_not_called()
 
 
 def test_wake_up_if_sleeping_ignores_wrong_shape_pose() -> None:
-    """A pose that is not 4x4 is treated as not-sleeping."""
+    """A malformed measured pose prevents startup motion."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(3)
 
-    assert not app_lifecycle.wake_up_if_sleeping(robot, MagicMock())
+    assert not MovementManager(robot).prepare_for_start()
     robot.wake_up.assert_not_called()
+    robot.goto_target.assert_not_called()
 
 
 def test_run_go_to_sleep_tool_reports_tool_failure(monkeypatch) -> None:

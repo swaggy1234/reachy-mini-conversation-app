@@ -67,6 +67,7 @@ async def test_camera_tool_reports_tracked_people_when_jpeg_missing() -> None:
     hidden = MagicMock(visible=False)
     people = MagicMock()
     people.tracks.return_value = [visible, hidden, visible]
+    people._preview.jpeg_snapshot.return_value = None
     reachy_mini = MagicMock()
     reachy_mini.media.get_frame_jpeg.return_value = None
     reachy_mini.media.get_frame.return_value = None

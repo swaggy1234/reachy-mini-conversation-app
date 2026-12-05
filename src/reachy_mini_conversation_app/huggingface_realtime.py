@@ -1,10 +1,13 @@
 import json
+import os
 import time
 import uuid
 import base64
 import random
+import re
 import asyncio
 import logging
+from pathlib import Path
 from collections import deque
 from typing import TYPE_CHECKING, Any, Final, Tuple, Optional
 
@@ -27,7 +30,9 @@ from openai.types.realtime import (
 from websockets.exceptions import ConnectionClosedError
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 
+from reachy_mini_conversation_app.audio.pcm_diagnostic import PCMChunk, PCMSubmitCapture
 from reachy_mini_conversation_app.parcs.host import HOST_MOTION_TOOLS, InteractionOrchestrator, host_enabled, host_instructions
+from reachy_mini_conversation_app.parcs.tour_intent import is_topic_reference
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.config import (
     HF_LOCAL_CONNECTION_MODE,
@@ -66,6 +71,39 @@ logger = logging.getLogger(__name__)
 
 _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
+
+
+def _parcs_wake_remainder(transcript: str) -> str | None:
+    """Return the question after a recognized, leading wake phrase."""
+    match = re.match(r"^hey\b[\s,!.?–—-]*(?:reachy\b[\s,!.?–—-]*)?", transcript.strip(), re.IGNORECASE)
+    return None if match is None else transcript.strip()[match.end():].strip()
+
+
+class _InputAudioClock:
+    """Map server input-audio offsets to local PCM delivery times without retaining audio."""
+
+    def __init__(self, rate: int) -> None:
+        self.rate = rate
+        self.valid = True
+        self.samples = 0
+        self.chunks: deque[tuple[int, int, float]] = deque(maxlen=2048)
+
+    def append(self, rate: int, count: int, received_at: float) -> None:
+        if rate != self.rate:
+            self.valid = False
+        if self.valid:
+            self.chunks.append((self.samples, self.samples + count, received_at))
+            self.samples += count
+
+    def at(self, milliseconds: int | None, *, end: bool = False) -> float | None:
+        if not self.valid or type(milliseconds) is not int:
+            return None
+        sample = milliseconds * self.rate / 1000
+        for first, last, received_at in reversed(self.chunks):
+            contains_sample = first < sample <= last if end else first <= sample < last
+            if contains_sample:
+                return received_at - (last - sample) / self.rate
+        return None
 
 
 class InputTranscriptChunksByItem(BaseModel):
@@ -120,6 +158,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     """Realtime stream handler for the Hugging Face OpenAI-compatible endpoint."""
 
     SAMPLE_RATE = 16000
+    _input_audio_clock: _InputAudioClock | None = None
 
     def __init__(
         self,
@@ -131,10 +170,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         super().__init__()
 
         self.deps = deps
+        self._pcm_capture: PCMSubmitCapture | None = None
+        diagnostic_dir = os.getenv("REACHY_MINI_PCM_DIAGNOSTIC_DIR")
+        if diagnostic_dir:
+            try:
+                self._pcm_capture = PCMSubmitCapture(Path(diagnostic_dir), self.SAMPLE_RATE)
+            except OSError as exc:
+                logger.warning("PCM diagnostic is disabled: %s", exc)
         if host_enabled() and deps.parcs_host is None:
             deps.parcs_host = InteractionOrchestrator()
         self._parcs_response_id: str | None = None
         self._parcs_interrupted_ids: deque[str] = deque(maxlen=32)
+        self._parcs_protected_turns: deque[str] = deque(maxlen=32)
+        self._parcs_completed_turns: deque[str] = deque(maxlen=64)
+        self._parcs_transcript_pending_until = 0.0
+        self._last_sdk_mic_client: object | None = None
+        self._last_sdk_mic_at = float("-inf")
+        self._sdk_playout_until = 0.0
 
         self.client: AsyncOpenAI
         self.connection: "AsyncRealtimeConnection | None" = None
@@ -264,8 +316,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     transcription=AudioTranscriptionParam(
                         model="gpt-4o-transcribe",
                         language=config.REALTIME_TRANSCRIPTION_LANGUAGE,
+                        # Bias the transcriber toward the robot's name; it has heard "Hey Reachy" as
+                        # "Heritage", "Harry G", "Hey Ricky" and "Hey Reggie" on the wireless robot.
+                        prompt="The robot is called Reachy. People wake it by saying \"Hey Reachy\".",
                     ),
-                    turn_detection=ServerVad(type="server_vad", interrupt_response=True),
+                    turn_detection=ServerVad(
+                        type="server_vad",
+                        interrupt_response=self.deps.parcs_host is None,
+                        create_response=self.deps.parcs_host is None,
+                    ),
                 ),
                 output=RealtimeAudioConfigOutputParam(
                     format=_native_rate_audio_pcm(),  # type: ignore[typeddict-item]
@@ -339,6 +398,59 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return False
         return True
 
+    def note_sdk_playback(self, duration_s: float) -> None:
+        """Keep invitations from interrupting audio already submitted to SDK playback."""
+        now = time.monotonic()
+        self._sdk_playout_until = max(now, self._sdk_playout_until) + max(0.0, duration_s)
+
+    def note_sdk_playback_cleared(self) -> None:
+        self._sdk_playout_until = 0.0
+
+    def sdk_microphone_ready(self, now: float) -> bool:
+        """Require recent PCM submitted from the current SDK media client."""
+        media = getattr(self.deps.reachy_mini, "media", None)
+        audio = getattr(media, "audio", None)
+        return (
+            self.connection is not None and audio is not None and audio is self._last_sdk_mic_client
+            and 0 <= now - self._last_sdk_mic_at <= 1.0
+        )
+
+    def _parcs_audio_ready(self, now: float) -> bool:
+        media = getattr(self.deps.reachy_mini, "media", None)
+        return self.sdk_microphone_ready(now) and getattr(getattr(media, "audio", None), "_appsrc", True) is not None
+
+    async def _maybe_offer_parcs_tour(self) -> None:
+        host = self.deps.parcs_host
+        if host is None or getattr(self.deps.movement_manager, "supervised_voice_trial", False) is True:
+            return
+        now = time.monotonic()
+        offer = host.reserve_greeting(
+            now,
+            audio_ready=self._parcs_audio_ready(now),
+            conversation_idle=(
+                self._response_done_event.is_set() and self._pending_responses.empty()
+                and self.output_queue.empty() and not self._in_flight_tool_calls
+                and now >= max(self._parcs_transcript_pending_until, self._sdk_playout_until)
+            ),
+        )
+        if offer is None:
+            return
+        if not await self._refresh_people_instructions():
+            host.cancel_greeting(time.monotonic(), "unsent", unsent_only=True)
+            return
+        now = time.monotonic()
+        if not host.dispatch_greeting(offer, now, audio_ready=self._parcs_audio_ready(now)):
+            return
+        try:
+            audience = "the group" if len(offer.tracks) > 1 else "one visitor"
+            await self.say(
+                f"[Operator request] Greet {audience} with a brief, natural PARCS tour invitation. "
+                "Introduce yourself as Reachy. Vary the wording, use no names and pause for a reply."
+            )
+        except Exception:
+            host.cancel_greeting(time.monotonic(), "greeting_send_failed")
+            logger.warning("Could not queue the PARCS visitor invitation", exc_info=True)
+
     async def _watch_person_context(self) -> None:
         last_instructions = ""
         while self.connection is not None:
@@ -346,6 +458,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             if self.deps.people is None:
                 continue
             try:
+                await self._maybe_offer_parcs_tour()
                 instructions = self._session_instructions()
                 if instructions != last_instructions and await self._refresh_people_instructions():
                     last_instructions = instructions
@@ -514,6 +627,29 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self._mark_activity("say")
         await self._safe_response_create()
+
+    async def play_supervised_voice_cue(self) -> bool:
+        """Try the optional speaker cue independently of movement arming."""
+        now = time.monotonic()
+        before = self._sdk_playout_until
+        if self.deps.parcs_host is not None and self.deps.parcs_host.stopped:
+            logger.warning("Optional voice cue skipped: stopped PARCS playback policy suppresses audio")
+            return False
+        if (
+            not self._parcs_audio_ready(now) or not self._response_done_event.is_set()
+            or not self._pending_responses.empty() or not self.output_queue.empty()
+            or self._in_flight_tool_calls or now < before
+        ):
+            return False
+        await self.say('Say only this short test cue: "I am ready. Pause briefly, then call my name."')
+        while time.monotonic() - now < 3.0 and self._is_connected():
+            if (
+                self._sdk_playout_until > max(now, before) and self._response_done_event.is_set()
+                and self.output_queue.empty() and time.monotonic() >= self._sdk_playout_until
+            ):
+                return True
+            await asyncio.sleep(0.05)
+        return False
 
     async def _send_startup_greeting_prompt(self) -> None:
         """Prompt the model to open the conversation once the session is ready."""
@@ -792,7 +928,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self.input_transcript_chunks_by_item = InputTranscriptChunksByItem()
 
             # Manage events received from the realtime server.
+            audio_clock = self._input_audio_clock = _InputAudioClock(self.SAMPLE_RATE)
+            speech_item_id: str | None = None
+            speech_start: float | None = None
+            speech_window: tuple[float, float] | None = None
             self.connection = conn
+            self._last_sdk_mic_client = None
+            self._parcs_transcript_pending_until = 0.0
             try:
                 self._connected_event.set()
             except Exception:
@@ -811,25 +953,58 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 async for event in self.connection:
                     logger.debug("Realtime event: %s", event.type)
                     if event.type == "input_audio_buffer.speech_started":
+                        speech_item_id = getattr(event, "item_id", None)
+                        speech_start = audio_clock.at(getattr(event, "audio_start_ms", None))
+                        speech_window = None
+                        if os.getenv("REACHY_MINI_TRACE_VAD_INPUT") == "1":
+                            logger.info("HF VAD start mono=%.6f audio_start_ms=%s", time.monotonic(), getattr(event, "audio_start_ms", None))
                         self._mark_activity("user_speech_started")
-                        if self.deps.parcs_host is not None:
-                            self.deps.parcs_host.user_started(time.monotonic())
-                            self.interrupt_parcs_playback()
-                        if self.deps.people is not None:
-                            # Barge-in: cancel SPEAKING immediately (do not wait for YOLO).
-                            self.deps.people.notify_response_interrupted()
-                            self.deps.people.begin_speech()
-                        self._turn_user_done_at = None
-                        self._turn_response_created_at = None
-                        self._turn_first_audio_at = None
-                        if self._clear_queue:
-                            self._clear_queue()
+                        host = self.deps.parcs_host
+                        people = self.deps.people
+                        protected = False
+                        clear_player = host is None
+                        if host is not None:
+                            self._parcs_transcript_pending_until = float("inf")
+                            host.cancel_greeting(time.monotonic(), "unsent", unsent_only=True)
+                            host.settle_playback(time.monotonic())
+                            status = host.shadow_status()
+                            protected = status["state"] not in {"off", "stopped"} and (
+                                not self._response_done_event.is_set()
+                                or status["playback"] in {"queued", "submitted"}
+                            )
+                            host.user_started(time.monotonic(), interrupt_playback=False)
+                            if protected:
+                                self._parcs_protected_turns.append(event.item_id)
+                            elif not self._response_done_event.is_set():
+                                clear_player = True
+                                self.interrupt_parcs_playback()
+                                await self.stop_parcs_response()
+                        if people is not None:
+                            if not protected:
+                                people.notify_response_interrupted()
+                            people.begin_speech()
+                        if not protected:
+                            self._turn_user_done_at = None
+                            self._turn_response_created_at = None
+                            self._turn_first_audio_at = None
+                            if clear_player and self._clear_queue:
+                                self._clear_queue()
                         self.deps.movement_manager.set_listening(True)
                         logger.debug("User speech started")
 
                     if event.type == "input_audio_buffer.speech_stopped":
+                        stopped_item_id = getattr(event, "item_id", None)
+                        speech_end = audio_clock.at(getattr(event, "audio_end_ms", None), end=True)
+                        if stopped_item_id is not None and stopped_item_id == speech_item_id:
+                            if speech_start is not None and speech_end is not None and speech_start < speech_end:
+                                speech_window = (speech_start, speech_end)
+                            if os.getenv("REACHY_MINI_TRACE_VAD_INPUT") == "1":
+                                logger.info("HF VAD DoA window item=%s aligned=%s", stopped_item_id, speech_window)
+                        if os.getenv("REACHY_MINI_TRACE_VAD_INPUT") == "1":
+                            logger.info("HF VAD stop mono=%.6f audio_end_ms=%s", time.monotonic(), getattr(event, "audio_end_ms", None))
                         self._mark_activity("user_speech_stopped")
                         if self.deps.parcs_host is not None:
+                            self._parcs_transcript_pending_until = time.monotonic() + 4.0
                             self.deps.parcs_host.user_finished()
                         self.deps.movement_manager.set_listening(False)
                         if self.deps.people is not None:
@@ -910,6 +1085,47 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         await self._cancel_partial_transcript_task()
 
+                        host = self.deps.parcs_host
+                        self._parcs_transcript_pending_until = 0.0
+                        item_id = getattr(event, "item_id", None)
+                        if host is not None and item_id is not None:
+                            if item_id in self._parcs_completed_turns:
+                                continue
+                            self._parcs_completed_turns.append(item_id)
+                        # Wake recognition needs the original transcript, before the
+                        # host drops the turn or strips the phrase for the reply.
+                        if transcript and self.deps.people is not None:
+                            if item_id is not None and item_id == speech_item_id and speech_window and audio_clock.valid:
+                                self.deps.people.observe_voice_attention(transcript, speech_window=speech_window)
+                            elif item_id is not None and speech_item_id is not None and item_id != speech_item_id:
+                                logger.debug("Skipping wake direction for a final transcript superseded by another VAD item")
+                            else:
+                                self.deps.people.observe_voice_attention(transcript)
+                            if os.getenv("REACHY_MINI_TRACE_VAD_INPUT") == "1":
+                                logger.info("HF ASR final before PARCS filtering mono=%.6f text=%r", time.monotonic(), transcript)
+                        if host is not None and item_id in self._parcs_protected_turns:
+                            self._parcs_protected_turns.remove(item_id)
+                            remainder = _parcs_wake_remainder(transcript)
+                            if remainder is None:
+                                delay = host.followup_delay(time.monotonic()) if is_topic_reference(transcript) else None
+                                if delay is None:
+                                    logger.debug("PARCS ignored overlapping speech without a wake phrase")
+                                    continue
+                                await asyncio.sleep(delay)
+                                host.settle_playback(time.monotonic())
+                                if host.followup_delay(time.monotonic()) != 0:
+                                    continue
+                            else:
+                                self.interrupt_parcs_playback()
+                                if self._clear_queue:
+                                    self._clear_queue()
+                                await self.stop_parcs_response()
+                                if self.deps.people is not None:
+                                    self.deps.people.notify_response_interrupted()
+                                if not remainder:
+                                    continue
+                                transcript = remainder
+
                         if not transcript:
                             logger.debug("Ignoring empty user transcript")
                             continue
@@ -920,13 +1136,21 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._in_flight_tool_calls.clear()
                         self._tool_batch_needs_response = False
 
-                        if self.deps.parcs_host is not None:
-                            self.deps.parcs_host.question(transcript, time.monotonic())
+                        if host is not None and self.deps.people is not None:
+                            # The reply starts the playback veto before the camera thread can consume the wake.
+                            while self.deps.people.wake_seek_pending() is True:
+                                await asyncio.sleep(0.02)
+                        if host is not None and host.question(transcript, time.monotonic()) is None:
+                            continue
                         await self.output_queue.put(AdditionalOutputs({"role": "user", "content": transcript}))
                         self._emit_transcript("user", transcript, True)
                         if self.deps.people is not None:
-                            self.deps.people.hear(transcript)
-                            asyncio.create_task(self._refresh_people_instructions())
+                            self.deps.people.hear(transcript, observe_wake=False)
+                            if host is None:
+                                asyncio.create_task(self._refresh_people_instructions())
+                        if host is not None and not host.stopped:
+                            await self._refresh_people_instructions()
+                            await self._safe_response_create()
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
@@ -962,6 +1186,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                     # ---- tool-calling plumbing ----
                     if event.type == "response.function_call_arguments.done":
+                        if getattr(event, "response_id", None) in self._parcs_interrupted_ids:
+                            continue
                         self._mark_activity("tool_call_received")
                         tool_name = getattr(event, "name", None)
                         args_json_str = getattr(event, "arguments", None)
@@ -1050,6 +1276,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
             finally:
                 people_context_task.cancel()
+                if self.deps.parcs_host is not None:
+                    self.deps.parcs_host.cancel_greeting(time.monotonic(), "realtime_disconnected")
                 try:
                     await people_context_task
                 except asyncio.CancelledError:
@@ -1076,19 +1304,34 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             frame: A tuple containing (sample_rate, audio_data).
 
         """
-        if not self.connection:
+        connection = self.connection
+        if not connection:
             return
 
         sample_rate, audio_frame = frame
         if audio_frame.size == 0:
             return
+        now = time.monotonic()
+        trace = os.getenv("REACHY_MINI_TRACE_VAD_INPUT") == "1" and now >= getattr(self, "_vad_trace_after", 0)
+        if trace:
+            self._vad_trace_after = now + 1.0
+            trace_shape, trace_dtype = audio_frame.shape, str(audio_frame.dtype)
+
+        capture = self._pcm_capture
+        capture_source = None
+        if capture is not None and sample_rate == self.SAMPLE_RATE and capture.accepts(now):
+            capture_source = (audio_frame.shape, str(audio_frame.dtype))
 
         # Normalize to contiguous mono Int16 (SDK float32 (N,2) or browser Int16 (1,N)/(N,)).
         audio_frame = np.asarray(audio_frame)
+        trace_channels = None
         if audio_frame.ndim == 2:
             # channels-last convention
             if audio_frame.shape[1] > audio_frame.shape[0]:
                 audio_frame = audio_frame.T
+            if trace:
+                normalized = audio_to_int16(audio_frame).astype(np.float32) / 32768
+                trace_channels = np.sqrt(np.mean(normalized * normalized, axis=0)).tolist()
             # Multiple channels -> Mono channel; (N,1) also flatten via [:, 0]
             audio_frame = audio_frame[:, 0]
 
@@ -1101,10 +1344,38 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self.deps.people.receive_audio_frame(int(sample_rate), audio_frame)
 
         # Send to the realtime input buffer (guard against races during reconnect).
+        audio_clock = self._input_audio_clock
         try:
-            audio_message = base64.b64encode(audio_frame.tobytes()).decode("utf-8")
-            await self.connection.input_audio_buffer.append(audio=audio_message)
+            pcm_bytes = audio_frame.tobytes()
+            audio_message = base64.b64encode(pcm_bytes).decode("utf-8")
+            media = getattr(self.deps.reachy_mini, "media", None)
+            audio_client = getattr(media, "audio", None)
+            if audio_clock is not None:
+                audio_clock.append(sample_rate, audio_frame.size, now)
+            await connection.input_audio_buffer.append(audio=audio_message)
+            if capture is not None and capture_source is not None:
+                capture.append(pcm_bytes, PCMChunk(
+                    now, time.monotonic(), audio_frame.size, *capture_source, id(audio_client), id(connection),
+                    audio_clock.samples if audio_clock is not None and audio_clock.valid else None,
+                ))
+            if trace:
+                pcm = audio_frame.astype(np.float32) / 32768
+                logger.info(
+                    "HF VAD input append mono=%.6f rate=%d source_shape=%s source_dtype=%s "
+                    "selection=channel_0_if_stereo channel_rms=%s pcm_samples=%d pcm_rms=%.5f pcm_peak=%.5f append_ms=%.1f",
+                    now, sample_rate, trace_shape, trace_dtype, trace_channels, pcm.size,
+                    float(np.sqrt(np.mean(pcm * pcm))), float(np.max(np.abs(pcm))),
+                    (time.monotonic() - now) * 1000,
+                )
+            self._last_sdk_mic_client = audio_client
+            self._last_sdk_mic_at = time.monotonic()
+        except asyncio.CancelledError:
+            if audio_clock is not None:
+                audio_clock.valid = False
+            raise
         except Exception as e:
+            if audio_clock is not None:
+                audio_clock.valid = False
             # Append failures were previously debug-only and hid silent STT outages.
             logger.warning("Dropping audio frame before HF append (%s)", e)
             return

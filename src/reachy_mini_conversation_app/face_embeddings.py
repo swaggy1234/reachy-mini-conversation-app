@@ -315,14 +315,17 @@ def _shutdown_arcface_pool() -> None:
 
 def warm_face_models() -> None:
     """Load YOLO in-process; warm the configured recognition backend."""
-    _configure_tf_threads()
-    if active_face_detector() == _YOLO_DETECTOR:
+    use_yolo = active_face_detector() == _YOLO_DETECTOR
+    use_insightface = face_backend() == "insightface"
+    if not use_yolo or not use_insightface:
+        _configure_tf_threads()
+    if use_yolo:
         face_yolo.warm_yolo_face_model()
     else:
         from deepface import DeepFace
 
         DeepFace.build_model(model_name=detector_backend(), task="face_detector")
-    if face_backend() == "insightface":
+    if use_insightface:
         from reachy_mini_conversation_app.insightface_encoder import warm_insightface
 
         warm_insightface()

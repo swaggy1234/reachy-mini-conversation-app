@@ -340,10 +340,9 @@ def test_face_insight_js_primes_chromium_remote_opus_decode() -> None:
     tapped digital silence (RMS 0.000). The page must prime decode with a
     hidden <audio> element and a zero-gain AudioContext.destination pull.
     """
-    from pathlib import Path
+    from reachy_mini_conversation_app.face_preview import FacePreview
 
-    src = Path(__file__).resolve().parents[1] / "src" / "reachy_mini_conversation_app" / "people.py"
-    text = src.read_text(encoding="utf-8")
+    text = FacePreview()._page_html().decode("utf-8")
     assert "robotMicPrime" in text
     assert "micSilentGain" in text
     assert "micSilentGain.connect(audioCtx.destination)" in text

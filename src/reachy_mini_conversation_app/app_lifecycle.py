@@ -4,12 +4,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-import numpy as np
-import numpy.typing as npt
-
 from reachy_mini import ReachyMini
-from reachy_mini.reachy_mini import SLEEP_HEAD_POSE
-from reachy_mini.utils.interpolation import distance_between_poses
 from reachy_mini_conversation_app.config import config, set_custom_profile
 from reachy_mini_conversation_app.daemon_api import DaemonApiError, daemon_request
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME, migrate_legacy_profiles
@@ -19,8 +14,6 @@ from reachy_mini_conversation_app.tools.go_to_sleep import GoToSleep
 
 _STOP_CURRENT_APP_PATH = "/api/apps/stop-current-app"
 _STOP_CURRENT_APP_TIMEOUT_S = 2.0
-_SLEEP_HEAD_TRANSLATION_TOLERANCE_M = 0.05
-_SLEEP_HEAD_ROTATION_TOLERANCE_RAD = 0.35
 
 
 def initialize_tools_with_default_fallback(
@@ -83,48 +76,6 @@ def request_stop_current_app(robot: ReachyMini, logger: logging.Logger) -> bool:
         return False
 
     logger.info("Requested current app stop via %s", _STOP_CURRENT_APP_PATH)
-    return True
-
-
-def _is_sleep_head_pose(head_pose: npt.ArrayLike) -> bool:
-    try:
-        current_head_pose: npt.NDArray[np.float64] = np.asarray(head_pose, dtype=np.float64)
-    except (TypeError, ValueError):
-        return False
-
-    if current_head_pose.shape != (4, 4):
-        return False
-
-    pose_distances = distance_between_poses(current_head_pose, SLEEP_HEAD_POSE)
-    translation_distance = float(pose_distances[0])
-    rotation_angle = float(pose_distances[1])
-    return (
-        translation_distance <= _SLEEP_HEAD_TRANSLATION_TOLERANCE_M
-        and rotation_angle <= _SLEEP_HEAD_ROTATION_TOLERANCE_RAD
-    )
-
-
-def wake_up_if_sleeping(robot: ReachyMini, logger: logging.Logger) -> bool:
-    """Wake a sleeping robot, otherwise smoothly settle upright before tracking."""
-    try:
-        head_pose = robot.get_current_head_pose()
-    except Exception as e:
-        logger.warning("Could not read robot pose before startup wake-up check: %s", e)
-        return False
-
-    if not _is_sleep_head_pose(head_pose):
-        logger.info("Settling into the upright startup pose before tracking.")
-        robot.enable_motors()
-        robot.goto_target(head=np.eye(4), body_yaw=0.0, duration=2.0)
-        return False
-
-    logger.info("Robot is in sleep pose; running wake-up movement.")
-    try:
-        robot.enable_motors()
-        robot.wake_up()
-    except Exception as e:
-        logger.error("Failed to run wake-up movement: %s", e)
-        return False
     return True
 
 

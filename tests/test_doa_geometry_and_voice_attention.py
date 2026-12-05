@@ -62,6 +62,10 @@ def test_quiet_proposed_gaze_not_ready() -> None:
 def test_phrase_matching_strong_and_context() -> None:
     assert match_attention_phrase("Hey Reachy, how are you?") is not None
     assert match_attention_phrase("Hey Reachy, how are you?").strength == "strong"
+    assert match_attention_phrase("Hey, Richie!").strength == "strong"
+    assert match_attention_phrase("Hey Luigi") is None
+    assert match_attention_phrase("Eight") is None
+    assert match_attention_phrase("Hey").strength == "context"
     assert match_attention_phrase("Reachy").strength == "name_only"
     assert match_attention_phrase("Richie") is None
     assert match_attention_phrase("Hi") is not None
@@ -141,3 +145,20 @@ def test_diagnostics_mark_historical_speech_not_current() -> None:
     assert diag["last_speech_is_current"] is False
     assert diag["last_speech_angle_rad"] == pytest.approx(1.0)
     assert diag["localization_confidence"] is None
+
+
+@pytest.mark.parametrize(
+    ("text", "strength"),
+    [
+        ("Hey Reachy", "strong"), ("hey richie", "strong"), ("Hey Richey.", "strong"), ("Hi Reachy", "strong"),
+        # Operator decision (2026-12-05): only "Hey Reachy" / "Hey Richie" wake; other mishearings do not.
+        ("Heritage.", None), ("Harry G.", None), ("Hey Ricky", None), ("Hey Reggie.", None), ("Perry Chi", None),
+        ("I love our heritage.", None), ("Ricky is here", None), ("Richie is late", None),
+    ],
+)
+def test_observed_wireless_stt_wake_aliases_are_address_or_whole_utterance_only(text, strength):
+    """Only "Hey Reachy" / "Hey Richie" wake; other mishearings and ordinary speech do not."""
+    from reachy_mini_conversation_app.attention.voice_attention import match_attention_phrase
+
+    match = match_attention_phrase(text)
+    assert (match.strength if match is not None else None) == strength

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, parse_qsl, urlunsplit
 from importlib.resources import files
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import find_dotenv, dotenv_values
 
 
 # Locked profile: set to a profile name (e.g., "astronomer") to lock the app
@@ -89,6 +89,27 @@ logger = logging.getLogger(__name__)
 
 # Removed backend selectors kept in stale robot .env files: warn but ignore them.
 _OBSOLETE_BACKEND_ENV_NAMES = ("BACKEND_PROVIDER", "MODEL_NAME")
+_LAUNCH_SETTINGS = frozenset({
+    "REACHY_MINI_HOST", "REACHY_MINI_CAMERA_HOST", "REACHY_MINI_BROWSER_ONLY_VIDEO",
+    "REACHY_MINI_VISION_SOURCE", "REACHY_MINI_PREVIEW_MODE", "REACHY_MINI_ROBOT_AUDIO",
+    "REACHY_MINI_HEAD_TRACKING", "REACHY_MINI_SUPERVISED_SHADOW", "REACHY_MINI_SUPERVISED_SMOKE_MARKER",
+    "REACHY_MINI_MULTIPARTY_ATTENTION", "REACHY_MINI_SOCIAL_ATTENTION_SHADOW", "REACHY_MINI_SOCIAL_ATTENTION_MOTORS",
+    "REACHY_MINI_SPEECH_DIRECTION", "REACHY_MINI_SPEECH_DIRECTION_REFLECT", "REACHY_MINI_SPEECH_DIRECTION_MOTORS",
+    "REACHY_MINI_VOICE_ATTENTION", "REACHY_MINI_VOICE_ORIENT_HOLD_S",
+    "REACHY_MINI_VOICE_ORIENT_MOTORS", "REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", "REACHY_MINI_PARCS_HOST",
+    "REACHY_MINI_PARCS_SOCIAL_GAZE_MOTORS",
+})
+
+
+def load_app_env(path: str | Path) -> None:
+    """Load saved settings while preserving explicit media and movement launch choices."""
+    for name, value in dotenv_values(path).items():
+        if value is None:
+            continue
+        if name in _LAUNCH_SETTINGS:
+            os.environ.setdefault(name, value)
+        else:
+            os.environ[name] = value
 
 
 def _warn_on_obsolete_backend_env() -> None:
@@ -298,8 +319,7 @@ else:
     dotenv_path = find_dotenv(usecwd=True)
 
     if dotenv_path:
-        # Load .env and override environment variables
-        load_dotenv(dotenv_path=dotenv_path, override=True)
+        load_app_env(dotenv_path)
         logger.info(f"Configuration loaded from {dotenv_path}")
     else:
         logger.warning("No .env file found, using environment variables")

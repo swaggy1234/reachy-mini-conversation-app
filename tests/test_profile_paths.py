@@ -173,10 +173,24 @@ def test_session_greeting_prompt_loads_from_selected_profile(
     assert prompts_mod.get_session_greeting_prompt() == "Greet me like a tiny stage host."
 
 
-def test_session_greeting_prompt_uses_builtin_default_without_profile(
+def test_session_greeting_prompt_uses_packaged_default_without_selection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The no-profile greeting should come from the built-in constant only."""
+    """Keep the packaged greeting used on the default launch path."""
+    monkeypatch.setattr(config, "PROFILES_DIRECTORY", DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", None)
+
+    expected = read_profile_from_directory("default", DEFAULT_PROFILES_DIRECTORY / "default").greeting
+    assert expected
+    assert prompts_mod.get_session_greeting_prompt() == expected
+
+
+def test_session_greeting_prompt_uses_builtin_default_without_profile_greeting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the built-in greeting when packaged metadata omits it."""
+    write_profile("default", tmp_path / "default", "test instructions", [])
+    monkeypatch.setattr(profile_store_mod, "DEFAULT_PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", None)
 
     assert prompts_mod.get_session_greeting_prompt() == prompts_mod.DEFAULT_GREETING_PROMPT

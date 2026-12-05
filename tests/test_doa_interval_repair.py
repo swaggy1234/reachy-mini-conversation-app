@@ -122,3 +122,61 @@ def test_invalid_daemon_payload_does_not_refresh_cache(payload: bytes, monkeypat
     service._poll_once()
     assert service.snapshot().status == "UNAVAILABLE"
     assert not service.snapshot().speech_detected
+
+
+def test_single_speech_flag_seeds_consistent_vad_cluster():
+    history = DoAHistoryBuffer()
+    for stamp, angle, flagged in [(1.1, 1.19, False), (1.3, 1.20, True), (1.5, 1.21, False)]:
+        history.push(angle_rad=angle, speech_detected=flagged, status="LIVE", mono_ts=stamp)
+    options = dict(start=1, end=1.6, now=1.7, head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={})
+    result = assess_interval(history, **options)
+    assert result["speech_flag_count"] == 1
+    assert result["direction_sample_count"] == 3
+    assert "world_yaw_rad" in result
+    history.push(angle_rad=2.5, speech_detected=False, status="LIVE", mono_ts=1.55)
+    assert assess_interval(history, **options)["reason"] == "unstable_direction"
+
+
+@pytest.mark.parametrize(
+    ("raw_angles", "flagged_indices", "expected_side"),
+    [((15, 33, 60), (1,), -1), ((15, 33, 60), (0, 2), -1), ((120, 147, 165), (1,), 1),
+     ((15, 33, 125), (1,), None), ((15, 33, 85), (1,), None), ((15, 33, 60), (), -1),
+     ((15, 33, 85), (), None), ((15, 33, 125), (), None), ((165, 147, 120), (), 1),
+     ((25, 30, 32, 40, 83), (2,), -1), ((25, 30, 32, 40, 83), (4,), None),
+     ((25, 30, 32, 40, 91), (2,), None)],
+)
+def test_wide_wake_interval_only_supplies_a_side_when_all_samples_agree(raw_angles, flagged_indices, expected_side):
+    """Require same-side speech support even when a near-center poll abstains."""
+    history = DoAHistoryBuffer()
+    for index, raw in enumerate(raw_angles):
+        history.push(angle_rad=math.radians(raw), speech_detected=index in flagged_indices,
+                     status="LIVE", mono_ts=1.1 + index * .2)
+    result = assess_interval(
+        history, start=1.0, end=1.95, now=2.0, head_at_start=np.eye(4), head_at_end=np.eye(4),
+        bearings={}, reflect=True,
+    )
+    assert result.get("wake_side") == expected_side
+    assert result["reason"] == ("speech_side_supported" if expected_side is not None else "unstable_direction")
+    assert "world_yaw_rad" not in result
+    assert result["candidate_track_id"] is None
+
+
+@pytest.mark.parametrize(("raw_deg", "head_yaw_deg", "expected_deg"), [(144, 2.2, 56.2), (40, 0, -50), (33, 0, -57)])
+def test_recorded_wireless_side_readings_replay_through_reflection(raw_deg, head_yaw_deg, expected_deg) -> None:
+    """The stationary left and right readings reverse exactly once under reflection."""
+    pose = create_head_pose(yaw=head_yaw_deg, degrees=True).astype(np.float64)
+    observation = dict(
+        start=10.0,
+        end=10.5,
+        now=10.6,
+        head_at_start=pose,
+        head_at_end=pose,
+        bearings={1: math.radians(expected_deg)},
+    )
+    history = _history(math.radians(raw_deg), flagged=True)
+    raw = assess_interval(history, **observation)
+    reflected = assess_interval(history, reflect=True, **observation)
+    assert raw["candidate_track_id"] is None
+    assert reflected["candidate_track_id"] == 1
+    assert reflected["angle_rad"] == pytest.approx(math.radians(raw_deg))
+    assert reflected["world_yaw_rad"] == pytest.approx(math.radians(expected_deg))

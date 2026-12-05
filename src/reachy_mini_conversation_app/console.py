@@ -26,6 +26,7 @@ from reachy_mini_conversation_app.config import (
     HF_DEPLOYED_CONNECTION_MODE,
     HF_REALTIME_CONNECTION_MODE_ENV,
     config,
+    load_app_env,
     get_default_voice,
     get_hf_session_url,
     set_custom_profile,
@@ -39,8 +40,8 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.prompts import get_session_voice, get_session_instructions
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32
-from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+from reachy_mini_conversation_app.startup_settings import read_startup_settings, write_startup_settings
 from reachy_mini_conversation_app.tools.core_tools import initialize_tools
 from reachy_mini_conversation_app.tool_space_routes import register_tool_space_methods
 from reachy_mini_conversation_app.personality_routes import (
@@ -283,6 +284,27 @@ class LocalStream:
             raise
         except Exception as e:
             logger.debug("Active handler shutdown ignored during restart: %s", e)
+
+    def supervised_voice_microphone_ready(self, now: float) -> bool:
+        """Check live SDK input independently of speaker playback."""
+        read = getattr(self.handler, "sdk_microphone_ready", None)
+        return not self._mic_muted and callable(read) and bool(read(now))
+
+    def play_supervised_voice_cue(self) -> bool:
+        """Try optional speaker output without changing the motion worker."""
+        loop = self._asyncio_loop
+        cue = getattr(self.handler, "play_supervised_voice_cue", None)
+        if loop is None or not loop.is_running() or not callable(cue):
+            return False
+        pending = asyncio.run_coroutine_threadsafe(cue(), loop)
+        try:
+            played = bool(pending.result(timeout=3.25))
+        except Exception:
+            pending.cancel()
+            played = False
+        if not played:
+            logger.warning("Optional Follow Voice cue did not complete SDK playback")
+        return played
 
     def _mark_restart_requested(self, reason: str) -> None:
         """Request a backend restart from a synchronous route handler."""
@@ -762,11 +784,9 @@ class LocalStream:
         # Try to load an existing instance .env first (covers subsequent runs)
         if self._instance_path:
             try:
-                from dotenv import load_dotenv
-
                 env_path = Path(self._instance_path) / ".env"
                 if env_path.exists():
-                    load_dotenv(dotenv_path=str(env_path), override=True)
+                    load_app_env(env_path)
                     refresh_runtime_config_from_env()
             except Exception:
                 pass  # Instance .env loading is optional; continue with defaults
@@ -881,11 +901,17 @@ class LocalStream:
         logger.info("User intervention: flushing player queue")
         audio = getattr(self._robot.media, "audio", None)
         if audio is not None:
-            if hasattr(audio, "clear_player") and callable(audio.clear_player):
-                audio.clear_player()
-            elif hasattr(audio, "clear_output_buffer") and callable(audio.clear_output_buffer):
-                # Older SDK without clear_player(); best-effort.
-                audio.clear_output_buffer()
+            clear_player = getattr(audio, "clear_player", None)
+            if not callable(clear_player):
+                clear_player = getattr(audio, "clear_output_buffer", None)
+            if callable(clear_player):
+                clear_player()
+                note_cleared = getattr(self.handler, "note_sdk_playback_cleared", None)
+                if callable(note_cleared):
+                    note_cleared()
+                people = getattr(deps, "people", None)
+                if people is not None:
+                    people.note_direction_audio_flushed()
         # Drain the handler's pending output in place — do NOT replace the
         # queue object, since emit() may be awaiting it (wait_for_item).
         self._drain_output_queue()
@@ -908,8 +934,8 @@ class LocalStream:
         WebRTC Opus → ``/mic_pcm`` bridge (``REACHY_MINI_ROBOT_AUDIO=browser``).
         """
         from reachy_mini_conversation_app.audio.browser_robot_audio import (
-            browser_robot_audio_enabled,
             get_browser_audio_slot,
+            browser_robot_audio_enabled,
         )
 
         input_sample_rate = self._robot.media.get_input_audio_samplerate()
@@ -931,8 +957,8 @@ class LocalStream:
                 "no_media SDK mic — draining Face Insight browser robot Opus bridge → HF STT"
             )
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
-                browser_pcm_to_receive_frame,
                 pcm_int16_energy,
+                browser_pcm_to_receive_frame,
             )
 
             # Digital silence from a muted/empty WebRTC track must NOT be appended
@@ -961,26 +987,47 @@ class LocalStream:
         logger.debug(f"Audio recording started at {input_sample_rate} Hz")
 
         while not self._stop_event.is_set():
-            audio_frame = self._robot.media.get_audio_sample()
-            if audio_frame is not None and not self._mic_muted:
+            media = self._robot.media
+            # Camera recovery briefly removes the shared SDK audio client.
+            # Back off rather than logging and retrying on every event-loop tick.
+            audio_frame = media.get_audio_sample() if getattr(media, "audio", None) is not None else None
+            if audio_frame is None:
+                await asyncio.sleep(0.01)
+                continue
+            if not self._mic_muted:
                 await self.handler.receive((input_sample_rate, audio_frame))
                 self._emit_level("user", audio_frame)
-            await asyncio.sleep(0)  # avoid busy loop
+            await asyncio.sleep(0)
 
     async def play_loop(self) -> None:
-        """Fetch outputs from the handler: log text and play audio frames."""
+        """Play output and advance PARCS only after the SDK queue drains."""
+        audio_client = getattr(self._robot.media, "audio", None)
         while not self._stop_event.is_set():
             handler = self.handler
+            deps = getattr(handler, "deps", None)
+            host = getattr(deps, "parcs_host", None)
             try:
-                handler_output = await asyncio.wait_for(handler.emit(), timeout=0.5)
+                handler_output = await asyncio.wait_for(handler.emit(), timeout=0.1)
             except asyncio.TimeoutError:
+                handler_output = None
+
+            current_audio = getattr(self._robot.media, "audio", None)
+            if isinstance(host, InteractionOrchestrator):
+                now = time.monotonic()
+                if audio_client is not None and audio_client is not current_audio and host.media_interrupted(now):
+                    handler.interrupt_parcs_playback()
+                    self._drain_output_queue()
+                    await handler.stop_parcs_response()
+                    handler_output = None
+                host.settle_playback(now)
+            audio_client = current_audio
+            if handler_output is None:
                 continue
 
-            host = getattr(getattr(handler, "deps", None), "parcs_host", None)
             if isinstance(handler_output, AdditionalOutputs):
                 for msg in handler_output.args:
                     if isinstance(host, InteractionOrchestrator) and msg.get("parcs_audio_boundary"):
-                        host.audio_boundary(time.monotonic())
+                        host.output_finished(time.monotonic())
                         continue
                     content = msg.get("content", "")
                     if isinstance(content, str):
@@ -991,7 +1038,7 @@ class LocalStream:
                         )
 
             elif isinstance(handler_output, tuple):
-                _, audio_data = handler_output
+                sample_rate, audio_data = handler_output
 
                 # Skip empty audio frames
                 if audio_data.size == 0:
@@ -1012,9 +1059,19 @@ class LocalStream:
                 # no_media / browser-only video: no WebRTC speaker path
                 if getattr(self._robot.media, "audio", None) is not None:
                     self._robot.media.push_audio_sample(audio_frame)
+                    note_playback = getattr(handler, "note_sdk_playback", None)
+                    if callable(note_playback) and sample_rate > 0:
+                        note_playback(len(audio_frame) / sample_rate)
+                    people = getattr(deps, "people", None)
+                    if people is not None and sample_rate > 0:
+                        people.note_direction_audio_submitted(len(audio_frame) / sample_rate)
                     if isinstance(host, InteractionOrchestrator):
-                        host.audio_submitted(time.monotonic())
+                        host.audio_submitted(time.monotonic(), duration_s=len(audio_frame) / sample_rate if sample_rate > 0 else 0.0)
                     self._emit_level("assistant", audio_frame)
+                elif isinstance(host, InteractionOrchestrator) and host.media_interrupted(time.monotonic(), receiving_audio=True):
+                    handler.interrupt_parcs_playback()
+                    self._drain_output_queue()
+                    await handler.stop_parcs_response()
 
             else:
                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)
