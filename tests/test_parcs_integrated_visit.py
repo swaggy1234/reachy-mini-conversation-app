@@ -551,7 +551,8 @@ def test_measured_pose_resumes_after_feedback_loss_without_reusing_old_epoch(mon
 @pytest.mark.parametrize(("feedback_interruption", "expected_reason"), [
     ("brief_after_turn", "wake_direction_confirmed"),
     ("long_after_turn", "wake_direction_confirmed"),
-    ("during_turn", "head_pose_feedback_gap"),
+    # Operator decision (2026-12-06): a feedback gap during the utterance is irrelevant while the head is still.
+    ("during_turn", "wake_direction_confirmed"),
 ])
 def test_reflected_right_wake_uses_historical_pose_epoch(monkeypatch, feedback_interruption, expected_reason) -> None:
     """A delayed transcript must preserve the measured endpoints of the live right-side interval."""
@@ -598,12 +599,8 @@ def test_reflected_right_wake_uses_historical_pose_epoch(monkeypatch, feedback_i
         assert tracker._doa_shadow["pose_start_skew_ms"] == 0
         assert abs(tracker._doa_shadow["pose_end_skew_ms"]) < 30
         assert tracker._wake_seek_reason == expected_reason
-        if feedback_interruption != "during_turn":
-            assert tracker._doa_shadow["world_yaw_rad"] == pytest.approx(math.radians(-47))
-        if feedback_interruption != "during_turn":
-            assert tracker._wake_behavior.pending is not None
-        else:
-            assert tracker._wake_behavior.pending is None
+        assert tracker._doa_shadow["world_yaw_rad"] == pytest.approx(math.radians(-47))
+        assert tracker._wake_behavior.pending is not None
         robot.set_target.assert_not_called()
     finally:
         tracker.stop()

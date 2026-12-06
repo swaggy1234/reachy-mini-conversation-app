@@ -7,10 +7,11 @@ from collections.abc import Mapping
 import numpy as np
 from numpy.typing import NDArray
 
-from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
+from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer, majority_cluster
 from reachy_mini_conversation_app.attention.doa_geometry import world_yaw_from_doa
 
-INTERVAL_LOOKBACK_S = 3.5
+# Speech start may be this old when assessed: STT over the robot's Wi-Fi delivers transcripts late (2026-12-06).
+INTERVAL_LOOKBACK_S = 6.0
 
 
 def assess_interval(
@@ -46,6 +47,22 @@ def assess_interval(
         if s.status == "LIVE" and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
     }
     flagged = [s for s in samples.values() if s.speech_detected]
+    held = [
+        s for s in history.samples_in_window(start - INTERVAL_LOOKBACK_S, start)
+        if s.mono_ts < start and s.status == "LIVE" and s.angle_rad is not None
+    ]
+    if flagged and held:
+        # The array holds its last angle between sounds. Leading unflagged polls that still report the
+        # angle held from before this utterance are the previous sound, not the caller
+        # (live 12:33:55: held 75° for ~59 s, then 75, 130*, 130, 130 ...).
+        held_angle = float(max(held, key=lambda s: s.mono_ts).angle_rad)
+        first_flag = min(s.mono_ts for s in flagged)
+        for stamp in sorted(samples):
+            sample = samples[stamp]
+            if stamp >= first_flag or abs(float(sample.angle_rad) - held_angle) > math.radians(1):
+                break
+            del samples[stamp]
+    flagged = majority_cluster(flagged)
     pool = flagged or list(samples.values())
     if len(flagged) == 1:
         # One hardware flag seeds a cluster from distinct polls inside the same VAD turn.
@@ -62,6 +79,8 @@ def assess_interval(
         (round(math.degrees(float(s.angle_rad)), 1), bool(s.speech_detected), stamp in pooled)
         for stamp, s in sorted(samples.items()) if s.angle_rad is not None
     ]
+    result["poll_times_ms"] = [round((stamp - start) * 1000) for stamp in sorted(samples)]
+    result["interval_ms"] = round((end - start) * 1000)
     if len(angles) < (2 if flagged else 3):
         result["reason"] = "too_few_in_window_polls"
         return result
@@ -79,9 +98,9 @@ def assess_interval(
     if head_at_start is None or head_at_end is None:
         result["reason"] = "missing_interval_head_pose"
         return result
-    if not pose_continuous:
-        result["reason"] = "head_pose_feedback_gap"
-        return result
+    # Operator decision (2026-12-06): a feedback gap during the utterance is irrelevant when the measured head
+    # pose at its start and end still agree within 3° (checked next); the bearing stays head-relative.
+    result["pose_feedback_gap"] = not pose_continuous
     delta = head_at_start[:3, :3].T @ head_at_end[:3, :3]
     if not np.all(np.isfinite(delta)) or np.trace(delta) < 1 + 2 * math.cos(math.radians(3)):
         result["reason"] = "head_pose_changed"

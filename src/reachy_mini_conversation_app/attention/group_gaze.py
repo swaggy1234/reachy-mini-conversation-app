@@ -89,7 +89,11 @@ def select_group_gaze(
         and decision.glance_expires is not None
         and decision.glance_started <= now < decision.glance_expires
         and any(
-            person.track_id == decision.glance and person.role in {Role.ATTENTIVE, Role.SIDE}
+            person.track_id == decision.glance and (
+                person.role in {Role.ATTENTIVE, Role.SIDE}
+                # Presenting to the group includes silent audience members (bystanders).
+                or (decision.reason == "presenting_to_group" and person.role == Role.BYSTANDER)
+            )
             for person in decision.people
         )
     ):

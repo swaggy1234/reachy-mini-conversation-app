@@ -997,7 +997,49 @@ class LocalStream:
             if not self._mic_muted:
                 await self.handler.receive((input_sample_rate, audio_frame))
                 self._emit_level("user", audio_frame)
+                self._watch_mic_silence(audio_frame)
             await asyncio.sleep(0)
+
+    # Live 2026-12-06 15:57: the robot mic was healthy (DoA, gain 90) but the WebRTC audio track delivered
+    # ~-75 dBFS digital silence, so STT never heard "Hey Reachy". A real room mic with AGC stays well above this.
+    _MIC_SILENCE_RMS = 5e-4
+    _MIC_SILENCE_WARN_S = 20.0
+
+    def _watch_mic_silence(self, frame: Any) -> None:
+        """Warn when the robot audio stream stays digitally silent (a dead track, not a quiet room)."""
+        now = time.monotonic()
+        try:
+            samples = audio_to_float32(frame)
+            rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0.0
+        except Exception:
+            return
+        if rms >= self._MIC_SILENCE_RMS:
+            if getattr(self, "_mic_silence_warned", False):
+                logger.warning("Robot microphone audio is back (rms %.4f); speech recognition can hear again", rms)
+            self._mic_silent_since, self._mic_silence_warned = None, False
+            return
+        since = getattr(self, "_mic_silent_since", None)
+        if since is None:
+            self._mic_silent_since = now
+            return
+        if now - since >= self._MIC_SILENCE_WARN_S and now - getattr(self, "_mic_silence_warn_at", float("-inf")) >= 60.0:
+            # A quiet room is also near-silent. Only a robot array that flags speech while the stream stays
+            # silent proves the audio link is dead.
+            try:
+                from reachy_mini_conversation_app.attention.doa_history import get_doa_history
+
+                heard = sum(1 for sample in get_doa_history().samples_in_window(since, now) if sample.speech_detected)
+            except Exception:
+                heard = 0
+            if heard < 3:
+                return
+            self._mic_silence_warn_at, self._mic_silence_warned = now, True
+            logger.warning(
+                "Robot microphone audio has been digitally silent for %.0f s (rms %.5f) while the robot's array "
+                "detected speech %d times: speech recognition cannot hear wake calls. Restart the app to reconnect "
+                "audio if it does not return.",
+                now - since, rms, heard,
+            )
 
     async def play_loop(self) -> None:
         """Play output and advance PARCS only after the SDK queue drains."""

@@ -4,64 +4,64 @@
     "title": "People and Robot Collaborative Systems Lab",
     "url": "https://parcslab.fyi/",
     "topic": "overview",
-    "terms": "mission introduction overview what lab PARCS Northeastern",
-    "text": "PARCS Lab at Northeastern University investigates how robots and intelligent systems can collaborate to provide useful real-world services. Its methods include design research, studies of human behavior, and technical development."
+    "terms": "mission introduction overview what lab PARCS Northeastern Khoury does study goal about",
+    "text": "PARCS Lab, the People and Robot Collaborative Systems Lab at Northeastern University's Khoury College of Computer Sciences, studies how robots can work with other robots and intelligent systems to provide meaningful services to people in real-world settings, through a combination of design research, behavioral studies, and technical advancements. Its research sits at the intersection of human-robot interaction, collaborative autonomy, and machine learning."
+  },
+  {
+    "id": "projects",
+    "title": "PARCS Lab research projects",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "overview",
+    "terms": "research projects ongoing selected list areas work topics past does do",
+    "text": "Ongoing projects: sequential human interaction with multiple robots; at-home technologies to assist older adults aging in place; algorithms and systems in multi-robot human-robot interaction; tools and materials to support real-world research; human perception of multi-robot systems; and leveraging other intelligent systems, such as screens and smart home sensors, in human-robot interaction. Past projects: assistive navigation robots in complex indoor spaces, and robots in society."
   },
   {
     "id": "handoffs",
     "title": "Sequential Human Interaction with Multiple-Robots",
     "url": "https://parcslab.fyi/research/",
     "topic": "multi-robot",
-    "terms": "multi robot multiple robots relay coordination task handoff transition second robot",
-    "text": "The lab studies interactions that move from one robot to another. Its work includes classifying interaction patterns, designing robot-to-robot communication and strategies for joining an existing interaction, and field deployment."
+    "terms": "multi robot multiple robots relay coordination task handoff transition second robot sequential one after another taxonomy talk each other person transfer HRI 2021 HRI 2019 ICMI 2022 RO-MAN 2024 field",
+    "text": "People will likely interact with multiple robots, because the first robot lacks a capability, because it is more efficient, or because a service needs several robots. PARCS designs sequential interaction, where a person works with robots one after another as they hand off tasks. The lab created a taxonomy for this space (HRI 2021), studied how robots should talk to each other (HRI 2019), created strategies for a robot joining an existing one-on-one interaction (ICMI 2022), and deployed the system in the field (RO-MAN 2024)."
   },
   {
     "id": "collaboration",
     "title": "Algorithms and Systems in Multi-Robot Human-Robot Interaction",
     "url": "https://parcslab.fyi/research/",
     "topic": "multi-robot",
-    "terms": "multi robot multiple robots algorithms reinforcement learning constraints collaboration",
-    "text": "The lab explores incorporating human instructions and constraints into multi-agent reinforcement learning. It also collaborates with RIVeR lab on methods for a second robot to join an assistive arm during a task that requires two hands."
+    "terms": "multi robot multiple robots algorithms reinforcement learning constraints collaboration commands complexity RIVeR",
+    "text": "Adding more robots to a human-robot interaction increases its complexity, so the lab asks what new algorithms and systems are needed to make robots work better together. It explores integrating human commands and constraints into multi-agent reinforcement learning (preprint), and, with the RIVeR lab, created a method for a second robot to join an existing interaction to help a robot arm complete bimanual tasks (ISRR 2026)."
   },
   {
     "id": "join",
     "title": "JOIN paper",
     "url": "https://arxiv.org/abs/2606.11151",
     "topic": "multi-robot",
-    "terms": "JOIN paper ISRR bimanual bi manual assistive manipulation arm grasp arms second robot",
-    "text": "JOIN studies how a second robot can join an assistive arm for bimanual manipulation. The paper describes a method grounded in the first robot's existing grasp."
+    "terms": "JOIN paper ISRR bimanual bi manual assistive manipulation arm grasp arms second robot pot steer",
+    "text": "JOIN studies how a second robot can join an assistive arm for bimanual manipulation, with a method grounded in the first robot's existing grasp. The project image shows two robots collaborating to steer a pot. It was accepted to ISRR 2026, in collaboration with the RIVeR lab."
+  },
+  {
+    "id": "mavic",
+    "title": "Robust Instruction Compliance in Cooperative Multi-Agent Reinforcement Learning",
+    "url": "https://arxiv.org/abs/2605.12655",
+    "topic": "multi-robot",
+    "terms": "MAVIC instruction compliance reinforcement learning cooperative multi agent policy interruption human commands",
+    "text": "The authors propose MAVIC, a learning method designed to help cooperating agents respond to changing instructions while preserving performance on their original task. The evidence is from cooperative multi-agent environments."
+  },
+  {
+    "id": "intelligent-systems",
+    "title": "Leveraging Other Intelligent Systems in Human-Robot Interaction",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "multi-robot",
+    "terms": "intelligent systems screens touch screen display smart home sensors attention Stretch fridge milk efficiency HRI 2020",
+    "text": "Future human-robot interactions will likely happen alongside other intelligent systems, such as screens and smart home sensors. PARCS demonstrated an HRI system that uses a co-located 50-inch touch screen and manages a user's attention between the robot and the screen (HRI 2020 late-breaking report). Ongoing work explores how robots can use knowledge from smart home sensors to work more efficiently, for example a Stretch robot reaching for milk in a fridge that has a smart-home door sensor."
   },
   {
     "id": "home",
     "title": "At-Home Technologies for Aging in Place",
     "url": "https://parcslab.fyi/research/",
     "topic": "aging-in-place",
-    "terms": "home older adults elderly seniors aging privacy sensors display AI CARING",
-    "text": "With AI-CARING collaborators, PARCS is developing an always-on home display that supports older adults. Privacy-preserving sensors provide information about the home state. The lab describes long-term evaluation as ongoing."
-  },
-  {
-    "id": "deployment",
-    "title": "Tools for real-world HRI research",
-    "url": "https://parcslab.fyi/research/",
-    "topic": "deployment",
-    "terms": "public field deployment checklist safety real world evaluation",
-    "text": "The lab helped develop an expert-informed public deployment checklist to identify issues researchers may encounter when evaluating robots around people in real settings."
-  },
-  {
-    "id": "team",
-    "title": "PARCS Lab team",
-    "url": "https://parcslab.fyi/team/",
-    "topic": "team",
-    "terms": "team lead professor faculty principal investigator PI Zhi Tan director leads",
-    "text": "The lab's team page lists Zhi Tan as principal investigator and includes doctoral, master's, and undergraduate researchers and alumni."
-  },
-  {
-    "id": "news",
-    "title": "PARCS Lab news, August 2026",
-    "url": "https://parcslab.fyi/news/",
-    "topic": "news",
-    "terms": "news announcement 2026 NSF REU undergraduate summer site AI robotics at home",
-    "text": "In August 2026, the lab announced an NSF award for a three-year AI & Robotics at Home REU site at Northeastern. The announcement identifies Ariel Hamlin as co-principal investigator. The announcement does not give application deadlines."
+    "terms": "home older adults elderly seniors aging privacy sensors display AI CARING always on screen pantry DIS 2025",
+    "text": "With other AI-CARING researchers, PARCS takes a user-centric approach to systems that tackle challenges older adults face at home. The lab provides real-time support through an always-on home display (DIS 2025), a screen in a 3D-printed case that can sit on a pantry shelf, conditioned on the home state measured by privacy-preserving sensors (preprint). Long-term evaluation is in progress."
   },
   {
     "id": "reminders",
@@ -72,19 +72,83 @@
     "text": "This preprint studies how people can specify smart-home reminders in everyday language. Its system turns spoken or written requests into rules built from time, activities, sensors, and home state."
   },
   {
-    "id": "mavic",
-    "title": "Robust Instruction Compliance in Cooperative Multi-Agent Reinforcement Learning",
-    "url": "https://arxiv.org/abs/2605.12655",
-    "topic": "multi-robot",
-    "terms": "MAVIC instruction compliance reinforcement learning cooperative multi agent policy interruption",
-    "text": "The authors propose MAVIC, a learning method designed to help cooperating agents respond to changing instructions while preserving performance on their original task. The evidence is from cooperative multi-agent environments."
+    "id": "deployment",
+    "title": "Tools for real-world HRI studies",
+    "url": "https://hripublicdeploymentchecklist.github.io/",
+    "topic": "deployment",
+    "terms": "public field deployment checklist safety real world evaluation pitfalls expert informed tools materials",
+    "text": "Robots and AI are becoming part of daily life, so it matters to bring research out of the lab into the real world. PARCS created an expert-informed HRI Public Deployment Checklist (preprint) that researchers can use to identify potential pitfalls. It is organized in three columns, Robot, Human, and Public, each listing topics researchers should be aware of."
+  },
+  {
+    "id": "publications",
+    "title": "PARCS Lab publications and venues",
+    "url": "https://scholar.google.com/citations?hl=en&user=vReuqbIAAAAJ&view_op=list_works&sortby=pubdate",
+    "topic": "deployment",
+    "terms": "publications papers google scholar venues conferences published HRI DIS ICMI ISRR IROS ASSETS RO-MAN",
+    "text": "The full publication list is on Google Scholar. Papers cited on the research page appeared at HRI (2018, 2019, 2020, 2021, 2026), DIS (2019, 2025), ICMI 2022, RO-MAN (2018, 2024), IROS 2019, ASSETS (2019, 2021), and ISRR 2026, plus preprints on arXiv."
   },
   {
     "id": "multi-robot-perception",
     "title": "Human Perception of Multi-Robot Systems",
     "url": "https://parcslab.fyi/research/",
     "topic": "perception",
-    "terms": "human perception perceive robot identities bodies embodiment presence DIS 2019 HRI 2026",
-    "text": "PARCS Lab studies how people perceive robots when a robot identity moves between or coexists in multiple bodies, and when two identities control different parts of a robot."
+    "terms": "human perception perceive robot identities bodies embodiment presence identity jumping co-existing DIS 2019 HRI 2026 Stretch two brains",
+    "text": "Unlike a person, a robot's presence or identity is not restricted to one body. PARCS studies how users perceive different configurations, from robot identities jumping between and co-existing in multiple bodies (DIS 2019) to two identities controlling different parts of one robot (HRI 2026), shown as a Hello Robot Stretch with one brain for the head and one for the arm."
+  },
+  {
+    "id": "navigation",
+    "title": "Assistive Navigation Robots in Complex Indoor Spaces (past project)",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "past-projects",
+    "terms": "past navigation visual impairment blind indoor guide mobile robots stationary manipulator gripper spherical robots IROS 2019 ASSETS help people navigate navigating guide guidance accessibility",
+    "text": "A past project: indoor navigation in complex, unfamiliar spaces is hard for people with visual impairments. PARCS explored how different robots could help, designing algorithms for mobile robots (IROS 2019, ASSETS 2021 late-breaking report), stationary manipulators whose gripper has a ridge to point direction and a button (ASSETS 2019), and small spherical robots (RO-MAN 2018)."
+  },
+  {
+    "id": "society",
+    "title": "Robots in Society (past project)",
+    "url": "https://parcslab.fyi/research/",
+    "topic": "past-projects",
+    "terms": "past society anthropomorphize Mars rover Opportunity Oppy bystander intervention abuse HRI 2018 HRI 2020",
+    "text": "A past project with collaborators: how people anthropomorphize robots they have never met, such as NASA's Mars rover Opportunity, nicknamed Oppy (HRI 2020), and how robots can prompt bystanders to intervene when the robot is physically abused (HRI 2018)."
+  },
+  {
+    "id": "team",
+    "title": "PARCS Lab team",
+    "url": "https://parcslab.fyi/team/",
+    "topic": "team",
+    "terms": "team lead professor faculty principal investigator PI director leads members students PhD masters undergraduate who works people Reina Szeyi Chan Wo Wei Willy Lin Drake Moore Taskin Padir Srijan Pokharel Julee Chung Arushi Aggarwal Shlok Nanani",
+    "text": "Principal investigator: Zhi Tan. PhD students: Reina Szeyi Chan; Wo Wei (Willy) Lin; Drake Moore (co-advised with Taskin Padir). Master's students: Srijan Pokharel and Julee Chung. Undergraduate students: Arushi Aggarwal and Shlok Nanani."
+  },
+  {
+    "id": "alumni",
+    "title": "PARCS Lab alumni",
+    "url": "https://parcslab.fyi/team/",
+    "topic": "team",
+    "terms": "alumni former members past students co-op assistant Sujendra Gharat Matt Cheng Yueran Jia Maya Lampi Xiaobin Jaden Mei",
+    "text": "Alumni: Sujendra Gharat, MS research assistant 2024 to 2025; and Spring 2026 undergraduate co-ops Matt Cheng, Yueran Jia, Maya Lampi, and Xiaobin (Jaden) Mei."
+  },
+  {
+    "id": "zhi-tan",
+    "title": "Zhi Tan, Assistant Professor",
+    "url": "https://parcslab.fyi/people/zhi-tan/",
+    "topic": "team",
+    "terms": "Zhi Tan professor assistant background education degree Carnegie Mellon CMU Georgia Tech postdoc Wisconsin Madison email contact bio",
+    "text": "Zhi Tan is an Assistant Professor of Computer Science at Northeastern's Khoury College of Computer Sciences, working on human-robot interaction: how autonomous robots can collaborate with multiple robots and other embodied systems to assist diverse users. Previously a postdoctoral fellow with the NSF AI Institute AI-CARING at Georgia Tech, he received a PhD in Robotics from Carnegie Mellon University (2021) and a BS in Computer Sciences from the University of Wisconsin-Madison (2015). Email: zhi.tan@northeastern.edu."
+  },
+  {
+    "id": "news",
+    "title": "PARCS Lab news, August 2026",
+    "url": "https://parcslab.fyi/news/",
+    "topic": "news",
+    "terms": "news announcement 2026 NSF REU undergraduate summer site AI robotics at home grant ISRR accepted August",
+    "text": "August 2026: the lab's paper on how a second robot should join an assistive arm for bimanual tasks was accepted to ISRR 2026. Also in August 2026, the lab was awarded an NSF grant to run a three-year REU site on AI and Robotics at Home at Northeastern, with co-PI Ariel Hamlin and projects from faculty across the college. The announcement does not give application deadlines."
+  },
+  {
+    "id": "news-june",
+    "title": "PARCS Lab news, June 2026",
+    "url": "https://parcslab.fyi/news/",
+    "topic": "news",
+    "terms": "news June 2026 high school students Young Scholar Program NVIDIA academic grant GPUs hardware edge local models",
+    "text": "June 2026: the lab hosted two local high school students over the summer through Northeastern's Young Scholar Program, and received hardware support from NVIDIA's Academic Grant Program. The GPUs will help move the lab's robots to run on edge or local models."
   }
 ]

@@ -54,24 +54,64 @@ def voice_orient_motors_enabled() -> bool:
 # Explicit STT aliases for the robot name (conservative; not broad fuzzy matching).
 # "richie" is only accepted inside an address phrase (Hey/Hi/Hello …) so casual
 # uses of the name "Richie" do not wake the robot.
+# Operator decision (2026-12-06): accept every rendering of "Hey/Hi Reachy" the STT produces.
+# Many entries were observed in live transcripts ("Hey Ricky", "Hey RG", "Hey Luigi", "her reggie").
 _ROBOT_NAME_ALIASES = (
-    "reachy",
-    "reachie",
-    "reechy",
-    "riachi",
-    "richie",  # common STT for "Reachy" — address-phrase only ("Hey Richie")
-    "richey",
+    "reachy", "reachie", "reechy", "reechie", "reachee", "reachi", "reachey", "reach e",
+    "riachi", "rechi", "rachi", "retchy", "roachy",
+    "richie", "ritchie", "richy", "richey", "ritchy", "richi", "ritchi",
+    "ricky", "rickie", "rikki", "ricki", "ricci",
+    "reggie", "reggi", "regi", "reg", "rg", "r g", "rishi", "ruchi", "luigi", "lu jing", "lujing",
 )
-_ROBOT_NAME_RE = "(?:" + "|".join(re.escape(a) for a in _ROBOT_NAME_ALIASES) + ")"
-# Bare robot name without "Richie" (too common as a person name).
+# Any "r + vowel(s) + (t)ch + ending" name after a greeting (Rachie, Reechy, Ritchie, Roachy, Ruchie ...).
+_ROBOT_NAME_PATTERN = r"r[aeiouy]{1,3}t?ch(?:ie|ee|ey|y|i|e)"
+_ROBOT_NAME_RE = (
+    "(?:" + "|".join(re.escape(a) for a in sorted(set(_ROBOT_NAME_ALIASES), key=len, reverse=True))
+    + "|" + _ROBOT_NAME_PATTERN + ")"
+)
+# Greeting renderings ("hey" is often transcribed as "hay", "a", "her", "okay").
+_GREETING_RE = r"(?:hey|hay|hei|heh|hey there|hi|hiya|hello|hallo|helo|yo|oi|ey|eh|a|her|okay|ok)"
+# Bare robot name without "Richie" (too common as a person name) — a weaker name-only match.
 _BARE_ROBOT_NAME_RE = r"(?:reachy|riachi|reachie|reechy)"
+# Whole utterances that are garbled "Hey Reachy" / "Reachy" (only when that is all that was said).
+_WHOLE_UTTERANCE_WAKES = frozenset({
+    "reachy", "richie", "ritchie", "ricky", "reggie", "rg", "reachie", "reechy", "riachi",
+    "harry g", "harry gee", "harry ji", "hairy g", "harry chi", "hairy chi", "every g", "every gee",
+    "perry chi", "perry g", "her reggie", "her richie", "here richie", "energy", "hurry g", "hurry chi",
+    "黑人机", "嘿瑞奇", "嘿里奇", "嘿 reachy", "嘿 richie",
+})
+
+
+def strip_wake_prefix(text: str) -> str | None:
+    """Return what follows a leading wake phrase ("" for a bare wake), or None without one."""
+    stripped = (text or "").strip()
+    if _whole_utterance_wake(stripped):
+        return ""
+    sep = r"[\s,!.?–—-]*"
+    match = (
+        re.match(rf"^{_GREETING_RE}[\s,!.]+{_ROBOT_NAME_RE}\b{sep}", stripped, re.IGNORECASE)
+        or re.match(_VOCATIVE, stripped, re.IGNORECASE)
+        or re.match(rf"^hey\b{sep}", stripped, re.IGNORECASE)
+    )
+    return None if match is None else stripped[match.end():].strip()
 
 # Strong: clear address phrases. Name-only: bare Reachy/Riachi (not Richie).
 # Context: short greetings only when idle.
+# Direct address with the name first: "Richie, look who's here." (live 16:15:41). STT marks the vocative
+# with a comma; "Richie is my friend" has none and stays ordinary speech.
+_VOCATIVE = rf"^\s*{_ROBOT_NAME_RE}\s*[,!][\s,!.]*"
 _STRONG = (
-    # Operator decision (2026-12-05): only "Hey Reachy" / "Hey Richie" (and spelling variants) wake it.
-    rf"\b(?:hey|hi|hello)[\s,]+{_ROBOT_NAME_RE}\b",
+    rf"\b{_GREETING_RE}[\s,!.]+{_ROBOT_NAME_RE}\b",
+    _VOCATIVE,
 )
+
+
+def _utterance_key(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+|[一-鿿]+", (text or "").casefold().replace("'", "")))
+
+
+def _whole_utterance_wake(text: str) -> bool:
+    return _utterance_key(text) in _WHOLE_UTTERANCE_WAKES
 _NAME_ONLY = (
     rf"\b{_BARE_ROBOT_NAME_RE}\b",
 )
@@ -92,7 +132,7 @@ def short_utterance_wake_enabled() -> bool:
 def is_wake_phrase(text: str) -> bool:
     """Return True only for an explicit "Hey Reachy" address phrase (or a verified STT alias)."""
     lower = re.sub(r"\s+", " ", re.sub(r"[‘’´`]", "'", text or "")).strip().lower()
-    return any(re.search(pat, lower, flags=re.IGNORECASE) for pat in _STRONG)
+    return _whole_utterance_wake(text) or any(re.search(pat, lower, flags=re.IGNORECASE) for pat in _STRONG)
 
 
 @dataclass(frozen=True)
@@ -116,6 +156,8 @@ def match_attention_phrase(text: str) -> PhraseMatch | None:
     normalized = re.sub(r"[‘’´`]", "'", raw)
     normalized = re.sub(r"\s+", " ", normalized).strip()
     lower = normalized.lower()
+    if _whole_utterance_wake(normalized):
+        return PhraseMatch(phrase=lower, strength="strong", pattern="whole_utterance_alias")
     for pat in _STRONG:
         m = re.search(pat, lower, flags=re.IGNORECASE)
         if m:

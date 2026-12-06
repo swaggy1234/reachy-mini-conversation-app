@@ -1,6 +1,7 @@
 """Host state and the adapter from dialogue events to social attention inputs."""
 
 from __future__ import annotations
+import logging
 import os
 import time
 from enum import StrEnum
@@ -9,7 +10,9 @@ from collections import deque
 from dataclasses import dataclass
 
 from .knowledge import load_index
-from .tour_intent import TOPICS, invitation_reply, is_topic_reference, visitor_intent, words
+
+logger = logging.getLogger(__name__)
+from .tour_intent import TOPICS, addresses_audience, invitation_reply, is_topic_reference, visitor_intent, words
 from .visitor_arrival import DISPATCH_TIMEOUT, MAX_FRAME_GAP, OFFER_TIMEOUT, VisitorArrival, VisitorOffer
 from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence
 
@@ -71,6 +74,7 @@ class PARCSHostController:
         self.question: str | None = None
         self.addressee: int | None = None
         self.audience = "group"
+        self.cohost_request = False  # The latest question asked Reachy to address the others (co-host).
         self.playback = "idle"
         self.history: deque[dict[str, object]] = deque(maxlen=80)
         self.sources: tuple[str, ...] = ()
@@ -384,6 +388,12 @@ class InteractionOrchestrator:
 
             supported = self._speaker or self._directional_speaker
             host.addressee = supported[0] if supported and 0 <= now - supported[1] <= 3.0 else None
+            host.cohost_request = addresses_audience(text)
+            if host.cohost_request:
+                # Co-host: the speaker asked Reachy to address the others, so the answer goes to the group.
+                host.addressee = None
+                host.record("cohost_request", now, text=text)
+                logger.info("PARCS host co-host request: addressing the group (%r)", text)
             host.audience = "person" if host.addressee is not None else "group"
             host.question, host.intent, host.sources = text, intent, ()
             if intent in {"end", "decline"}:
@@ -441,7 +451,10 @@ class InteractionOrchestrator:
                 host.topic, host.intent, host.question = hits[0].topic, "topic", pending[0]
                 host.state = HostState.INTRO if host.topic == "overview" else HostState.EXPLORING
                 speaker = pending[2]
-                host.addressee = speaker[0] if speaker and 0 <= now - speaker[1] <= 3 else None
+                host.cohost_request = addresses_audience(pending[0])
+                if host.cohost_request:
+                    logger.info("PARCS host co-host request: addressing the group (%r)", pending[0])
+                host.addressee = speaker[0] if speaker and 0 <= now - speaker[1] <= 3 and not host.cohost_request else None
                 host.audience = "person" if host.addressee is not None else "group"
                 host.planned_options = tuple(key for key in TOPICS if key != host.topic)[:2]
                 host.record("visitor_activated", now, intent="grounded_semantic_activation", topic=host.topic)
@@ -655,6 +668,7 @@ class InteractionOrchestrator:
                 "question": host.question,
                 "addressee": host.addressee,
                 "audience": host.audience,
+                "cohost_request": host.cohost_request,
                 "playback": host.playback,
                 "sources": list(host.sources),
                 "history": list(host.history),
@@ -666,8 +680,24 @@ def host_enabled() -> bool:
     return os.getenv("REACHY_MINI_PARCS_HOST", "0") == "1"
 
 
+_HOST_IDENTITY = (
+    "\nYou are Reachy, the robot host of the PARCS Lab at Northeastern University (parcslab.fyi). "
+    "Speech recognition often mishears the lab's name: 'park slide', 'parks lab', 'park lab', 'parts lab', "
+    "'perks lab' or 'parks' near 'lab' all mean the PARCS Lab. Never say you do not know what the PARCS Lab is; "
+    "call parcs_lookup for anything about the lab, its people, projects, papers, or news. "
+    "People wake you with 'Hey Reachy', which is often transcribed as 'Hey Richie', 'Hey Ricky', or similar. "
+    "Treat those as your name being called correctly: never correct the speaker's pronunciation; just respond. "
+    "When someone asks you to look around or see who is here, your body already turns to look at everyone by "
+    "itself: say something short like 'Let me see who's here!' and never claim you cannot move or look around."
+)
+
+
 def host_instructions(interaction: InteractionOrchestrator) -> str:
     """Guide the single realtime model while keeping knowledge in tool results."""
+    return _HOST_IDENTITY + _host_state_instructions(interaction)
+
+
+def _host_state_instructions(interaction: InteractionOrchestrator) -> str:
     state = interaction.snapshot()
     if state["state"] in {HostState.OFF, HostState.STOPPED}:
         return (
@@ -687,7 +717,9 @@ def host_instructions(interaction: InteractionOrchestrator) -> str:
         f"\nYou are hosting PARCS Lab. State: {state['state']}. Depth: {state['depth']}. "
         f"Visitor intent: {state['intent']}. Current topic: {state['topic']}. Previous topic: {state['previous_topic']}. "
         f"Completed topics: {state['progress']}. Offered choices for reference: {state['options']}. "
-        "Use parcs_lookup before factual claims. For an ordinal, yes, or tell me more, use the resolved current "
+        + ("A co-host asked you to address the visitors: speak to the whole group (them, not the person who asked), "
+           "warmly and briefly, as a guide presenting to an audience. " if state.get("cohost_request") else "")
+        + "Use parcs_lookup before factual claims. For an ordinal, yes, or tell me more, use the resolved current "
         "topic rather than searching for the literal short reply. Answer a specific question first. "
         "Speak in short, approachable segments, with one concrete example when supported. "
         + (

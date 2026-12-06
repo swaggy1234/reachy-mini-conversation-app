@@ -76,11 +76,11 @@ def test_short_utterance_wakes_while_listening_but_redirect_needs_the_phrase(mon
     from reachy_mini_conversation_app.attention.voice_attention import is_wake_phrase, match_attention_phrase
 
     monkeypatch.setenv("REACHY_MINI_WAKE_SHORT_UTTERANCE", "1")
-    for heard in ("Perry Chi", "Here you go.", "hello"):
+    for heard in ("Here you go.", "hello"):
         match = match_attention_phrase(heard)
         assert match is not None and match.strength == "strong"
         assert not is_wake_phrase(heard)
     assert match_attention_phrase("What is that thing over there?") is None
     assert is_wake_phrase("Hey Reachy, how are you?") and is_wake_phrase("hey richie")
     monkeypatch.setenv("REACHY_MINI_WAKE_SHORT_UTTERANCE", "0")
-    assert match_attention_phrase("Perry Chi") is None
+    assert match_attention_phrase("Here you go.") is None

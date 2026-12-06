@@ -84,6 +84,8 @@ from reachy_mini_conversation_app.multiparty_attention import (
     multiparty_attention_enabled,
 )
 from reachy_mini_conversation_app.attention.doa_history import get_doa_history
+from reachy_mini_conversation_app.attention.presenter import PresenterSweep
+from reachy_mini_conversation_app.attention.group_framing import GroupFraming, SurveySweep
 from reachy_mini_conversation_app.identity.confirmation import ConfirmationOutcome
 from reachy_mini_conversation_app.identity_observability import (
     CameraHealth,
@@ -166,6 +168,15 @@ _INTRODUCTION = re.compile(
     r"\b(?P<prefix>my name is|my name's|i am|i'm)\s+(?P<name>[\w'-]+(?:\s+[\w'-]+){0,2})$",
     re.IGNORECASE,
 )
+# "Hey Reachy, look who's here" and similar: pan across the room to find everyone before choosing the gaze.
+_SURVEY_REQUEST = re.compile(
+    r"\b(?:(?:look|see|check)(?: and see)?(?: at)? who(?:'s|s| is| are)? (?:here|around|with us|there)"
+    r"|who(?:'s|s| is| are) (?:here|around)|look around|look at (?:every(?:one|body)|us all|all of us)"
+    r"|(?:find|meet|greet|say hi to|say hello to) every(?:one|body))\b",
+    re.IGNORECASE,
+)
+_SURVEY_REQUEST_S = 40.0  # A survey asked for in a wake call waits this long for the turn to find the caller.
+_HANDOFF_INTRODUCTION_S = 30.0  # A wake turn to behind can take ~25 s before the face handoff.
 _NOT_NAMES = {
     "a",
     "an",
@@ -190,6 +201,59 @@ _NOT_NAMES = {
     "interested",
     "so",
     "very",
+    "sure",
+    "just",
+    "saying",
+    "able",
+    "talking",
+    "done",
+    "glad",
+    "excited",
+    "joking",
+    "kidding",
+    "serious",
+    "confused",
+    "lost",
+    "new",
+    "also",
+    "still",
+    "really",
+    "like",
+    "gonna",
+    "about",
+    "from",
+    "with",
+    "in",
+    "at",
+    "on",
+    "over",
+    "thinking",
+    "telling",
+    "asking",
+    "wondering",
+    "curious",
+    "afraid",
+    "aware",
+    "right",
+    "wrong",
+    "busy",
+    "late",
+    "early",
+    "sick",
+    "cold",
+    "hot",
+    "pretty",
+    "kind",
+    "super",
+    "totally",
+    "actually",
+    "literally",
+    "only",
+    "always",
+    "never",
+    "basically",
+    "probably",
+    "definitely",
 }
 
 
@@ -265,17 +329,51 @@ class _TrackingSink(Protocol):
 
     def set_exclusive_group_gaze(self, enabled: bool) -> None: ...
 
+    def adopt_visible_face(self, person: int, timestamp: float) -> bool: ...
+
     def clear_tracking_aim(self, *, preserve_offscreen: bool = False) -> None: ...
 
     def refresh_offscreen_camera(self, captured_at: float) -> None: ...
 
     def note_detection_frame(self, captured_at: float) -> None: ...
 
+    def update_tracking_world(
+        self, person: int, yaw: float, timestamp: float, *, group_selected: bool = False, operator_mode: str | None = None,
+    ) -> bool: ...
+
     def head_tracking_enabled(self) -> bool: ...
 
     def set_head_tracking(self, enabled: bool) -> bool:
         """Optional: enable/disable face-follow (emergency stop uses False)."""
         ...
+
+
+_WAKE_PHRASE_WINDOW_S = 2.5  # Longer speech segments are narrowed to where the wake phrase was said.
+_WAKE_PHRASE_PAD_S = 0.8
+
+
+def _wake_phrase_window(text: str, start: float, end: float) -> tuple[float, float]:
+    """Narrow a long VAD segment to the wake phrase, so nearby chatter does not set the bearing.
+
+    Live 15:33:09: background talk merged with "Hey Richie" into one 10.6 s segment (stale, mixed directions).
+    The phrase's character position in the transcript approximates its time in the segment; a pad covers
+    uneven speech rate. Short segments are returned unchanged.
+    """
+    if end - start <= _WAKE_PHRASE_WINDOW_S or not text:
+        return start, end
+    from reachy_mini_conversation_app.attention.voice_attention import _ROBOT_NAME_RE, _GREETING_RE
+
+    lower = text.casefold()
+    match = re.search(rf"\b{_GREETING_RE}[\s,!.]+{_ROBOT_NAME_RE}\b", lower) or re.search(rf"\b{_ROBOT_NAME_RE}\b", lower)
+    if match is None:
+        return start, end
+    span = end - start
+    a = start + span * match.start() / len(lower) - _WAKE_PHRASE_PAD_S
+    b = start + span * match.end() / len(lower) + _WAKE_PHRASE_PAD_S
+    a, b = max(start, a), min(end, b)
+    if b - a < 1.2:  # Keep enough polls for a stable bearing.
+        a, b = max(start, b - 1.2), min(end, a + 1.2)
+    return a, b
 
 
 class PeopleGaze:
@@ -354,6 +452,14 @@ class PeopleGaze:
         self._doa_head_start: NDArray[np.float64] | None = None
         self._doa_head_end: NDArray[np.float64] | None = None
         self._doa_self_speech_until = 0.0
+        # Co-host mode: remembered audience bearings, so the host can present to people now out of view.
+        self._presenter = PresenterSweep()
+        self._pending_introduction: tuple[str, str, float] | None = None
+        self._group_framing = GroupFraming()
+        # Body ±110° plus the 48.7° neck, less a margin: the ~87° camera then covers the full circle.
+        self._survey = SurveySweep(reach_rad=math.radians(148))
+        self._survey_requested_at: float | None = None
+        self._face_dwell: dict[int, tuple[float, float]] = {}  # track -> first seen continuously (listening-state adoption)
         self._direction_playout_until = 0.0
         self._doa_shadow: dict[str, object] = {}
         # Supervised test: after one successful voice step, block further voice turns
@@ -812,12 +918,139 @@ class PeopleGaze:
             raise IdentityStoreError("Personal memory needs one identified speaker; ask who is speaking.")
         return self._identity_store.forget_fact(owner, query)
 
+    def _begin_introduction_locked(
+        self, name: str, track: PersonTrack, visible: list[PersonTrack], text: str, sole_unknown: bool = False,
+        handoff: bool = False,
+    ) -> None:
+        """Label ``track`` with an introduced name and enroll its face. ``self._lock`` held."""
+        scene = (track.id, track.appearance_generation)
+        if (
+            not self._speech_scene_captured
+            or self._speech_person == scene
+            or self._speech_face_crop is not None
+            or self._speech_directions == {scene}
+            # The newcomer was already in view when the turn began (same face, same generation).
+            or (sole_unknown and scene in self._speech_attendees)
+            # The wake turn found the caller who introduced themselves in the wake call.
+            or handoff
+            # Everyone else in view during the turn is already recognized under another name, so the new name
+            # belongs to this face even if the gaze moved meanwhile (live 16:04:47, "I'm Joe" beside Sraghvi).
+            or self._only_unrecognized_in_turn_locked(track, name)
+        ) and (self._enrollment_future is None or self._enrollment_future.done()):
+            self._introduction = (name, *scene, time.monotonic())
+            candidate_crop = self._face_crops.get(track.id)
+            if candidate_crop is None:
+                candidate_crop = self._latest_face_crop if len(visible) == 1 else None
+            if self._identity_store is not None and candidate_crop is not None:
+                crop = candidate_crop.copy()
+                self._identity_error = "Face profile save is pending; do not claim it is saved yet."
+                provisional = track.identity_name is None
+                blocked = False
+                if provisional:
+                    owner = self._identity_owner_locked(name=name)
+                    if owner is not None and owner.id != track.id:
+                        blocked = True
+                        logger.info(
+                            "[Vision] Person %s intro as %s blocked — held by Person %s",
+                            track.id,
+                            name,
+                            owner.id,
+                        )
+                        get_observatory().emit(
+                            "identity_conflict",
+                            "intro_exclusivity_reject",
+                            track_id=track.id,
+                            display_name=name,
+                            detail={"held_by_track": owner.id},
+                        )
+                        self._identity_error = (
+                            f"{name!r} is already confirmed on another visible person."
+                        )
+                    else:
+                        track.identity_name = name
+                        track.identity_seen_at = time.monotonic()
+                if not blocked:
+                    logger.info(
+                        "[Vision] Person %s introducing as %s (provisional=%s)",
+                        track.id,
+                        name,
+                        provisional,
+                    )
+                    self._enrollment_future = self._face_executor.submit(
+                        self._enroll_introduction,
+                        self._introduction,
+                        crop,
+                        text,
+                        # Same-scene crop from speech start: reject if another face replaced them.
+                        self._speech_face_crop
+                        if self._speech_scene_captured and self._speech_person == scene
+                        else None,
+                        provisional,
+                    )
+            else:
+                logger.warning(
+                    "Self-introduction %r ignored: no face crop for person %s",
+                    name,
+                    track.id,
+                )
+        else:
+            logger.warning(
+                "Self-introduction %r ignored: speaker changed during the speech turn",
+                name,
+            )
+
+    def _only_unrecognized_in_turn_locked(self, track: PersonTrack, name: str) -> bool:
+        """True when ``track`` is unrecognized and every other face seen this turn is someone else by name."""
+        if track.identity_name is not None:
+            return False
+        scene = (track.id, track.appearance_generation)
+        current = {(t.id, t.appearance_generation): t for t in self._tracks}
+        for other_scene in self._speech_attendees:
+            if other_scene == scene:
+                continue
+            other = current.get(other_scene)
+            known = other.identity_name if other is not None else self._speech_attendees.get(other_scene)
+            if known is None or known.casefold() == name.casefold():
+                return False
+        return True
+
+    def _label_handoff_face(self) -> None:
+        """Give a name introduced in the wake call to the face the wake turn handed off to."""
+        face_id = getattr(self._movement_manager, "voice_trial_face_id", None)
+        with self._lock:
+            pending, self._pending_introduction = self._pending_introduction, None
+            if pending is None:
+                return
+            name, text, said_at = pending
+            if time.monotonic() - said_at > _HANDOFF_INTRODUCTION_S:
+                logger.info("Self-introduction %r expired before the wake turn found a face", name)
+                return
+            visible = [t for t in self._tracks if t.visible and time.monotonic() - t.last_seen < 0.5]
+            track = next((t for t in visible if t.id == face_id), None)
+            if track is None:
+                logger.warning("Self-introduction %r not applied: handoff face %s is not visible", name, face_id)
+                return
+            if track.identity_name is not None and track.identity_name.casefold() != name.casefold():
+                logger.warning(
+                    "Self-introduction %r not applied: face %s is recognized as %s", name, track.id, track.identity_name,
+                )
+                return
+            logger.info("Self-introduction %r applied to the wake caller's face %s", name, track.id)
+            self._begin_introduction_locked(name, track, visible, text, handoff=True)
+
     def hear(self, text: str, *, observe_wake: bool = True) -> None:
         """Handle a greeting, self-introduction, and this identified person's speech note."""
         if self._movement_manager is not None and re.search(r"\b(?:hi|hey|hello)[, ]+reachy\b", text, re.IGNORECASE):
             self._movement_manager.request_face_search()
         if observe_wake:
             self.observe_voice_attention(text)
+        if _SURVEY_REQUEST.search(text):
+            from reachy_mini_conversation_app.attention.voice_attention import strip_wake_prefix
+
+            # With the robot's name it is always a request; without it, only while already engaged (group gaze).
+            if strip_wake_prefix(text) is not None or self._operator_gaze_mode == "social":
+                self._survey_requested_at = time.monotonic()
+                logger.info("Look-around requested (%r): surveying the room for everyone", text)
         introduction = None
         for clause in re.split(r"[.,;!?]|\s+and\s+", text, flags=re.IGNORECASE):
             introduction = _INTRODUCTION.search(clause.strip())
@@ -825,9 +1058,14 @@ class PeopleGaze:
                 break
         if introduction is not None and (
             introduction["prefix"].casefold() == "my name is"
-            or introduction["name"].split()[0].casefold() not in _NOT_NAMES
+            or (
+                introduction["name"].split()[0].casefold() not in _NOT_NAMES
+                # "I'm speaking / trying / looking" describe an activity, not a name (live 16:32:08).
+                and not introduction["name"].split()[0].casefold().endswith("ing")
+            )
         ):
-            name = introduction["name"].strip()
+            # Stutters repeat the prefix ("I'm I'm Shrug B" -> "Shrug B").
+            name = re.sub(r"^(?:(?:i'm|i am|im|my name is)\s+)+", "", introduction["name"].strip(), flags=re.IGNORECASE)
             if not self._face_identity:
                 with self._lock:
                     self._identity_error = (
@@ -845,10 +1083,40 @@ class PeopleGaze:
                         if track.visible and time.monotonic() - track.last_seen < 0.5
                     ]
                     track = self._speaker_track_locked(time.monotonic())
+                    deferred = False
+                    from reachy_mini_conversation_app.attention.voice_attention import strip_wake_prefix
+
+                    if (
+                        # Attribution by being the only face in view does not count for a wake call.
+                        (track is None or (len(visible) == 1 and not self._speech_directions and self._voice_name is None))
+                        and strip_wake_prefix(text) is not None
+                        and getattr(self._movement_manager, "supervised_voice_trial", False) is True
+                        # Only when this call actually started a wake turn (live 16:04:18: none did, the name waited
+                        # for a handoff that never came).
+                        and self._wake_behavior.pending is not None
+                    ):
+                        # "Hey Reachy, I'm Joe": the caller may be outside the view. The face the wake turn
+                        # hands off to is the speaker; label it then (live 15:36:24).
+                        self._pending_introduction = (name, text, time.monotonic())
+                        logger.info("Self-introduction %r came with a wake call: labelling the face the turn finds", name)
+                        track, visible, deferred = None, [], True
                     if track is None and len(visible) == 1:
                         # Sole visible face is acceptable; multi-face without attribution is not.
                         track = visible[0]
-                    if track is None:
+                    sole_unknown = False
+                    if track is None and len(visible) >= 2:
+                        # A new name belongs to the one face nobody knows yet: an already recognized person
+                        # does not introduce themselves under a different name (live 15:36:24, "I'm Joe"
+                        # beside a recognized face). Never relabels a known face.
+                        unknown = [t for t in visible if t.identity_name is None]
+                        if len(unknown) == 1 and all(
+                            t.identity_name.casefold() != name.casefold() for t in visible if t.identity_name
+                        ):
+                            track, sole_unknown = unknown[0], True
+                            logger.info("Self-introduction %r attributed to the only unrecognized face %s", name, track.id)
+                    if deferred:
+                        pass
+                    elif track is None:
                         logger.warning(
                             "Self-introduction %r ignored: need reliable speaker attribution "
                             "(visible=%s, directions=%s). Dominant-face enrollment fallback removed.",
@@ -857,74 +1125,7 @@ class PeopleGaze:
                             len(self._speech_directions),
                         )
                     else:
-                        scene = (track.id, track.appearance_generation)
-                        if (
-                            not self._speech_scene_captured
-                            or self._speech_person == scene
-                            or self._speech_face_crop is not None
-                            or self._speech_directions == {scene}
-                        ) and (self._enrollment_future is None or self._enrollment_future.done()):
-                            self._introduction = (name, *scene, time.monotonic())
-                            candidate_crop = self._face_crops.get(track.id)
-                            if candidate_crop is None:
-                                candidate_crop = self._latest_face_crop if len(visible) == 1 else None
-                            if self._identity_store is not None and candidate_crop is not None:
-                                crop = candidate_crop.copy()
-                                self._identity_error = "Face profile save is pending; do not claim it is saved yet."
-                                provisional = track.identity_name is None
-                                blocked = False
-                                if provisional:
-                                    owner = self._identity_owner_locked(name=name)
-                                    if owner is not None and owner.id != track.id:
-                                        blocked = True
-                                        logger.info(
-                                            "[Vision] Person %s intro as %s blocked — held by Person %s",
-                                            track.id,
-                                            name,
-                                            owner.id,
-                                        )
-                                        get_observatory().emit(
-                                            "identity_conflict",
-                                            "intro_exclusivity_reject",
-                                            track_id=track.id,
-                                            display_name=name,
-                                            detail={"held_by_track": owner.id},
-                                        )
-                                        self._identity_error = (
-                                            f"{name!r} is already confirmed on another visible person."
-                                        )
-                                    else:
-                                        track.identity_name = name
-                                        track.identity_seen_at = time.monotonic()
-                                if not blocked:
-                                    logger.info(
-                                        "[Vision] Person %s introducing as %s (provisional=%s)",
-                                        track.id,
-                                        name,
-                                        provisional,
-                                    )
-                                    self._enrollment_future = self._face_executor.submit(
-                                        self._enroll_introduction,
-                                        self._introduction,
-                                        crop,
-                                        text,
-                                        # Same-scene crop from speech start: reject if another face replaced them.
-                                        self._speech_face_crop
-                                        if self._speech_scene_captured and self._speech_person == scene
-                                        else None,
-                                        provisional,
-                                    )
-                            else:
-                                logger.warning(
-                                    "Self-introduction %r ignored: no face crop for person %s",
-                                    name,
-                                    track.id,
-                                )
-                        else:
-                            logger.warning(
-                                "Self-introduction %r ignored: speaker changed during the speech turn",
-                                name,
-                            )
+                        self._begin_introduction_locked(name, track, visible, text, sole_unknown)
         with self._lock:
             if self._turn_transcript != text:
                 self._note_saved = False
@@ -982,6 +1183,8 @@ class PeopleGaze:
             pose_start_skew_ms = pose_end_skew_ms = None
             if speech_window is not None:
                 start, end = speech_window
+            if start is not None and end is not None:
+                start, end = _wake_phrase_window(text, start, end)
             if adapter is not None:
                 # Look up both historical endpoints before comparing with the current motor feedback epoch.
                 start_pose = adapter.pose_sample_near(start, after=float("-inf")) if start is not None else None
@@ -1114,6 +1317,14 @@ class PeopleGaze:
                 self._wake_behavior.set_wake(None)
                 self._last_wake_proposal = None
                 verdict = evaluate_motor_evidence(event, supported_side=side is not None)
+                if (
+                    not verdict["accepted"] and verdict["decision"] == "reject_weak_interval_doa"
+                    and int(self._doa_shadow.get("speech_flag_count") or 0) >= 2
+                    and self._doa_shadow.get("world_yaw_rad") is not None
+                ):
+                    # The live correlation missed the firmware flag, but the utterance's own in-window polls carry
+                    # agreeing speech flags (live 16:31:47: 3 of 6 flagged at 36-40°): that is speech-correlated.
+                    verdict = {**verdict, "accepted": True, "decision": "accept_interval_speech_flags"}
                 self._wake_seek_reason = (
                     "matched_caller_face" if event.target_kind == "visible_face"
                     else "ambiguous_faces" if self._doa_shadow.get("reason") == "ambiguous_faces"
@@ -1121,8 +1332,11 @@ class PeopleGaze:
                     else str(self._doa_shadow.get("reason", "missing_interval_pose"))
                 )
                 logger.info(
-                    "Wake direction decision=%s interval_reason=%s side=%s polls(deg,flag,pooled)=%s",
+                    "Wake direction decision=%s interval_reason=%s side=%s polls(deg,flag,pooled)=%s "
+                    "poll_times_ms=%s interval_ms=%s speech_age_s=%s end_age_s=%s",
                     self._wake_seek_reason, self._doa_shadow.get("reason"), side, self._doa_shadow.get("polls"),
+                    self._doa_shadow.get("poll_times_ms"), self._doa_shadow.get("interval_ms"),
+                    None if start is None else round(now - start, 2), None if end is None else round(now - end, 2),
                 )
                 if (
                     may_seek_caller and seek_yaw is not None and state.speech_start_mono is not None
@@ -1298,6 +1512,59 @@ class PeopleGaze:
         result = limits() if callable(limits) else {}
         return result if isinstance(result, dict) else {}
 
+    _FACE_ADOPT_DWELL_S = 1.0
+
+    def _maybe_adopt_visible_face(self, bearings: dict[int, float], now: float) -> None:
+        """While Follow Voice listens, a face held in view for ~1 s starts gaze tracking (no wake needed)."""
+        # track -> (first seen, last seen); a face missing for a few frames keeps its dwell.
+        dwell = {track: seen for track, seen in self._face_dwell.items() if now - seen[1] <= 0.6}
+        for track in bearings:
+            dwell[track] = (dwell.get(track, (now, now))[0], now)
+        self._face_dwell = dwell
+        pending = self._wake_behavior.pending
+        if pending is not None and now > pending.deadline + 1.0:
+            # A finished or expired wake must not block adoption forever (live 13:13:32-13:14:13). Only the
+            # pending request is dropped; an active acquisition is untouched (MovementManager also refuses
+            # adoption while a woken turn is running).
+            self._wake_behavior.set_wake(None)
+            pending = None
+        if self._operator_gaze_mode != "voice" or not self._face_dwell or pending is not None:
+            if self._face_dwell and now - getattr(self, "_adopt_log_at", float("-inf")) >= 5.0:
+                self._adopt_log_at = now
+                logger.info(
+                    "Face adoption skipped: gaze_mode=%s wake_pending=%s",
+                    self._operator_gaze_mode, self._wake_behavior.pending is not None,
+                )
+            return
+        adopt = getattr(self._movement_manager, "adopt_visible_face", None)
+        if not callable(adopt):
+            return
+        candidates = [(seen[0], track) for track, seen in self._face_dwell.items() if track in bearings]
+        if not candidates:
+            return
+        since, track = min(candidates)
+        if now - since >= self._FACE_ADOPT_DWELL_S:
+            adopt(track, now)
+
+    def _play_wake_chirp(self) -> None:
+        """Curiosity: a short rising "hm?" from the robot speaker when a wake turn starts (REACHY_MINI_WAKE_CHIRP)."""
+        if os.environ.get("REACHY_MINI_WAKE_CHIRP", "1").strip() != "1":
+            return
+        media = getattr(self._robot, "media", None)
+        if media is None or not callable(getattr(media, "play_sound", None)):
+            return
+        sound = Path(__file__).with_name("sounds") / "curious_chirp.wav"
+        # The robot's microphones hear the chirp: treat it like the robot's own speech for the sound bearing.
+        self._doa_self_speech_until = max(self._doa_self_speech_until, time.monotonic() + 1.0)
+
+        def play() -> None:
+            try:
+                media.play_sound(str(sound))  # Uploads once, then plays on the robot (HTTP): off the detector thread.
+            except Exception as exc:  # A missing chirp must never affect the turn.
+                logger.warning("Wake chirp unavailable: %s", exc)
+
+        threading.Thread(target=play, daemon=True, name="wake-chirp").start()
+
     def _submit_wake_locked(
         self, wake: WakeRequest, captured_at: float, head_pose: NDArray[np.float64] | None,
         visible_ids: set[int], source: str,
@@ -1341,6 +1608,8 @@ class PeopleGaze:
         )
         if not (result.get("published") or (shadow and result.get("ok"))):
             return
+        if result.get("published") and not shadow:
+            self._play_wake_chirp()
         self._wake_seek_reason = "wake_side_confirmed" if wake.side is not None else "wake_direction_confirmed"
         self._last_wake_proposal = {
             "mono": now, "bounded_yaw_deg": result["commanded_yaw_deg"],
@@ -3181,6 +3450,9 @@ class PeopleGaze:
                             )
                         except Exception:
                             logger.debug("Capture-time bearing unavailable for %s", track.id, exc_info=True)
+                self._presenter.observe(bearings, now)
+                self._group_framing.observe(bearings, now, surveying=self._survey.active)
+                self._maybe_adopt_visible_face(bearings, now)
                 direction = self._speech_direction.propose(
                     get_doa_history().samples_in_window(now - 0.9, now),
                     bearings,
@@ -3233,6 +3505,7 @@ class PeopleGaze:
                 or (isinstance(search_deadline, float) and now < search_deadline)
             )
             caller = None
+            sole_side_caller = None
             if acquiring_face and acquisition is not None:
                 ambiguous_direction = evidence_packet.overlapping or (
                     direction is not None
@@ -3240,8 +3513,12 @@ class PeopleGaze:
                 )
                 if observed_at > acquisition.started_at and not ambiguous_direction:
                     if acquisition.caller_bearing is None:
-                        # A search direction alone does not establish who spoke.
+                        # A search direction alone does not establish who spoke, unless the turn found
+                        # exactly one fresh face (MovementManager still requires it on the wake side).
                         caller = directional_target if directional_target in bearings else None
+                        fresh_ids = [track.id for track in visible if track.last_seen >= now and track.id in bearings]
+                        if caller is None and directional_target is None and len(visible) == 1 and len(fresh_ids) == 1:
+                            caller = sole_side_caller = fresh_ids[0]
                     else:
                         caller = acquire_voice_face(acquisition.caller_bearing, bearings)
                 # During the handoff, acoustic and visual candidates must agree if both exist.
@@ -3410,6 +3687,7 @@ class PeopleGaze:
                 self._group_gaze_enabled = self._speech_direction_motors = True
                 self._wake_behavior.cancel()
             logger.info("Follow Voice handed off to group gaze tracking")
+            self._label_handoff_face()
         operator_mode = self._operator_gaze_mode
         group_enabled = self._group_gaze_enabled
         social_motors = self._parcs_social_gaze_motors if operator_mode is None else operator_mode == "social"
@@ -3484,8 +3762,77 @@ class PeopleGaze:
                 self._last_multiparty["social_actuation"] = {"target": group.target, "reason": group.reason}
                 self._last_multiparty["actual_gaze_track_id"] = group.target
                 selected = selected_face_aim(group, fresh_faces)
-                faces = [selected] if selected is not None else []
                 preferred = group.target
+                if acquiring_face and sole_side_caller is not None and caller == directional_target == sole_side_caller and group.target is None:
+                    # The wake turn found its caller silent (e.g. listening to the reply): hand off to it.
+                    selected, preferred = fresh_faces.get(caller), caller
+                faces = [selected] if selected is not None else []
+            # Co-host mode: while the host speaks to the group, look toward the remembered audience (even out
+            # of view) with short looks back at the co-host, then return to the co-host.
+            present_target = None
+            if operator_mode == "social" and group_enabled:
+                present_target = self._presenter.target(
+                    now,
+                    presenting=bool(host_context is not None and host_context.group_addressed),
+                    partner=social_decision.primary if social_decision is not None else None,
+                )
+                if present_target is not None and self._last_multiparty is not None:
+                    self._last_multiparty["social_actuation"] = {"target": present_target[0], "reason": "presenting_to_audience"}
+            # Look-around survey: pan across everything body and head can face, remembering every face seen.
+            group_glance = group.glance
+            if operator_mode == "social" and group_enabled:
+                requested = self._survey_requested_at
+                if requested is not None:
+                    self._survey_requested_at = None
+                    measured = self._head_feedback.current_sample(time.monotonic())
+                    if now - requested <= _SURVEY_REQUEST_S and measured is not None:
+                        self._survey.start(float(measured.yaw), now)
+                        logger.info("Look-around survey started from %.0f°", math.degrees(float(measured.yaw)))
+                    else:
+                        logger.info("Look-around survey skipped: %s", "no head feedback" if measured is None else "request expired")
+                was_active = self._survey.active
+                survey_yaw = self._survey.step(now)
+                if survey_yaw is not None:
+                    group_glance = None
+                    present_target = (-300, survey_yaw)
+                    aim_observed_at = observed_at  # Planned from remembered bearings, not the social decision.
+                    self._last_multiparty["social_actuation"] = {"target": -300, "reason": "group_survey"}
+                if was_active and not self._survey.active:
+                    found = self._group_framing.people(now)
+                    logger.info(
+                        "Look-around survey finished: %d %s found; gaze mode %s", found,
+                        "person" if found == 1 else "people",
+                        "individual" if found <= 1 else "group",
+                    )
+            elif self._survey.active:
+                # A new wake (gaze mode back to voice) or a mode change ends the survey; replies and glances do not.
+                self._survey.cancel()
+                logger.info("Look-around survey cancelled: gaze mode %s, group gaze %s", operator_mode, group_enabled)
+            # Group framing: centre everyone in view, or look back and forth when the group is too wide.
+            if operator_mode == "social" and group_enabled and present_target is None and not acquiring_face:
+                speaker = social_decision.speech_aim_track_id if social_decision is not None else None
+                # A live voice bearing (not the robot's own playback) lets a talker outside the view take the gaze.
+                speech_yaw = (
+                    direction.world_yaw_rad
+                    if direction is not None and direction.evidence in {"vad_direction", "firmware_direction"}
+                    and not self._responding else None
+                )
+                framing = self._group_framing.plan(
+                    fresh_faces, width, now, speaker=speaker, speech_yaw=speech_yaw, responding=bool(self._responding),
+                )
+                if framing is not None:
+                    group_glance = None
+                    if framing.pixel is not None:
+                        faces, preferred = [(framing.target, *framing.pixel)], framing.target
+                    elif framing.world_yaw is None and framing.target in fresh_faces:
+                        faces, preferred = [fresh_faces[framing.target]], framing.target
+                    elif framing.world_yaw is not None:
+                        present_target = (framing.target, framing.world_yaw)
+                        # Remembered bearings stay valid through a camera stall; the social decision's own
+                        # observation time can lag behind it and silently block the aim (live 16:27:40-45).
+                        aim_observed_at = observed_at
+                    self._last_multiparty["social_actuation"] = {"target": framing.target, "reason": f"group_{framing.kind}"}
+                    self._last_multiparty["actual_gaze_track_id"] = framing.target
             with self._tracking_publish_lock:
                 if (
                     self._movement_manager is not None
@@ -3506,7 +3853,13 @@ class PeopleGaze:
                         # The social policy must confirm the matched caller before handing off to visual tracking.
                         preferred = caller if caller == directional_target == shadow.target else None
                         faces = [shadow_aim] if preferred is not None and shadow_aim is not None else []
-                    if predates_wake or (not faces and (group_enabled or acquiring_face)):
+                    if present_target is not None:
+                        if self._movement_manager.update_tracking_world(
+                            present_target[0], present_target[1], aim_observed_at,
+                            group_selected=group_enabled, operator_mode=operator_mode,
+                        ):
+                            self._metrics.tracking_publishes += 1
+                    elif predates_wake or (not faces and (group_enabled or acquiring_face)):
                         if self._operator_offscreen and acquisition is not None:
                             self._movement_manager.refresh_offscreen_camera(observed_at)
                         elif group_enabled:
@@ -3518,7 +3871,7 @@ class PeopleGaze:
                     ):
                         self._movement_manager.update_tracking_faces(
                             faces, aim_observed_at, result.head_pose, preferred_person=preferred,
-                            group_glance=group.glance, group_selected=group_enabled, operator_mode=operator_mode,
+                            group_glance=group_glance, group_selected=group_enabled, operator_mode=operator_mode,
                             **({"matched_wake_caller": acquiring_face and caller is not None and caller == directional_target == preferred}
                                if getattr(self._movement_manager, "supervised_voice_trial", False) is True else {}),
                         )
@@ -3770,6 +4123,7 @@ class PeopleGaze:
             want_landmarks = _face_backend() == "insightface" and frame is not None
         except Exception:
             want_landmarks = False
+        failed = 0
         for person, generation, crop, box in crops:
             if crop is None:
                 continue
@@ -3792,14 +4146,18 @@ class PeopleGaze:
                     store.score_face_profiles(embedding=embedding) if named_profiles else []
                 )
             except IdentityStoreError as exc:
-                with self._lock:
-                    self._identity_error = str(exc)
+                # One unusable crop (far, blurred or side-on face) must not stop the other faces in this frame
+                # from being recognized (live 16:18-16:20: every pass aborted on one crop, nobody was named).
                 now = time.monotonic()
-                self._face_retry_at = now + 2.0
+                failed += 1
                 if now - self._last_face_error_log >= 10.0:
-                    logger.warning("Face recognition unavailable: %s", exc)
+                    logger.warning("Face recognition skipped one face (%s of %s this pass): %s", failed, len(crops), exc)
                     self._last_face_error_log = now
-                return
+                if failed == sum(1 for crop_row in crops if crop_row[2] is not None):
+                    with self._lock:
+                        self._identity_error = str(exc)
+                    self._face_retry_at = now + 2.0
+                continue
             ranked = self._identity.rank_scores(scores) if scores else None
             with self._lock:
                 track = next(
@@ -3945,8 +4303,9 @@ class PeopleGaze:
         self, track: PersonTrack, embedding: NDArray[np.float32]
     ) -> bool:
         """If this face matches a remembered Person id, reuse that id instead of keeping a new one."""
-        # Do not merge someone who already has a confident name onto another identity.
-        if track.identity_name is not None and track.identity_id is not None:
+        # Do not merge anyone who already has a name onto another identity: it wipes the name (live 16:27:43,
+        # "Person 2 re-identified as Person 3" erased the just-introduced Joe, whose track had no identity_id).
+        if track.identity_name is not None:
             return False
         visible_ids = {item.id for item in self._tracks if item.visible and item.id != track.id}
         best_id: int | None = None

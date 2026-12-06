@@ -118,7 +118,7 @@ def test_arrival_only_firmware_flag_cannot_arm_motor(monkeypatch: pytest.MonkeyP
 def test_invalid_daemon_payload_does_not_refresh_cache(payload: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
     """Strict JSON type and range checks keep invalid reads out of the live cache."""
     service = SharedDoAService("http://example.invalid/api/state/doa")
-    monkeypatch.setattr(service._opener, "open", lambda *args, **kwargs: BytesIO(payload))
+    monkeypatch.setattr(service, "_fetch", lambda: payload)
     service._poll_once()
     assert service.snapshot().status == "UNAVAILABLE"
     assert not service.snapshot().speech_detected
@@ -180,3 +180,82 @@ def test_recorded_wireless_side_readings_replay_through_reflection(raw_deg, head
     assert reflected["candidate_track_id"] == 1
     assert reflected["angle_rad"] == pytest.approx(math.radians(raw_deg))
     assert reflected["world_yaw_rad"] == pytest.approx(math.radians(expected_deg))
+
+
+@pytest.mark.parametrize(
+    ("polls", "expected_deg"),
+    [
+        # 2026-12-06 11:44:31: two agreeing speech-flagged polls and one stray room echo (~108°).
+        ([(110.0, False), (38.0, True), (35.0, True), (35.0, False), (108.0, True)], 36.5),
+        # 11:44:52: speech-flagged polls scattered (35/75/110): no majority, still rejected.
+        ([(68.0, False), (35.0, True), (89.0, False), (75.0, True), (75.0, False), (110.0, True)], None),
+    ],
+)
+def test_a_majority_of_speech_flagged_polls_outvotes_a_stray_echo(polls, expected_deg):
+    history = DoAHistoryBuffer()
+    for index, (deg, flagged) in enumerate(polls):
+        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=1.1 + index * .2)
+    result = assess_interval(
+        history, start=1.0, end=1.1 + len(polls) * .2, now=2.5, head_at_start=np.eye(4), head_at_end=np.eye(4),
+        bearings={},
+    )
+    if expected_deg is None:
+        assert result["reason"] == "unstable_direction" and "world_yaw_rad" not in result
+    else:
+        assert result["direction_sample_count"] == 2
+        assert math.degrees(result["angle_rad"]) == pytest.approx(38.0) or math.degrees(result["angle_rad"]) == pytest.approx(35.0)
+        assert "world_yaw_rad" in result
+
+
+def test_speech_interval_correlation_drops_a_stray_echo_by_majority():
+    history = DoAHistoryBuffer()
+    for index, (deg, flagged) in enumerate([(110.0, False), (38.0, True), (35.0, True), (35.0, False), (108.0, True)]):
+        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=10.1 + index * .2)
+    result = correlate_doa_for_speech_interval(history, speech_start_mono=10.0, speech_end_mono=11.1, transcript_mono=11.3)
+    assert result["reason"] == "doa_matched_speech_interval" and result["speech_sample_count"] == 2
+    assert result["angle_span_rad"] <= math.radians(10)  # Passes the 0.7 rad consistency gate.
+
+
+@pytest.mark.parametrize("stale_deg", [75.0, 90.0])
+def test_held_angle_before_first_speech_flag_does_not_veto_a_clear_wake(stale_deg):
+    """Live 12:33:55: the array held 75° from earlier sound, then flagged the caller at 130°."""
+    import math
+    import numpy as np
+    from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
+
+    history = DoAHistoryBuffer()
+    for i in range(8):  # The array held the previous sound's angle before the caller spoke.
+        history.push(angle_rad=math.radians(stale_deg), speech_detected=False, status="LIVE", mono_ts=97.0 + 0.4 * i)
+    polls = [(stale_deg, False), (130.0, True), (130.0, False), (130.0, False), (130.0, False), (130.0, False)]
+    for i, (deg, flag) in enumerate(polls):
+        history.push(angle_rad=math.radians(deg), speech_detected=flag, status="LIVE", mono_ts=100.116 + 0.25 * i)
+    result = assess_interval(history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4),
+                             head_at_end=np.eye(4), bearings={})
+    assert result["reason"] != "unstable_direction"
+    assert result["head_relative_yaw_rad"] == pytest.approx(math.radians(-40))
+
+
+def test_unflagged_angle_after_speech_still_counts_against_stability():
+    import math
+    import numpy as np
+    from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
+
+    history = DoAHistoryBuffer()
+    polls = [(130.0, True), (130.0, False), (40.0, False), (40.0, False), (130.0, False)]
+    for i, (deg, flag) in enumerate(polls):
+        history.push(angle_rad=math.radians(deg), speech_detected=flag, status="LIVE", mono_ts=100.1 + 0.25 * i)
+    result = assess_interval(history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4),
+                             head_at_end=np.eye(4), bearings={})
+    assert result["reason"] == "unstable_direction"
+
+
+def test_long_segment_is_narrowed_to_the_wake_phrase():
+    """Live 15:33:09: background talk merged with "Hey Richie" into one 10.6 s VAD segment."""
+    from reachy_mini_conversation_app.people import _wake_phrase_window
+
+    text = "there are so many teams and Kansas City made a bunch of trades this year, hey, richie"
+    a, b = _wake_phrase_window(text, 100.0, 110.6)
+    assert 108.0 < a < b <= 110.6 and b - a <= 3.5
+    a, b = _wake_phrase_window("Hey Reachy, can you tell them about the PARCS lab and its projects please", 100.0, 106.0)
+    assert a == 100.0 and b < 102.5
+    assert _wake_phrase_window("Hey Reachy", 100.0, 101.5) == (100.0, 101.5)

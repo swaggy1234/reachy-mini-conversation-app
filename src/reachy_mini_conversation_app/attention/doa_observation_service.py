@@ -12,6 +12,7 @@ verified speaker identity.
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
@@ -21,6 +22,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
 from typing import Literal
+from urllib.parse import urlsplit
 from urllib.request import Request
 
 DoAStatus = Literal["LIVE", "STALE", "UNAVAILABLE"]
@@ -164,6 +166,9 @@ class SharedDoAService:
         self._in_flight = False
         self._backoff_s = 0.0
         self._opener = urllib.request.build_opener()
+        # One kept-alive connection: opening a new TCP connection per poll stalled ~10% of reads for
+        # 1-3 s on the robot's Wi-Fi (connection-setup retries), starving wake-direction history.
+        self._conn: http.client.HTTPConnection | None = None
 
     @property
     def is_running(self) -> bool:
@@ -299,9 +304,7 @@ class SharedDoAService:
         timed_out = False
         payload: dict | None = None
         try:
-            req = Request(self.url, method="GET")
-            with self._opener.open(req, timeout=self.timeout_s) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+            raw = json.loads(self._fetch().decode("utf-8"))
             if isinstance(raw, dict):
                 payload = raw
             else:
@@ -387,8 +390,34 @@ class SharedDoAService:
                 )
             except Exception:
                 pass
-            # Bounded exponential backoff after failures (caps at 5s).
-            self._backoff_s = min(5.0, max(self.interval_s, (self._backoff_s or self.interval_s) * 2.0))
+            # A timeout is a transient Wi-Fi stall: retry at the normal pace on a fresh connection so a
+            # single hiccup does not blank a whole wake phrase. Other failures back off (caps at 5s).
+            if timed_out:
+                self._backoff_s = 0.0
+            else:
+                self._backoff_s = min(5.0, max(self.interval_s, (self._backoff_s or self.interval_s) * 2.0))
+
+    def _fetch(self) -> bytes:
+        parts = urlsplit(self.url)
+        if parts.scheme != "http" or not parts.hostname:
+            req = Request(self.url, method="GET")
+            with self._opener.open(req, timeout=self.timeout_s) as resp:
+                return resp.read()
+        path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        try:
+            if self._conn is None:
+                self._conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=self.timeout_s)
+            self._conn.request("GET", path)
+            resp = self._conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                raise urllib.error.URLError(f"HTTP {resp.status}")
+            return body
+        except Exception:
+            if self._conn is not None:
+                self._conn.close()
+            self._conn = None
+            raise
 
 
 _SERVICES: dict[str, SharedDoAService] = {}

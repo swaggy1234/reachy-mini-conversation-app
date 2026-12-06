@@ -75,8 +75,9 @@ _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 
 def _parcs_wake_remainder(transcript: str) -> str | None:
     """Return the question after a recognized, leading wake phrase."""
-    match = re.match(r"^hey\b[\s,!.?–—-]*(?:reachy\b[\s,!.?–—-]*)?", transcript.strip(), re.IGNORECASE)
-    return None if match is None else transcript.strip()[match.end():].strip()
+    from reachy_mini_conversation_app.attention.voice_attention import strip_wake_prefix
+
+    return strip_wake_prefix(transcript)
 
 
 class _InputAudioClock:

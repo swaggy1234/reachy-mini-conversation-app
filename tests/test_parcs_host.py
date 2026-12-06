@@ -309,3 +309,28 @@ def test_continue_returns_to_topic_interrupted_before_a_new_visitor_question():
     host.question("Please continue", 7)
     assert host.snapshot()["topic"] == "multi-robot"
     assert host.snapshot()["state"] == HostState.RESUMING
+
+
+def test_cohost_request_addresses_the_group_not_the_person_who_asked() -> None:
+    from reachy_mini_conversation_app.parcs.host import host_instructions
+    from reachy_mini_conversation_app.parcs.tour_intent import addresses_audience
+
+    assert addresses_audience("Can you tell them a little about the PARCS lab?")
+    assert addresses_audience("Reachy, explain to the visitors what you do")
+    assert addresses_audience("Do you mind telling them about the parks lab over there?")  # 2026-12-06 live
+    assert addresses_audience("could you give them a quick intro")
+    assert not addresses_audience("Tell me about the PARCS lab")
+    host = InteractionOrchestrator()
+    host.question("Can you tell them a little about the PARCS lab?", 1.0)
+    state = host.snapshot()
+    assert state["audience"] == "group" and state["addressee"] is None and state["cohost_request"]
+    assert "co-host" in host_instructions(host)
+
+
+def test_misheard_lab_name_routes_as_parcs() -> None:
+    from reachy_mini_conversation_app.parcs.tour_intent import addresses_audience, words
+
+    assert "parcs lab" in words("Hey Richie, what's the park slide?")
+    assert "parcs lab" in words("tell me about the parks lab")
+    assert addresses_audience("can you tell them about the parts lab")
+    assert words("I went to the park yesterday") == "i went to the park yesterday"

@@ -139,3 +139,31 @@ def test_camera_stall_does_not_turn_the_partner_into_a_new_arrival():
     # Ticks 15..24 (2 s): no advance calls at all, as when no camera frames arrive.
     decision = _step(policy, 25, ids=(1,))
     assert decision.primary == 1 and decision.intent == "attend"
+
+
+def test_presenting_to_the_group_sweeps_silent_audience_and_returns_to_the_co_host():
+    """A co-host (1) asked Reachy to tell the others: while it speaks to the group it looks at each audience member."""
+    from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
+
+    policy = SocialAttentionPolicy()  # Ordinary glances off: presenting works on its own.
+    for tick in range(21):
+        _step(policy, tick, ids=(1, 2, 3, 4), speaker=1)  # The co-host speaks and becomes the partner.
+    looks, targets = [], []
+    for tick in range(21, 101):  # 16 s of Reachy speaking to the group.
+        decision = _step(policy, tick, ids=(1, 2, 3, 4), responding=True, conversation_state="SPEAKING", group_addressed=True)
+        looks.append(decision.glance)
+        selection = select_group_gaze(decision, {1, 2, 3, 4}, {1, 2, 3, 4}, now=tick / 5, enabled=True)
+        targets.append(selection.target)
+    assert decision.primary == 1
+    assert {2, 3, 4} <= {look for look in looks if look is not None}  # Every silent audience member gets a look.
+    assert 1 in targets and {2, 3, 4} <= set(targets)  # Gaze moves between the audience and back to the co-host.
+    assert all(person.role in {Role.ATTENTIVE, Role.SIDE, Role.BYSTANDER, Role.SPEAKER} for person in decision.people)
+
+
+def test_presenting_needs_a_group_address():
+    policy = SocialAttentionPolicy()
+    for tick in range(21):
+        _step(policy, tick, ids=(1, 2, 3), speaker=1)
+    for tick in range(21, 61):  # Speaking to the co-host alone: no audience sweep.
+        decision = _step(policy, tick, ids=(1, 2, 3), responding=True, conversation_state="SPEAKING", addressee_id=1)
+        assert decision.glance is None

@@ -39,6 +39,10 @@ class SocialConfig:
     max_observation_age: float = 0.6
     glances: bool = False
     backchannels: bool = False
+    # Presenting to a group (the host addresses everyone, e.g. a co-host's "tell them about the lab"): look
+    # around the audience, silent members included, returning to the primary partner between looks.
+    present_duration: float = 1.8
+    present_cooldown: float = 3.0
 
 
 @dataclass(frozen=True)
@@ -297,8 +301,9 @@ class SocialAttentionPolicy:
         if directional is not None and reliable is None and self._primary == directional and intent == "attend":
             mode, intent, reason = "group_listening" if group else mode, "attentive_listen", "provisional_direction"
 
+        presenting = group and group_addressed
         glance_allowed = (
-            cfg.glances
+            (cfg.glances or presenting)
             and allow_glance
             and group
             and self._primary in stable
@@ -313,6 +318,26 @@ class SocialAttentionPolicy:
         )
         if not glance_allowed or self._glance not in stable or now >= self._glance_until:
             self._glance = None
+        if topic_boundary and self._glance_reason == "presenting_to_group":
+            # A topic boundary's engaged-participant glance takes priority over (and is not held back by the
+            # cooldown of) a presenting look.
+            self._glance, self._last_glance, self._glance_reason = None, float("-inf"), ""
+        if (
+            glance_allowed and presenting and self._glance is None and not topic_boundary
+            and now - self._last_glance >= cfg.present_cooldown
+        ):
+            primary_bearing = world_bearings.get(self._primary) if self._primary is not None else None
+            audience = [
+                key for key in stable - {self._primary}
+                if primary_bearing is None or key not in world_bearings
+                or abs(math.remainder(world_bearings[key] - primary_bearing, math.tau)) >= cfg.glance_deadband_rad
+            ]
+            if audience:
+                # Least recently looked-at audience member first, so the look sweeps the whole group.
+                self._glance = min(audience, key=lambda key: (self._people[key].glanced or float("-inf"), key))
+                self._glance_reason = "presenting_to_group"
+                self._glance_until, self._last_glance = now + cfg.present_duration, now
+                self._people[self._glance].glanced = now
         if (
             glance_allowed
             and self._glance is None
@@ -346,7 +371,11 @@ class SocialAttentionPolicy:
                 self._glance_until, self._last_glance = now + cfg.glance_duration, now
                 self._people[self._glance].glanced = now
         if self._glance is not None:
-            mode = "acknowledge_arrival" if self._glance_reason == "stable_arrival" else "glance_side_participant"
+            mode = (
+                "acknowledge_arrival" if self._glance_reason == "stable_arrival"
+                else "presenting_to_group" if self._glance_reason == "presenting_to_group"
+                else "glance_side_participant"
+            )
             intent, reason = "glance", self._glance_reason
         elif group and group_addressed and mode not in {
             "turn_transition", "temporary_face_loss", "uncertain", "face_acquisition", "offscreen_voice_request",

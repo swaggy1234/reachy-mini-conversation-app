@@ -77,20 +77,54 @@ _SETTLED_ERROR_RAD = math.radians(2)
 _SETTLED_HOLD_S = 0.2
 _VOICE_TRIAL_STEP_RAD = math.radians(5)
 # Existing body-assist axis travel and its neck release band (see _apply_head_tracking).
-_BODY_YAW_LIMIT_RAD = 1.0
+# Operator decision (2026-12-06): turn to any direction (was ±57°, 1.0 rad). The body stops at ±110° so body plus
+# the 48.7° head yaw stays well below ±180°: the head can face ±159° (the ~87° camera then sees straight behind)
+# while every world yaw stays unambiguous (no ±180° wrap). Live 15:38: above ~110° the base crept at ~1°/s and the
+# turn faulted orient_not_following, so the limit stays inside the range the base follows at speed.
+_BODY_YAW_LIMIT_RAD = math.radians(110)
 # A coordinated wake turn pauses (no new writes) through a WebRTC keyframe stall this short; longer ends it.
 # Microphone bearing is a few degrees off; accept the caller's face this far past the committed gaze.
 _HANDOFF_MARGIN_RAD = math.radians(15)
 # A coordinated voice turn is regulated by measured feedback, like face tracking is by the camera: its
 # body command may lead the measured body by at most this much, so it advances only as fast as the
 # hardware follows (~0.32 s WiFi/daemon/servo delay measured at 16:39). Below the 3° tracking-error gate.
-_ORIENT_LEAD_RAD = math.radians(2.5)
+_ORIENT_LEAD_RAD = math.radians(5)  # Operator-approved 2026-12-06 (was 2.5°): ~2x faster, 6° instant error stop.
+_ORIENT_ERROR_STOP_RAD = math.radians(6)  # Coordinated turn: instant stop on this measured-vs-submitted error.
+# Natural gaze shift: the neck leads the turn by up to this much, then the body follows and re-centres it.
+_ORIENT_NECK_LEAD_RAD = math.radians(25)
+# Curiosity display on a wake: antennas wiggle, then sway while looking around. Measured antennas must match
+# a recent command (servo lag) within this tolerance.
+_ANTENNA_WIGGLE_RAD = math.radians(18)
+_ANTENNA_WIGGLE_HZ = 1.2
+_ANTENNA_WIGGLE_S = 1.6
+_ANTENNA_SWAY_RAD = math.radians(10)
+_ANTENNA_SWAY_HZ = 0.5
+_ANTENNA_RATE_RAD_S = math.radians(150)
+_ANTENNA_TOLERANCE_RAD = math.radians(4)
+# Ear-perk: the antenna on the voice side turns further outward, toward the sound.
+_ANTENNA_PERK_RAD = math.radians(14)
+# Head cock (roll only, no pitch or height change) toward the voice while searching. The head holds roll
+# ~2.4° short of a command (deadband, 2026-12-05 18:31), so during the gesture (tilting, holding, unwinding)
+# the tilt check allows 4° (operator-approved 2026-12-06); outside it the 2° check is unchanged.
+_HEAD_COCK_ROLL_RAD = math.radians(9)
+_HEAD_COCK_RATE_RAD_S = math.radians(8)
+_HEAD_COCK_LEVEL_RAD = math.radians(3)  # A re-centre levels a start roll (or pitch) larger than this.
+_RECENTER_PITCH_RATE_RAD_S = math.radians(10)  # Face tracking can leave the head pitched ~30°; level it gently.
+_HEAD_COCK_TILT_TOLERANCE_RAD = math.radians(4)
 # While the command waits on the robot, the measured pose must keep progressing.
 _ORIENT_PROGRESS_RAD = math.radians(0.5)
 _ORIENT_STALL_S = 1.0
 _ORIENT_HEAD_LEAD_RAD = math.radians(5)  # Head-on-body pacing: clears the ~3° Stewart response threshold.
 _RECENTER_THRESHOLD_RAD = math.radians(10)  # Re-centre between interactions when body or neck is further off.
-_WAKE_WINDOW_S = 3.5  # A wake must be submitted within this time of its speech start (doa_shadow lookback).
+# Operator decision (2026-12-06): a Wi-Fi gap in motor feedback during a committed turn is not a motion
+# fault. The robot finishes its last submitted target, nothing new is written until feedback returns, and
+# the fresh pose is then re-verified by every envelope and error check. Longer gaps end the turn quietly.
+_FEEDBACK_GAP_GRACE_S = 3.0
+_SCAN_STALL_S = 0.8  # The head made no progress for this long near the bearing: start looking around.
+_SCAN_STALL_RAD = math.radians(10)
+# While parked and listening the head settles ~2-3° under load (live 13:06:35 reset the listener twice).
+_LISTEN_POSE_TOLERANCE_RAD = math.radians(4)
+_WAKE_WINDOW_S = 6.0  # A wake must be submitted within this time of its speech start (doa_shadow lookback).
 _FACE_LOST_SEEN_S = 3.0  # Fresh detection frames without the face before tracking ends.
 _FACE_LOST_CAP_S = 15.0  # Camera stall cap: end tracking even without frames.
 _FRAME_RUN_GAP_S = 0.5  # A longer pause between detection frames restarts the absence count.
@@ -106,9 +140,11 @@ _SCAN_OFFSET_RAD = math.radians(14)
 # Coordinated mode: the body follows the gaze sooner, so the head stays nearly straight on the body.
 _NECK_ASSIST_ON_RAD = math.radians(12)
 _NECK_ASSIST_OFF_RAD = math.radians(4)
+# ARM preflight outcomes a startup auto-arm may retry (no motion was commanded).
+_PREFLIGHT_REJECTIONS = frozenset({"arm_preflight_rejected", "sdk_microphone_not_ready", "trial_envelope_outside_limits"})
 _SCAN_DWELL_S = 1.6
 _SCAN_RATE_RAD_S = math.radians(15)
-_SCAN_PACE_RAD = math.radians(1.5)  # Look-around commands stay this close to the measured head.
+_SCAN_PACE_RAD = math.radians(4)  # Look-around commands stay this close to the measured head (overcomes ~5° servo lag; < 6° stop).
 
 
 @dataclass
@@ -138,6 +174,18 @@ class _VoiceTrial:
     posture_history: list[tuple[float, NDArray[np.float64]]] = field(default_factory=list)  # (t, tilt row).
     scan_started: float | None = None  # Looking around at the sound bearing (no face yet).
     scan_at: float | None = None  # Last look-around step.
+    antenna_cmd: tuple[float, float] | None = None  # Last commanded antennas (curiosity display).
+    antenna_at: float | None = None
+    antenna_history: list[tuple[float, tuple[float, float]]] = field(default_factory=list)
+    cock: float = 0.0  # Commanded head-cock roll offset (head frame) relative to the ARM tilt.
+    cock_at: float | None = None
+    cock_used: bool = False  # The gesture commanded a tilt in this trial: the tilt check allows 4°.
+    gap_since: float | None = None  # Motor feedback has been missing since (Wi-Fi gap ride-through).
+    level_pitch: float = 0.0  # Re-centre pitch correction applied so far (levels a head tracking left tilted).
+    progress_yaw: float | None = None  # Measured yaw at the last real progress toward the bearing.
+    heard_yaw: float | None = None  # World bearing first heard (before limits), for the front/back mirror search.
+    mirror_tried: bool = False  # The array cannot tell front from back: the mirror bearing was searched too.
+    progress_at: float | None = None
 
 
 @dataclass
@@ -160,7 +208,7 @@ def _curious_posture_enabled() -> bool:
     return os.getenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", "0").strip().lower() in {"1", "true", "on", "yes"}
 
 
-def _tilt_matches(trial: _VoiceTrial, measured: NDArray[np.float64], now: float) -> bool:
+def _tilt_matches(trial: _VoiceTrial, measured: NDArray[np.float64], now: float, tolerance: float = _SETTLED_ERROR_RAD) -> bool:
     """Check the measured head tilt (yaw-free) is within 2° of a recent commanded tilt.
 
     The third row of a head rotation is the world vertical in head coordinates, so it carries pitch and roll
@@ -169,7 +217,15 @@ def _tilt_matches(trial: _VoiceTrial, measured: NDArray[np.float64], now: float)
     """
     row = np.asarray(measured[2, :3], dtype=np.float64)
     recent = [tilt for at, tilt in trial.posture_history if now - at <= _POSTURE_HISTORY_S] or [trial.posture_history[-1][1]]
-    return any(float(np.dot(row, tilt)) >= math.cos(_SETTLED_ERROR_RAD) for tilt in recent)
+    return any(float(np.dot(row, tilt)) >= math.cos(tolerance) for tilt in recent)
+
+
+def _antennas_match(trial: _VoiceTrial, measured: tuple[float, float], now: float) -> bool:
+    """Check measured antennas are within tolerance of a recent commanded pair (covers servo lag)."""
+    recent = [cmd for at, cmd in trial.antenna_history if now - at <= _POSTURE_HISTORY_S] or [trial.antenna_history[-1][1]]
+    return any(
+        all(abs(m - c) <= _ANTENNA_TOLERANCE_RAD for m, c in zip(measured, cmd, strict=True)) for cmd in recent
+    )
 
 
 def _tracking_error_gate(error: float, now: float, since: float | None) -> tuple[float | None, bool]:
@@ -326,6 +382,7 @@ class MovementManager:
         trial_step_rad: float | None = None,
         orient_test_rad: float | None = None,
         continuous_follow_voice: bool = False,
+        startup_wake: bool = False,
     ):
         """Initialize movement manager.
 
@@ -335,7 +392,7 @@ class MovementManager:
         coordinated body and head motion.
         """
         step = _VOICE_TRIAL_STEP_RAD if trial_step_rad is None else float(trial_step_rad)
-        if not 0 < step <= math.radians(90) or (step > _VOICE_TRIAL_STEP_RAD and not coordinated_body):
+        if not 0 < step <= math.radians(180) or (step > _VOICE_TRIAL_STEP_RAD and not coordinated_body):
             raise ValueError("Supervised trial step must be in (0, 90°]; above 5° requires coordinated body motion")
         if orient_test_rad is not None and (
             not coordinated_body or not supervised_voice_trial or not 0 < abs(orient_test_rad) <= step
@@ -348,11 +405,15 @@ class MovementManager:
             raise ValueError("Continuous Follow Voice requires the coordinated supervised trial path")
         # Re-arm the same supervised trial after every turn, handoff or verified hold (no per-turn ARM).
         self._continuous = continuous_follow_voice
+        self._tracking_gap_since: float | None = None
+        # Auto-armed continuous Follow Voice wakes and settles the robot before the worker starts.
+        self._startup_wake = bool(startup_wake and continuous_follow_voice)
         self._rearm_callables: tuple[Callable[[float], bool], Callable[[float], bool]] | None = None
         self._rearm_at = 0.0
         self._detection_frame_at = float("-inf")  # Latest fresh face-detection frame (any result).
         self._detection_run_start = float("-inf")  # First frame of the current gap-free run of frames.
         self._redirect_speech_at: float | None = None  # A wake heard during gaze tracking re-arms for it.
+        self._skip_recenter_once = False  # A failed re-centre listens from where it stopped instead.
         self._voice_trial_generation = 0
         self._fault_clear_probe: tuple[float, float, float] | None = None
         self.current_robot = current_robot
@@ -415,6 +476,7 @@ class MovementManager:
         self._orient_yaw_target: float | None = None
         self._orient_head_phase = False
         self._voice_trial_graduated = False  # Coordinated handoff continued into normal face tracking.
+        self._voice_trial_face_id: int | None = None  # The face the last wake turn handed off to.
         self._voice_trial_body_bounds: tuple[float, float] | None = None
         self._tracking_tick: float | None = None
         self._tracking_resume_after = 0.0
@@ -497,6 +559,10 @@ class MovementManager:
         """Prepare one trial after the local operator verifies physical safeguards."""
         self._command_queue.put(("voice_trial_arm", (camera_fresh, microphone_ready)))
 
+    def retry_voice_trial_preflight(self) -> None:
+        """Let a startup auto-arm try again after a preflight rejection (never after a motion fault)."""
+        self._command_queue.put(("voice_trial_preflight_retry", None))
+
     def trial_accepts_wake(self, speech_at: float, *, reserve: bool = False) -> bool:
         """Allow only the first speech interval begun after the listening window opens.
 
@@ -570,6 +636,8 @@ class MovementManager:
     def _commit_trial_turn_locked(self, trial: _VoiceTrial, yaw_c: float, now: float, hold: float) -> bool:
         """Fix the side, envelope and (coordinated) body target of the one supervised turn. Status lock held."""
         side = 1 if yaw_c > trial.start_yaw else -1
+        if not trial.recenter and trial.heard_yaw is None:
+            trial.heard_yaw = yaw_c
         if not trial.recenter:
             yaw_c = trial.start_yaw + side * min(abs(yaw_c - trial.start_yaw), self._trial_step_rad)
         start_body = trial.start[2]
@@ -642,7 +710,7 @@ class MovementManager:
         travel = body_travel + head_travel
         # Feedback regulation limits progress to about lead / transport delay (~7°/s); plan for 0.1 rad/s.
         # Full range (body ±57° plus the head on the body) can take ~25 s at feedback-paced speed.
-        return min(30.0, 2.0 + travel / 0.1 + 1.0)
+        return min(45.0, 2.0 + travel / 0.1 + 1.0)  # A turn to behind (~170°) at feedback pace.
 
     def _graduate_voice_trial_locked(self, now: float) -> None:
         """Continue a settled coordinated face handoff as normal face tracking. Status lock held.
@@ -656,6 +724,7 @@ class MovementManager:
             self._tracking_pitch.reset(trial.posture[0])
             self._tracking_roll.reset(trial.posture[1])
         self._voice_trial_graduated = True
+        self._voice_trial_face_id = trial.face_id if trial is not None and trial.face_id is not None else self._tracking_person
         self._voice_trial_result = "face_tracking"
         # The multiparty gaze policy (one person, several, crowd) owns the gaze through the same face
         # tracking controller; a new wake from elsewhere redirects it (request_voice_redirect).
@@ -788,6 +857,11 @@ class MovementManager:
         return "looking_around" if trial.scan_started is not None else "turning_to_voice"
 
     @property
+    def voice_trial_face_id(self) -> int | None:
+        """The face the last coordinated wake turn handed off to (the caller)."""
+        return self._voice_trial_face_id
+
+    @property
     def voice_trial_graduated(self) -> bool:
         """Report whether a coordinated handoff is continuing as face tracking."""
         return self._voice_trial_graduated
@@ -806,6 +880,15 @@ class MovementManager:
         """Disarm permanently for this launch. Caller holds the status lock."""
         trial, self._voice_trial = self._voice_trial, None
         self._voice_trial_result = result
+        if (
+            trial is not None and trial.recenter and self._continuous and request_hold
+            and not result.startswith(("daemon_motors", "sdk_set_target_failed", "movement_worker_stopped"))
+        ):
+            # Operator decision (2026-12-06): an unattended return to centre that does not track cleanly
+            # (servo lag, head sag) is not a motion fault. Stop there and listen from that pose.
+            request_hold = False
+            self._skip_recenter_once = True
+            logger.info("Follow Voice re-centre ended (%s); listening from the current pose without a fault", result)
         if trial is not None and trial.wake_at is not None and request_hold and self._motion_fault is None:
             self._latch_motion_fault(result, now)
         self._operator_mode = "off"
@@ -1277,6 +1360,66 @@ class MovementManager:
                 self._group_glance = None
                 self._tracking_observation = None
 
+    def adopt_visible_face(self, person: int, timestamp: float) -> bool:
+        """Start face/group gaze tracking for someone already in view while Follow Voice listens.
+
+        Operator decision (2026-12-06): seeing a person should start tracking without a wake. Only from the
+        listening state of a continuous coordinated session (no wake reserved or committed, not re-centring,
+        no motion fault) and on fresh, verified motor feedback. It then continues exactly like a settled wake
+        handoff: the multiparty gaze policy (one person, several, crowd) owns the gaze through the existing
+        face controller and limits; a wake from elsewhere redirects it; a lost face returns to listening.
+        """
+        with self._status_lock:
+            now = self._now()
+            trial = self._voice_trial
+            reason = (
+                "not_continuous" if not (self._continuous and self._coordinated_body)
+                else "no_listening_trial" if trial is None
+                else "wake_in_progress" if trial.wake_at is not None or trial.speech_at is not None
+                else "recentering" if trial.recenter
+                else "motion_fault" if self._motion_fault is not None
+                else "tracking_off" if not self._head_tracking
+                else "stale_face" if not 0 <= now - timestamp <= self.tracking_settings.stale_after
+                else self._motion_feedback_rejection(now)
+            )
+            if reason is not None:
+                if now - getattr(self, "_adopt_log_at", float("-inf")) >= 5.0:
+                    self._adopt_log_at = now
+                    logger.info("Follow Voice face adoption waiting: %s", reason)
+                return False
+            logger.info("Follow Voice sees face=%s while listening; starting gaze tracking without a wake", person)
+            self._graduate_voice_trial_locked(now)
+            self._voice_trial_face_id = person
+            return True
+
+    def update_tracking_world(
+        self, person: int, yaw: float, timestamp: float, *, group_selected: bool = False, operator_mode: str | None = None,
+    ) -> bool:
+        """Aim face tracking at a remembered world bearing (a person now outside the camera view).
+
+        Used while presenting to an audience the robot turned away from. The same gates as a face aim apply
+        (tracking on, no motion fault, same gaze owner and mode, never during an unfinished voice turn), and the
+        same controller, body (±57°) and neck limits move the robot. Pitch stays level.
+        """
+        if not math.isfinite(yaw) or not 0 <= self._now() - timestamp <= self.tracking_settings.stale_after:
+            return False
+        with self._status_lock:
+            if (
+                not self._head_tracking or self._motion_fault is not None
+                or group_selected != self._exclusive_group_gaze or operator_mode != self._operator_mode
+                or (self.supervised_voice_trial and not self._voice_trial_graduated)
+            ):
+                return False
+            current = self._tracking_observation
+            if current is not None and timestamp < current[3]:
+                return False
+            self._group_glance = None
+            self._tracking_person = person
+            self._tracking_seen = timestamp
+            self._tracking_observation = (person, float(yaw), 0.0, timestamp)
+            self._clear_voice_orient_locked()
+            return True
+
     def update_tracking_faces(
         self,
         faces: list[tuple[int, float, float]],
@@ -1401,6 +1544,13 @@ class MovementManager:
 
     def _handle_command(self, command: str, payload: Any, current_time: float) -> None:
         """Handle a single cross-thread command."""
+        if command == "voice_trial_preflight_retry":
+            if (
+                self._voice_trial is None and self._motion_fault is None
+                and self._voice_trial_result in _PREFLIGHT_REJECTIONS
+            ):
+                self._voice_trial_result = "awaiting_arm"
+            return
         if command == "voice_trial_arm":
             if not self.supervised_voice_trial or self._voice_trial_result != "awaiting_arm":
                 return
@@ -1442,12 +1592,13 @@ class MovementManager:
             recenter = (
                 redirect_at is None
                 and self._continuous and self._coordinated_body and self._orient_test_rad is None
+                and not self._skip_recenter_once
                 and max(abs(feedback.body_yaw), abs(feedback.yaw - feedback.body_yaw)) > _RECENTER_THRESHOLD_RAD
                 and self._coordinated_turn_plan(feedback.yaw, feedback.body_yaw, 0.0, body_goal=0.0) is not None
             )
             # A redirect turns toward a heard wake; it needs room on at least one side (the wake's own
             # side is still checked by the turn plan before any write).
-            room = any if redirect_at is not None else all
+            room = any if redirect_at is not None or self._skip_recenter_once else all
             if not recenter and not room(self._trial_endpoint_ok(feedback, endpoint) for endpoint in endpoints):
                 self._voice_trial_result = "trial_envelope_outside_limits"
                 return
@@ -1470,6 +1621,7 @@ class MovementManager:
                     orient_test=self._orient_test_rad is not None, recenter=recenter,
                 )
                 self._voice_trial = trial
+                self._skip_recenter_once = False
                 self._voice_trial_yaw_bounds = (right_endpoint, left_endpoint)
                 self._voice_trial_body_bounds = (feedback.body_yaw, feedback.body_yaw)
                 self._voice_trial_result = "armed"
@@ -2043,8 +2195,10 @@ class MovementManager:
                 ):
                     # The body is at its target (e.g. its limit): the head continues on the body.
                     self._orient_head_phase = True
-                    self._tracking_yaw.reset(rigid, 0.0)
-                if self._orient_head_phase and goal is not None:
+                if goal is not None:
+                    # Natural gaze shift: the neck leads toward the voice (up to 25° ahead of its ARM angle on
+                    # the body) while the body follows; once the gaze arrives the head holds it and the body
+                    # catches up, re-centring the neck. After the body limit the head continues on the body.
                     # Same head controller and smoothing as face tracking, with the voice gaze as its target,
                     # paced by measured head feedback with a lead that clears the head's response threshold.
                     previous_yaw = self._tracking_yaw.position
@@ -2054,6 +2208,8 @@ class MovementManager:
                         self._tracking_yaw.reset(yaw, 0.0)
                     else:
                         led = min(sample.yaw + _ORIENT_HEAD_LEAD_RAD, max(sample.yaw - _ORIENT_HEAD_LEAD_RAD, yaw))
+                        if not self._orient_head_phase:
+                            led = min(rigid + _ORIENT_NECK_LEAD_RAD, max(rigid - _ORIENT_NECK_LEAD_RAD, led))
                         if led != yaw:
                             yaw = led
                             self._tracking_yaw.reset(yaw, (yaw - previous_yaw) / dt if dt > 0 else 0.0)
@@ -2128,9 +2284,10 @@ class MovementManager:
         previous = self._last_commanded_pose[0]
         submitted = math.atan2(float(previous[1, 0]), float(previous[0, 0]))
         error = abs(math.remainder(submitted - measured, math.tau))
-        if self._orient_head_phase:
-            # Head on the body: paced to 5° ahead of the measured head; the 6° instant bound still applies.
-            self._offscreen_error_since, unsafe = None, error > math.radians(6)
+        if self._orient_head_phase or (self._coordinated_body and self._orient_body_target is not None):
+            # Head paced to 5° ahead of the measured head (also while the neck leads a coordinated turn);
+            # the 6° instant bound still applies.
+            self._offscreen_error_since, unsafe = None, error > _ORIENT_ERROR_STOP_RAD
         else:
             self._offscreen_error_since, unsafe = _tracking_error_gate(error, now, self._offscreen_error_since)
         return "offscreen_tracking_error" if unsafe else None
@@ -2224,8 +2381,42 @@ class MovementManager:
                 reason = self._motion_feedback_rejection(now)
                 if reason == "stale_head_feedback" and self._rebaseline_pre_wake_feedback(now):
                     reason = None
+                trial = self._voice_trial
+                if reason == "stale_head_feedback" and trial is not None and trial.wake_at is not None:
+                    sample = self._fresh_motion_feedback(now)
+                    if sample is not None:
+                        # The gap closed: adopt the new epoch. The envelope and the 6° error checks below
+                        # verify the fresh measured pose before anything else is written.
+                        gap_ms = (now - trial.gap_since) * 1000 if trial.gap_since is not None else 0.0
+                        logger.info("Follow Voice feedback gap closed after %.0f ms; re-verifying pose", gap_ms)
+                        if trial.gap_since is not None:
+                            trial.deadline += now - trial.gap_since
+                        trial.gap_since = None
+                        self._motion_feedback_epoch = sample.feedback_epoch
+                        reason = None
+                    elif trial.gap_since is None or now - trial.gap_since <= _FEEDBACK_GAP_GRACE_S:
+                        if trial.gap_since is None:
+                            trial.gap_since = now
+                            logger.info("Follow Voice feedback gap: holding the last target until feedback returns")
+                        return
+                    else:
+                        self._finish_voice_trial("feedback_gap_timeout", now, request_hold=False)
+                        return
+                elif reason == "stale_head_feedback" and trial is None and self._voice_trial_graduated:
+                    # Same ride-through while holding the caller's face after the handoff.
+                    sample = self._fresh_motion_feedback(now)
+                    gap_since = self._tracking_gap_since
+                    if sample is not None:
+                        logger.info("Face tracking feedback gap closed; re-verifying pose")
+                        self._tracking_gap_since = None
+                        self._motion_feedback_epoch = sample.feedback_epoch
+                        reason = None
+                    elif gap_since is None or now - gap_since <= _FEEDBACK_GAP_GRACE_S:
+                        if gap_since is None:
+                            self._tracking_gap_since = now
+                            logger.info("Face tracking feedback gap: holding the last target until feedback returns")
+                        return
                 if reason is not None:
-                    trial = self._voice_trial
                     if trial is not None and trial.wake_at is None:
                         if reason == "stale_head_feedback":
                             if now < trial.deadline:
@@ -2257,6 +2448,29 @@ class MovementManager:
                         self._offscreen_feedback_rejection(now)
                         if offscreen and self._tracking_observation is aim else None
                     )
+                    gap_trial = self._voice_trial
+                    if (
+                        feedback_error == "stale_head_feedback" and gap_trial is not None and gap_trial.wake_at is not None
+                        and self._motion_feedback_rejection(now) is None
+                    ):
+                        # The turn's measured-yaw source is pinned to the wake-time feedback epoch and stays empty
+                        # after a gap (live 13:04:42). Main feedback is verified fresh on the current epoch: measure
+                        # the turn from it (as re-centring does); every error check below still applies.
+                        self._offscreen_measured_yaw = self._measured_head_yaw
+                        feedback_error = self._offscreen_feedback_rejection(now)
+                    if feedback_error == "stale_head_feedback" and gap_trial is not None and gap_trial.wake_at is not None:
+                        # The turn's own measured-yaw source can lag the feedback stream by a tick after a Wi-Fi
+                        # gap: same ride-through as above (hold, no new write; quiet end after the grace).
+                        if gap_trial.gap_since is None:
+                            gap_trial.gap_since = now
+                            logger.info("Follow Voice turn feedback gap: holding the last target until feedback returns")
+                        elif now - gap_trial.gap_since > _FEEDBACK_GAP_GRACE_S:
+                            self._finish_voice_trial("feedback_gap_timeout", now, request_hold=False)
+                        return
+                    if feedback_error is None and gap_trial is not None and gap_trial.gap_since is not None:
+                        logger.info("Follow Voice turn feedback returned after %.0f ms", (now - gap_trial.gap_since) * 1000)
+                        gap_trial.deadline += now - gap_trial.gap_since
+                        gap_trial.gap_since = None
                     if feedback_error is not None and self._motion_feedback_epoch is not None:
                         self._latch_motion_fault(feedback_error, now)
                         return
@@ -2271,6 +2485,8 @@ class MovementManager:
                         or (self._group_glance is not None and now >= self._group_glance.expires)
                         or (self._operator_mode is not None and self._motor_gate != "enabled")
                     ):
+                        if self._voice_trial is not None and getattr(self, "_reaimed_at", None) == now:
+                            return
                         self._gaze_rejection = feedback_error or (
                             f"daemon_motors_{self._motor_gate}"
                             if self._operator_mode is not None and self._motor_gate != "enabled"
@@ -2395,6 +2611,11 @@ class MovementManager:
                 else "orient_did_not_settle" if trial.orient_test
                 else "recenter_did_not_settle" if trial.recenter else "no_face_within_trial_envelope"
             )
+            if (
+                result == "no_face_within_trial_envelope" and self._coordinated_body and not trial.mirror_tried
+                and trial.heard_yaw is not None and self._mirror_turn_locked(trial, now)
+            ):
+                return None  # Nobody at the heard bearing: now searching its front/back mirror behind.
             # A completed search that found no one is not a motion fault when the robot is verifiably holding
             # its last command on fresh feedback. Continuous mode then re-centres and listens again.
             benign = False
@@ -2424,15 +2645,20 @@ class MovementManager:
         if (
             sample.body_yaw is None
             or not body_lower - _SETTLED_ERROR_RAD <= sample.body_yaw <= body_upper + _SETTLED_ERROR_RAD
-            or (trial.wake_at is None and abs(math.remainder(sample.body_yaw - body, math.tau)) > _SETTLED_ERROR_RAD)
+            or (trial.wake_at is None and abs(math.remainder(sample.body_yaw - body, math.tau)) > _LISTEN_POSE_TOLERANCE_RAD)
             or abs(sample.yaw - sample.body_yaw) > neck_limit + _SETTLED_ERROR_RAD
-            or sample.antennas is None or any(abs(measured - start_angle) > _SETTLED_ERROR_RAD
-                                              for measured, start_angle in zip(sample.antennas, antennas, strict=True))
+            or sample.antennas is None or (
+                not _antennas_match(trial, sample.antennas, now) if trial.antenna_history
+                else any(abs(measured - start_angle) > _SETTLED_ERROR_RAD
+                         for measured, start_angle in zip(sample.antennas, antennas, strict=True))
+            )
             or not lower - _SETTLED_ERROR_RAD <= sample.yaw <= upper + _SETTLED_ERROR_RAD
-            or (trial.wake_at is None and abs(delta) > _SETTLED_ERROR_RAD)
+            or (trial.wake_at is None and abs(delta) > _LISTEN_POSE_TOLERANCE_RAD)
             or (
                 np.trace(expected.T @ sample.matrix[:3, :3]) < 1 + 2 * math.cos(_SETTLED_ERROR_RAD)
-                if not trial.posture_history else not _tilt_matches(trial, sample.matrix, now)
+                if not trial.posture_history else not _tilt_matches(
+                    trial, sample.matrix, now, _HEAD_COCK_TILT_TOLERANCE_RAD if trial.cock_used or trial.recenter else _SETTLED_ERROR_RAD,
+                )
             )
         ):
             self._finish_voice_trial("unexpected_trial_pose", now)
@@ -2446,16 +2672,20 @@ class MovementManager:
         submitted = math.atan2(float(previous[1, 0]), float(previous[0, 0]))
         submitted_body = self._last_commanded_pose[2]
         head_error, body_error = abs(sample.yaw - submitted), abs(sample.body_yaw - submitted_body)
-        if self._orient_head_phase:
-            # Head on the body, paced to at most 5° ahead of the measured head (face-tracking style): the 6°
-            # instant gate still bounds lag; the stall check below catches a head that stops following.
-            trial.error_since, unsafe = None, head_error > math.radians(6)
+        if self._orient_head_phase or self._coordinated_body:
+            # Head paced to at most 5° ahead of the measured head (face-tracking style): the 6° instant gate
+            # bounds lag; the stall check below catches a head that stops following.
+            trial.error_since, unsafe = None, head_error > _ORIENT_ERROR_STOP_RAD
         else:
             trial.error_since, unsafe = _tracking_error_gate(head_error, now, trial.error_since)
         if unsafe:
             self._finish_voice_trial("offscreen_tracking_error", now)
             return None
-        trial.body_error_since, unsafe = _tracking_error_gate(body_error, now, trial.body_error_since)
+        if self._coordinated_body:
+            # The body leads its measured position by at most 5°; 6° of error stops the turn at once.
+            trial.body_error_since, unsafe = None, body_error > _ORIENT_ERROR_STOP_RAD
+        else:
+            trial.body_error_since, unsafe = _tracking_error_gate(body_error, now, trial.body_error_since)
         if (
             not unsafe and trial.body_target is not None and trial.target_yaw is not None
             and self._orient_body_target is not None
@@ -2526,6 +2756,8 @@ class MovementManager:
             c, s = math.cos(yaw - trial.start_yaw), math.sin(yaw - trial.start_yaw)
             bounded = start.copy()
             bounded[:3, :3] = np.array(((c, -s, 0), (s, c, 0), (0, 0, 1))) @ start[:3, :3]
+            if self._coordinated_body and not trial.orient_test and trial.wake_at is not None:
+                bounded[:3, :3] = bounded[:3, :3] @ self._head_cock_rotation(trial, start, now)
         if body_c != body:
             # The head platform sits on the body: carry its position with the body rotation.
             cb, sb = math.cos(body_c - body), math.sin(body_c - body)
@@ -2541,7 +2773,82 @@ class MovementManager:
             bounded[:2, 3] = bounded[:2, 3] * centre
             z0 = float(start[2, 3])
             bounded[2, 3] = max(z0, 0.0) + (z0 - max(z0, 0.0)) * centre
+        if self._coordinated_body and not trial.orient_test and trial.wake_at is not None:
+            return bounded, self._curious_antennas(trial, antennas, now), body_c
         return bounded, antennas, body_c
+
+    def _head_cock_rotation(self, trial: _VoiceTrial, start: NDArray[np.float32], now: float) -> NDArray[np.float64]:
+        """Head-frame roll for a curious head cock toward the voice; a re-centre levels a cocked head.
+
+        Roll only (pitch and height keep their ARM values), slewed at a bounded rate. Each command's tilt row
+        is remembered so the envelope compares the measured tilt with recent commands.
+        """
+        start_roll = math.atan2(float(start[2, 1]), float(start[2, 2]))
+        if trial.recenter:
+            target = -start_roll if abs(start_roll) > _HEAD_COCK_LEVEL_RAD else 0.0
+        else:
+            target = trial.side * _HEAD_COCK_ROLL_RAD  # Held through a face handoff; face tracking unwinds it.
+        dt = 0.0 if trial.cock_at is None else max(0.0, min(0.1, now - trial.cock_at))
+        trial.cock_at = now
+        limit = _HEAD_COCK_RATE_RAD_S * dt
+        trial.cock += max(-limit, min(limit, target - trial.cock))
+        if trial.recenter:
+            # A held steep pitch sags under gravity during the turn back and tripped the 2° tilt check
+            # (live 12:50:29: -28° commanded, -30.5° measured). Level it while re-centring.
+            start_pitch = math.asin(max(-1.0, min(1.0, -float(start[2, 0]))))
+            pitch_goal = -start_pitch if abs(start_pitch) > _HEAD_COCK_LEVEL_RAD else 0.0
+            pitch_limit = _RECENTER_PITCH_RATE_RAD_S * dt
+            trial.level_pitch += max(-pitch_limit, min(pitch_limit, pitch_goal - trial.level_pitch))
+        trial.cock_used = trial.cock_used or abs(trial.cock) > 1e-6 or abs(trial.level_pitch) > 1e-6
+
+        def _rx(angle: float) -> NDArray[np.float64]:
+            c, s = math.cos(angle), math.sin(angle)
+            return np.array(((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c)))
+
+        cp, sp = math.cos(trial.level_pitch), math.sin(trial.level_pitch)
+        pitch = np.array(((cp, 0.0, sp), (0.0, 1.0, 0.0), (-sp, 0.0, cp)))
+        # start = Rz·Ry(p0)·Rx(r0): undo r0, change pitch, restore r0 plus the cock, so yaw and roll are kept.
+        roll = _rx(-start_roll) @ pitch @ _rx(start_roll) @ _rx(trial.cock)
+        tilt = (np.asarray(start[:3, :3], dtype=np.float64) @ roll)
+        # Face tracking continues from the cocked posture without a jump (see _graduate_voice_trial_locked).
+        trial.posture = (math.asin(max(-1.0, min(1.0, -float(tilt[2, 0])))), math.atan2(float(tilt[2, 1]), float(tilt[2, 2])))
+        trial.posture_history.append((now, tilt[2].copy()))
+        trial.posture_history[:] = [entry for entry in trial.posture_history if now - entry[0] <= _POSTURE_HISTORY_S]
+        return roll
+
+    def _curious_antennas(self, trial: _VoiceTrial, rest: tuple[float, float], now: float) -> tuple[float, float]:
+        """Antenna curiosity display after a wake: a wiggle on hearing it, a sway while looking around.
+
+        Antennas mirror each other (direction-agnostic) around their ARM angles and slew at a bounded rate;
+        each command is remembered so the envelope compares measured antennas with recent commands.
+        """
+        assert trial.wake_at is not None
+        elapsed = now - trial.wake_at
+        if trial.recenter or trial.face_id is not None:
+            offset = 0.0
+        elif elapsed < _ANTENNA_WIGGLE_S:
+            fade = 1.0 - elapsed / _ANTENNA_WIGGLE_S
+            offset = _ANTENNA_WIGGLE_RAD * fade * math.sin(math.tau * _ANTENNA_WIGGLE_HZ * elapsed)
+        elif trial.scan_started is not None:
+            offset = _ANTENNA_SWAY_RAD * math.sin(math.tau * _ANTENNA_SWAY_HZ * (now - trial.scan_started))
+        else:
+            offset = 0.0
+        # Ear-perk: antennas are (right, left), each turning outward with its own sign; the voice-side one
+        # turns further outward while searching.
+        perk = 0.0 if trial.recenter or trial.face_id is not None else _ANTENNA_PERK_RAD
+        target = (
+            rest[0] + offset - (perk if trial.side < 0 else 0.0),
+            rest[1] - offset + (perk if trial.side > 0 else 0.0),
+        )
+        current = trial.antenna_cmd or rest
+        dt = 0.0 if trial.antenna_at is None else max(0.0, min(0.1, now - trial.antenna_at))
+        trial.antenna_at = now
+        limit = _ANTENNA_RATE_RAD_S * dt
+        command = tuple(c + max(-limit, min(limit, t - c)) for c, t in zip(current, target, strict=True))
+        trial.antenna_cmd = (float(command[0]), float(command[1]))
+        trial.antenna_history.append((now, trial.antenna_cmd))
+        trial.antenna_history[:] = [entry for entry in trial.antenna_history if now - entry[0] <= _POSTURE_HISTORY_S]
+        return trial.antenna_cmd
 
     def _look_around_yaw(
         self, trial: _VoiceTrial, sample: MeasuredHeadPose, yaw: float, submitted: float, now: float,
@@ -2554,7 +2861,15 @@ class MovementManager:
             body_arrived = trial.body_target is None or (
                 sample.body_yaw is not None and abs(sample.body_yaw - trial.body_target) <= _SETTLED_ERROR_RAD
             )
-            if not body_arrived or abs(sample.yaw - trial.target_yaw) > 2 * _SETTLED_ERROR_RAD:
+            if trial.progress_yaw is None or abs(sample.yaw - trial.progress_yaw) > math.radians(0.5):
+                trial.progress_yaw, trial.progress_at = sample.yaw, now
+            # Servo steady-state lag can park the head ~5° short of the bearing (live 13:12:31: 59° of 65°,
+            # frozen 7 s). Stalled close to the bearing counts as arrived, so the search still happens.
+            stalled = (
+                trial.progress_at is not None and now - trial.progress_at >= _SCAN_STALL_S
+                and abs(sample.yaw - trial.target_yaw) <= _SCAN_STALL_RAD
+            )
+            if not stalled and (not body_arrived or abs(sample.yaw - trial.target_yaw) > 2 * _SETTLED_ERROR_RAD):
                 return yaw
             trial.scan_started = now
             logger.info("Supervised Follow Voice at the sound bearing without a face; looking around")
@@ -2566,6 +2881,41 @@ class MovementManager:
         scan = max(sample.yaw - _SCAN_PACE_RAD, min(sample.yaw + _SCAN_PACE_RAD, submitted + step))
         scan = max(lower, min(upper, scan))
         return max(body_c - neck_limit, min(body_c + neck_limit, scan))
+
+    def _mirror_turn_locked(self, trial: _VoiceTrial, now: float) -> bool:
+        """Re-aim a woken turn at the front/back mirror of the heard bearing. Status lock held.
+
+        The microphone array reports 0-180°, so a voice behind on the left reads as the matching angle in front
+        on the left. The mirror keeps the side; the turn is re-planned from the ARM pose with every existing
+        envelope, body-limit and feedback check, exactly like the first turn.
+        """
+        trial.mirror_tried = True
+        assert trial.heard_yaw is not None
+        relative = math.remainder(trial.heard_yaw - trial.start_yaw, math.tau)
+        mirror_relative = math.copysign(math.pi, relative) - relative
+        if abs(mirror_relative) - abs(relative) < math.radians(20):
+            return False  # Near 90° the mirror is the same direction: nothing new to search.
+        mirror = trial.start_yaw + mirror_relative
+        # Aim no further than body plus neck can face (live 15:38: an unclamped 189° mirror drove the base into
+        # its limit and faulted); the camera's half-FOV covers the rest of the way behind.
+        reach = _BODY_YAW_LIMIT_RAD + min(self.tracking_settings.yaw_limit, HEAD_BODY_YAW_LIMIT_RAD) - math.radians(5)
+        mirror = max(-reach, min(reach, mirror))  # Clamp unwrapped: 189° means "behind on the left", not -171°.
+        if abs(mirror - trial.start_yaw) - abs(relative) < math.radians(20):
+            return False  # The reachable mirror is no further than the first search.
+        hold = self._coordinated_hold_s(trial, mirror)
+        pitch = self._tracking_observation[2] if self._tracking_observation is not None else 0.0
+        trial.scan_started = trial.scan_at = trial.progress_yaw = trial.progress_at = None
+        logger.info(
+            "Follow Voice found nobody at %.0f°; checking the mirror direction behind at %.0f°",
+            math.degrees(trial.target_yaw or trial.heard_yaw), math.degrees(mirror),
+        )
+        self._reaimed_at = now  # This tick's captured aim is now superseded: hold one tick, not a rejection.
+        if not self._commit_trial_turn_locked(trial, mirror, now, hold):
+            return False
+        self._install_voice_observation_locked(
+            self._voice_orient_person_id, trial.target_yaw or mirror, pitch, now, hold, self._measured_head_yaw, now,
+        )
+        return True
 
     def _natural_posture(self, trial: _VoiceTrial, start: NDArray[np.float32], yaw: float, now: float) -> NDArray[np.float32]:
         """Head pose for a woken turn: lifted upright, looking slightly up with a curious tilt.
@@ -2680,7 +3030,7 @@ class MovementManager:
         with self._lifecycle_lock:
             if self._thread is not None and self._thread.is_alive():
                 raise RuntimeError("Startup motion requires a stopped movement worker")
-            if self._stationary or self.supervised_voice_trial:
+            if self._stationary or (self.supervised_voice_trial and not self._startup_wake):
                 logger.info("Stationary diagnostics enabled: startup and worker motion writes disabled")
                 return False
             if self._no_startup_motion:

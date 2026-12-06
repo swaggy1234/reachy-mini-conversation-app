@@ -68,6 +68,23 @@ class DoAHistoryBuffer:
             return len(self._samples)
 
 
+# Operator-approved 2026-12-06: a room echo/noise source (~108° on this setup) adds stray speech-flagged polls.
+# When at least 3 speech-flagged polls exist, a clear majority agreeing within this window is the bearing.
+MAJORITY_WINDOW_RAD = math.radians(10)
+
+
+def majority_cluster(flagged: list) -> list:
+    """Drop stray speech-flagged polls when a strict majority (at least 2) agrees within 10°."""
+    if len(flagged) < 3:
+        return flagged
+    best: list = []
+    for anchor in flagged:
+        cluster = [s for s in flagged if 0 <= float(s.angle_rad) - float(anchor.angle_rad) <= MAJORITY_WINDOW_RAD]
+        if len(cluster) > len(best):
+            best = cluster
+    return best if len(best) >= 2 and 2 * len(best) > len(flagged) else flagged
+
+
 def correlate_doa_for_speech_interval(
     history: DoAHistoryBuffer,
     *,
@@ -115,6 +132,7 @@ def correlate_doa_for_speech_interval(
         if s.status == "LIVE" and start <= s.mono_ts <= end
         and s.speech_detected and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
     ]
+    speech_samples = majority_cluster(speech_samples)
     if not speech_samples:
         # Fall back: any LIVE angle in window (still from the utterance span).
         live_angles = [

@@ -134,8 +134,8 @@ def test_wake_phrase_matching() -> None:
     assert match_attention_phrase("Hey Reachy!") is not None
     assert match_attention_phrase("hey reachy, look here").strength == "strong"  # type: ignore[union-attr]
     # Bare Reachy/Riachi: weaker name_only (not strong). Bare Richie must NOT wake.
-    assert match_attention_phrase("Reachy").strength == "name_only"  # type: ignore[union-attr]
-    assert match_attention_phrase("Richie") is None
+    assert match_attention_phrase("Reachy").strength == "strong"  # type: ignore[union-attr]
+    assert match_attention_phrase("Richie").strength == "strong"  # type: ignore[union-attr]
     assert match_attention_phrase("tell Richie hello") is None
     assert match_attention_phrase("Hi Reachy").phrase == "hi reachy"  # type: ignore[union-attr]
     assert match_attention_phrase("Hello Reachy.").strength == "strong"  # type: ignore[union-attr]

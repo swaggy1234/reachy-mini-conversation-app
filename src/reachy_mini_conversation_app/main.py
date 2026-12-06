@@ -197,6 +197,12 @@ def run(
     smoke_marker = None if stationary else os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER")
     voice_arm_marker = getattr(args, "supervised_voice_arm_marker", None)
     continuous_follow_voice = os.environ.get("REACHY_MINI_FOLLOW_VOICE_CONTINUOUS", "0").strip() == "1"
+    # Operator opt-in: arm continuous Follow Voice at startup instead of waiting for the marker.
+    # The marker path still clears motion faults, which never resume on their own.
+    auto_arm_follow_voice = bool(
+        voice_arm_marker and continuous_follow_voice
+        and os.environ.get("REACHY_MINI_FOLLOW_VOICE_AUTO_ARM", "0").strip() == "1"
+    )
     if voice_arm_marker:
         if stationary or supervised_shadow or smoke_marker:
             raise RuntimeError("Supervised Follow Voice cannot open an existing stationary, shadow or smoke-test lock")
@@ -216,6 +222,7 @@ def run(
         trial_step_rad=math.radians(float(trial_step_deg)) if voice_arm_marker and trial_step_deg else None,
         orient_test_rad=math.radians(float(orient_test_deg)) if orient_test_deg else None,
         continuous_follow_voice=continuous_follow_voice and bool(voice_arm_marker),
+        startup_wake=auto_arm_follow_voice,
     )
     movement_manager.prepare_for_start()
 
@@ -393,27 +400,54 @@ def run(
     if voice_arm_marker:
         def wait_for_voice_trial_arm() -> None:
             marker = Path(voice_arm_marker)
-            logger.info("Supervised Follow Voice is locked until explicit local ARM")
+            if auto_arm_follow_voice:
+                logger.info("Follow Voice auto-arm enabled; arming once the microphone and camera are ready")
+            else:
+                logger.info("Supervised Follow Voice is locked until explicit local ARM")
+            last_error = None
             while not (app_stop_event and app_stop_event.is_set()):
                 time.sleep(0.1)
-                try:
-                    confirmation = marker.read_text().strip()
-                    marker.unlink()
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    logger.warning("Supervised Follow Voice arm unavailable: %s", exc)
-                    return
-                if confirmation != "verified_stop_containment_head_support_and_exclusive_control":
-                    logger.warning("Supervised Follow Voice arm rejected: missing physical safeguard confirmation")
-                    return
-                armed = people.set_operator_gaze_mode(
-                    "voice", offscreen=True, supervised_arm=True,
-                    microphone_ready=stream_manager.supervised_voice_microphone_ready,
-                )
-                if not armed["ok"]:
-                    logger.warning("Supervised Follow Voice arm rejected: %s", armed.get("error"))
-                    return
+                if auto_arm_follow_voice:
+                    armed = people.set_operator_gaze_mode(
+                        "voice", offscreen=True, supervised_arm=True,
+                        microphone_ready=stream_manager.supervised_voice_microphone_ready,
+                    )
+                    reason = armed.get("error")
+                    if armed["ok"]:
+                        deadline = time.monotonic() + 1.5
+                        while time.monotonic() < deadline and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm":
+                            time.sleep(0.02)
+                        reason = movement_manager.get_status()["voice_trial_result"]
+                        if reason not in {"awaiting_arm", "arm_preflight_rejected", "sdk_microphone_not_ready", "trial_envelope_outside_limits"}:
+                            logger.info("Follow Voice auto-armed at startup (%s)", reason)
+                            reason = None
+                        else:
+                            movement_manager.retry_voice_trial_preflight()
+                    if reason is not None:
+                        if reason != last_error:
+                            last_error = reason
+                            logger.info("Follow Voice auto-arm waiting: %s", reason)
+                        time.sleep(1.0)
+                        continue
+                else:
+                    try:
+                        confirmation = marker.read_text().strip()
+                        marker.unlink()
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        logger.warning("Supervised Follow Voice arm unavailable: %s", exc)
+                        return
+                    if confirmation != "verified_stop_containment_head_support_and_exclusive_control":
+                        logger.warning("Supervised Follow Voice arm rejected: missing physical safeguard confirmation")
+                        return
+                    armed = people.set_operator_gaze_mode(
+                        "voice", offscreen=True, supervised_arm=True,
+                        microphone_ready=stream_manager.supervised_voice_microphone_ready,
+                    )
+                    if not armed["ok"]:
+                        logger.warning("Supervised Follow Voice arm rejected: %s", armed.get("error"))
+                        return
                 deadline = time.monotonic() + 1.0
                 while time.monotonic() < deadline and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm":
                     time.sleep(0.02)

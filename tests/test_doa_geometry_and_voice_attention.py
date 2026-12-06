@@ -63,11 +63,11 @@ def test_phrase_matching_strong_and_context() -> None:
     assert match_attention_phrase("Hey Reachy, how are you?") is not None
     assert match_attention_phrase("Hey Reachy, how are you?").strength == "strong"
     assert match_attention_phrase("Hey, Richie!").strength == "strong"
-    assert match_attention_phrase("Hey Luigi") is None
+    assert match_attention_phrase("Hey Luigi").strength == "strong"  # observed STT for "Hey Reachy"
     assert match_attention_phrase("Eight") is None
     assert match_attention_phrase("Hey").strength == "context"
-    assert match_attention_phrase("Reachy").strength == "name_only"
-    assert match_attention_phrase("Richie") is None
+    assert match_attention_phrase("Reachy").strength == "strong"
+    assert match_attention_phrase("Richie").strength == "strong"  # a lone name is a call
     assert match_attention_phrase("Hi") is not None
     assert match_attention_phrase("Hi").strength == "context"
     assert match_attention_phrase("the weather is nice") is None
@@ -151,8 +151,9 @@ def test_diagnostics_mark_historical_speech_not_current() -> None:
     ("text", "strength"),
     [
         ("Hey Reachy", "strong"), ("hey richie", "strong"), ("Hey Richey.", "strong"), ("Hi Reachy", "strong"),
-        # Operator decision (2026-12-05): only "Hey Reachy" / "Hey Richie" wake; other mishearings do not.
-        ("Heritage.", None), ("Harry G.", None), ("Hey Ricky", None), ("Hey Reggie.", None), ("Perry Chi", None),
+        # Operator decision (2026-12-06): every observed rendering of "Hey Reachy" wakes.
+        ("Heritage.", None), ("Harry G.", "strong"), ("Hey Ricky", "strong"), ("Hey Reggie.", "strong"),
+        ("Perry Chi", "strong"),
         ("I love our heritage.", None), ("Ricky is here", None), ("Richie is late", None),
     ],
 )
@@ -162,3 +163,21 @@ def test_observed_wireless_stt_wake_aliases_are_address_or_whole_utterance_only(
 
     match = match_attention_phrase(text)
     assert (match.strength if match is not None else None) == strength
+
+
+def test_every_observed_rendering_of_hey_reachy_wakes() -> None:
+    from reachy_mini_conversation_app.attention.voice_attention import is_wake_phrase, strip_wake_prefix
+
+    heard = (
+        "Hey Richie.", "Hey Ricky.", "Hey RG.", "Hey Luigi.", "Harry G.", "Harry, gee", "her reggie",
+        "Every G", "Perry Chi", "Energy.", "Richie.", "黑人机。", "Hi Reachy", "Hello, Ritchie!", "Hay Reechy",
+        "okay reachy what's up", "Hey Reggie, tell them about the lab", "Hey, Reg.", "Hey, Lu Jing.", "Hey, Rachie", "Hey Roachie", "Hi Reechee"
+    )
+    for text in heard:
+        assert is_wake_phrase(text), text
+    for text in ("a rich person", "I reached the lab", "Ricky hello", "tell Richie hello",
+                 "energy is important for robots", "the weather is nice"):
+        assert not is_wake_phrase(text), text
+    assert strip_wake_prefix("Hey Ricky, can you tell them about the PARCS lab?") == "can you tell them about the PARCS lab?"
+    assert strip_wake_prefix("Harry G.") == ""
+    assert strip_wake_prefix("A robot arm") is None

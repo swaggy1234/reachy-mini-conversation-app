@@ -30,8 +30,26 @@ _ACCEPT = {"yes", "yeah", "yep", "sure", "okay", "ok", "go ahead", "sounds good"
 _END = {"stop", "thanks", "thank you", "no thanks", "no thank you", "thats enough", "that is enough", "im done", "goodbye"}
 
 
+# Speech recognition often hears "PARCS lab" as one of these; route them as the lab's name.
+_PARCS_MISHEARD = re.compile(r"\b(?:parks? ?lab|park slide|parts lab|parcs lab|parc lab|parx lab|perks lab)\b")
+
+
 def words(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.casefold().replace("'", "").replace("’", "")))
+    normalized = " ".join(re.findall(r"[a-z0-9]+", text.casefold().replace("'", "").replace("’", "")))
+    return _PARCS_MISHEARD.sub("parcs lab", normalized)
+
+
+_AUDIENCE = re.compile(
+    r"\b(?:tell(?:ing)?|show(?:ing)?|explain(?:ing)?(?: to)?|introduc(?:e|ing) (?:yourself|the lab|parcs)(?: to)?|"
+    r"talk(?:ing)? to|shar(?:e|ing) with|say(?:ing)? hi to|welcom(?:e|ing)|giv(?:e|ing))"
+    r" (?:them|everyone|everybody|the group|the audience|the visitors|our visitors|our guests|the guests|the class|"
+    r"the students|these (?:people|folks|visitors|guests)|all of you|you all|yall|the room)\b"
+)
+
+
+def addresses_audience(text: str) -> bool:
+    """A co-host asking Reachy to speak to the others ("can you tell them about the PARCS lab")."""
+    return bool(_AUDIENCE.search(words(text)))
 
 
 def is_topic_reference(text: str) -> bool:

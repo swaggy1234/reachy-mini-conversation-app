@@ -272,6 +272,108 @@ def test_ambiguous_multi_face_introduction_refused_without_speaker_attribution(
         tracker.stop()
 
 
+def test_introduction_with_one_unrecognized_face_labels_that_face(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Live 15:36: Sraghvi (known) and a newcomer; "my name is Joe" belongs to the only unknown face."""
+    clock = [200.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        boxes = [(10, 10, 80, 80), (220, 10, 80, 80)]
+        tracker.update(boxes, now=clock[0])
+        tracker.update(boxes, now=clock[0])
+        known, newcomer = sorted((t for t in tracker._tracks if t.visible), key=lambda t: t.id)
+        known.identity_name = "Sraghvi"
+        tracker._face_crops = {track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks}
+        tracker.begin_speech()
+        tracker.hear("My name is Joe")
+        assert newcomer.identity_name == "Joe"
+        assert known.identity_name == "Sraghvi"
+    finally:
+        tracker.stop()
+
+
+def test_wake_call_introduction_labels_the_face_the_turn_finds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Live 15:36:24 "Hi Richie, I'm Joe": the caller is the face the wake turn hands off to, not one in view."""
+    clock = [200.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    manager = SimpleNamespace(supervised_voice_trial=True, voice_trial_face_id=None, request_face_search=lambda: None)
+    tracker = PeopleGaze(instance_path=tmp_path)
+    tracker._movement_manager = manager
+    monkeypatch.setattr(type(tracker._wake_behavior), "pending", property(lambda self: object()))
+    try:
+        boxes = [(10, 10, 80, 80)]
+        tracker.update(boxes, now=clock[0])
+        tracker.update(boxes, now=clock[0])
+        bystander = next(t for t in tracker._tracks if t.visible)
+        tracker.begin_speech()
+        tracker.hear("Hi Richie, I'm Joe", observe_wake=False)
+        assert bystander.identity_name is None  # The one face in view is not assumed to be the caller.
+        clock[0] += 5
+        boxes = [(10, 10, 80, 80), (220, 10, 80, 80)]
+        tracker.update(boxes, now=clock[0])
+        tracker.update(boxes, now=clock[0])
+        caller = next(t for t in tracker._tracks if t.visible and t.id != bystander.id)
+        tracker._face_crops = {track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks}
+        manager.voice_trial_face_id = caller.id
+        tracker._label_handoff_face()
+        assert caller.identity_name == "Joe"
+        assert bystander.identity_name is None
+    finally:
+        tracker.stop()
+
+
+def test_introduction_after_gaze_moved_off_a_recognized_face_labels_the_newcomer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """Live 16:04:47: the turn began on Sraghvi (known); by the transcript only the newcomer was in view."""
+    clock = [200.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        tracker.update([(10, 10, 80, 80)], now=clock[0])
+        tracker.update([(10, 10, 80, 80)], now=clock[0])
+        known = next(t for t in tracker._tracks if t.visible)
+        known.identity_name, known.identity_seen_at = "Sraghvi", clock[0]
+        tracker.begin_speech()
+        clock[0] += 1.5
+        tracker.update([(400, 10, 80, 80)], now=clock[0])
+        tracker.update([(400, 10, 80, 80)], now=clock[0])
+        newcomer = next(t for t in tracker._tracks if t.visible and t.id != known.id)
+        tracker._face_crops = {newcomer.id: np.zeros((80, 80, 3), dtype=np.uint8)}
+        tracker.hear("I'm Joe. My name is Joe.")
+        assert newcomer.identity_name == "Joe"
+        assert known.identity_name == "Sraghvi"
+    finally:
+        tracker.stop()
+
+
+def test_introduction_after_gaze_moved_off_an_unknown_face_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
+) -> None:
+    """If the face at the start of the turn is unknown, it may be the real speaker: keep refusing."""
+    clock = [200.0]
+    monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    tracker = PeopleGaze(instance_path=tmp_path)
+    try:
+        tracker.update([(10, 10, 80, 80)], now=clock[0])
+        tracker.update([(10, 10, 80, 80)], now=clock[0])
+        first = next(t for t in tracker._tracks if t.visible)
+        tracker.begin_speech()
+        clock[0] += 1.5
+        tracker.update([(400, 10, 80, 80)], now=clock[0])
+        tracker.update([(400, 10, 80, 80)], now=clock[0])
+        other = next(t for t in tracker._tracks if t.visible and t.id != first.id)
+        tracker._face_crops = {other.id: np.zeros((80, 80, 3), dtype=np.uint8)}
+        tracker.hear("I'm Joe")
+        assert other.identity_name is None
+    finally:
+        tracker.stop()
+
+
 def test_multi_face_conflicting_doa_refuses_enrollment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, face_vectors: None
 ) -> None:

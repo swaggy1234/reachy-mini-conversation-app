@@ -21,11 +21,14 @@ def test_one_wake_expires_and_cannot_be_replayed_after_cancellation() -> None:
 def test_camera_grace_cannot_extend_localized_speech_or_cross_media_recovery() -> None:
     """Reject an old bearing even if the camera comes back within its own grace period."""
     behavior = WakeBehavior()
-    wake = WakeRequest(10.4, 12.8, -1.0, 9.0, None, 10.0, 14.0)
+    from reachy_mini_conversation_app.attention.doa_shadow import INTERVAL_LOOKBACK_S
+
+    limit = 10.0 + INTERVAL_LOOKBACK_S  # Speech started at 10.0; the camera grace (to 20.0) cannot extend it.
+    wake = WakeRequest(10.4, 12.8, -1.0, 9.0, None, 10.0, 20.0)
     behavior.set_wake(wake)
-    assert behavior.eligible(now=13.45, turn_started=10.4, reconnect_at=9.0, permitted=True) is wake
-    assert behavior.eligible(now=13.45, turn_started=10.4, reconnect_at=10.2, permitted=True) is None
-    assert behavior.eligible(now=13.55, turn_started=10.4, reconnect_at=9.0, permitted=True) is None
+    assert behavior.eligible(now=limit - 0.05, turn_started=10.4, reconnect_at=9.0, permitted=True) is wake
+    assert behavior.eligible(now=limit - 0.05, turn_started=10.4, reconnect_at=10.2, permitted=True) is None
+    assert behavior.eligible(now=limit + 0.05, turn_started=10.4, reconnect_at=9.0, permitted=True) is None
 
 
 def test_search_has_a_deadline_and_a_new_camera_epoch_expires_it() -> None:
