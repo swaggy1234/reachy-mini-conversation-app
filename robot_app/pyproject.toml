@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reachy_mini_multi_face_detection"
+version = "1.0.0"
+description = "Face Insight launcher for Reachy Mini Control (the full app runs on a companion Mac)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["reachy-mini>=1.11.0,<1.12"]
+
+[project.entry-points."reachy_mini_apps"]
+reachy_mini_multi_face_detection = "reachy_mini_multi_face_detection.app:FaceInsightLauncher"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+reachy_mini_multi_face_detection = ["static/*"]

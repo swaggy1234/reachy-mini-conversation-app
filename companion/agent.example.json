@@ -1,0 +1,11 @@
+{
+  "robot_host": "192.168.1.141",
+  "app_name": "reachy_mini_multi_face_detection",
+  "workdir": "/path/to/reachy-mini-conversation-app",
+  "app_command": ["/path/to/reachy-mini-conversation-app/start.sh", "--all-tracking", "192.168.1.141"],
+  "shadow_command": ["/path/to/reachy-mini-conversation-app/research/.venv/bin/python",
+                     "/path/to/reachy-mini-conversation-app/research/policy_training/shadow_policy.py", "--every", "2"],
+  "env": {"REACHY_MINI_ATTENTION_POLICY": "shadow"},
+  "poll_s": 1.0,
+  "unreachable_stop_s": 60.0
+}

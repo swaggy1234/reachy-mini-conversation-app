@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Face Insight</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; margin: 0; display: grid; place-items: center;
+         min-height: 100vh; background: #1e232a; color: #f4f4f4; }
+  main { max-width: 32em; padding: 2em; text-align: center; line-height: 1.5; }
+  h1 { color: #f2a540; font-size: 1.4em; }
+  .muted { color: #b8bec6; font-size: 0.9em; }
+  a { color: #f2a540; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Face Insight is starting on your Mac…</h1>
+  <p id="status">Waiting for the Face Insight agent on this computer.</p>
+  <p class="muted">The full app (perception, conversation, social gaze, neural shadow) runs on the companion Mac.
+    This panel opens its dashboard as soon as it is ready. If nothing happens after a minute, check that the
+    Face Insight agent is installed on this Mac (see HANDOVER.md).</p>
+  <p class="muted"><a id="open" href="http://127.0.0.1:8765/">Open Face Insight</a></p>
+</main>
+<script>
+// The dashboard runs on the Mac that shows this panel, so 127.0.0.1 is that Mac.
+const DASHBOARD = "http://127.0.0.1:8765/";
+const status = document.getElementById("status");
+let tries = 0;
+async function probe() {
+  tries += 1;
+  try {
+    const res = await fetch(DASHBOARD + "overlay.json", { cache: "no-store" });
+    if (res.ok) { window.location.replace(DASHBOARD); return; }
+  } catch (error) { /* not up yet */ }
+  status.textContent = "Waiting for Face Insight on this Mac (" + tries + " s)…";
+  setTimeout(probe, 1000);
+}
+probe();
+</script>
+</body>
+</html>
