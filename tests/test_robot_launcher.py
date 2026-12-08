@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1] / "robot_app"
 def test_launcher_is_inert_and_packaged(monkeypatch):
     """No media backend, a panel URL, a packaged panel page, and no robot calls while running."""
     monkeypatch.syspath_prepend(str(ROOT / "src"))
-    sys.modules.pop("reachy_mini_multi_face_detection.app", None)
-    from reachy_mini_multi_face_detection.app import FaceInsightLauncher
+    sys.modules.pop("reachy_mini_multi_face_detection.main", None)
+    from reachy_mini_multi_face_detection.main import FaceInsightLauncher
 
     assert FaceInsightLauncher.request_media_backend == "no_media"
     assert FaceInsightLauncher.custom_app_url == "http://0.0.0.0:8043"
@@ -29,4 +29,4 @@ def test_launcher_is_inert_and_packaged(monkeypatch):
     assert not worker.is_alive()
     assert robot.method_calls == [] and robot.mock_calls == []  # Never commands the robot.
     pyproject = (ROOT / "pyproject.toml").read_text()
-    assert 'reachy_mini_multi_face_detection.app:FaceInsightLauncher' in pyproject
+    assert 'reachy_mini_multi_face_detection.main:FaceInsightLauncher' in pyproject
