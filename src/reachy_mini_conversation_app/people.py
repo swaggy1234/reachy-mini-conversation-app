@@ -86,6 +86,7 @@ from reachy_mini_conversation_app.multiparty_attention import (
 )
 from reachy_mini_conversation_app.attention.doa_history import get_doa_history
 from reachy_mini_conversation_app.attention.presenter import PresenterSweep
+from reachy_mini_conversation_app.attention import policy_mode as attention_policy_mode
 from reachy_mini_conversation_app.attention.group_framing import GroupFraming, SurveySweep
 from reachy_mini_conversation_app.identity.confirmation import ConfirmationOutcome
 from reachy_mini_conversation_app.identity_observability import (
@@ -457,6 +458,8 @@ class PeopleGaze:
         self._doa_self_speech_until = 0.0
         # Co-host mode: remembered audience bearings, so the host can present to people now out of view.
         self._presenter = PresenterSweep()
+        self._policy_prev: dict[str, object] = {}
+        self._policy_mode = attention_policy_mode.resolve()
         self._pending_introduction: tuple[str, str, float] | None = None
         self._group_framing = GroupFraming()
         self._policy_log = policy_log.make()  # Behaviour-cloning data (logging only; never drives motion).
@@ -3870,6 +3873,7 @@ class PeopleGaze:
                     self._record_policy_frame(
                         visible, fresh_faces, width, height, now, operator_mode, group_enabled,
                         acquiring_face, social_decision, direction, present_target,
+                        capture_pose=result.head_pose, host_context=host_context,
                     )
                 except Exception:
                     first = not getattr(self, "_policy_log_failed", False)
@@ -3998,8 +4002,14 @@ class PeopleGaze:
         self, visible: list[PersonTrack], fresh_faces: dict[int, tuple[int, float, float]], width: int, height: int,
         now: float, operator_mode: object, group_enabled: bool, acquiring_face: bool,
         social_decision: object, direction: object, present_target: object,
+        capture_pose: object = None, host_context: object = None,
     ) -> None:
-        """One behaviour-cloning row: the situation (inputs) and the rule policy's choice (label)."""
+        """One behaviour-cloning row: the situation (inputs) and the rule policy's choice (label).
+
+        The flat keys are kept for the existing training code. ``obs`` holds only what is known before the
+        decision (sensing, conversation and hosting context, the previous decision); ``teacher`` holds the rule
+        policy's outputs, which are training labels and must never be used as model inputs.
+        """
         log = self._policy_log
         if log is None:
             return
@@ -4038,7 +4048,81 @@ class PeopleGaze:
             "behaviour": actuation.get("reason"),
             "target": actuation.get("target"),
             "world_yaw": present_target[1] if isinstance(present_target, tuple) and len(present_target) > 1 else None,
+            **self._policy_context(now, faces, capture_pose, host_context, social_decision, actuation,
+                                   operator_mode, group_enabled),
         })
+
+    def _policy_context(
+        self, now: float, faces: list[dict[str, object]], capture_pose: object, host_context: object,
+        social_decision: object, actuation: dict[str, object], operator_mode: object, group_enabled: bool,
+    ) -> dict[str, object]:
+        """Pre-decision observations and teacher outputs, kept apart (logging only; never affects motion)."""
+        capture_head_yaw = None
+        try:
+            if capture_pose is not None:
+                capture_head_yaw = math.atan2(float(capture_pose[1][0]), float(capture_pose[0][0]))
+        except (TypeError, IndexError, ValueError):
+            capture_head_yaw = None
+        host = None
+        if self.parcs_host is not None:
+            try:
+                snap = self.parcs_host.snapshot()
+                host = {k: snap.get(k) for k in ("state", "intent", "addressee", "audience", "cohost_request",
+                                                 "playback", "topic", "question")}
+            except Exception:
+                logger.debug("Host snapshot unavailable for the policy log", exc_info=True)
+        presenting = bool(getattr(host_context, "group_addressed", False))
+        cohost = bool(host and host.get("cohost_request"))
+        if host is None or host.get("state") in (None, "off"):
+            interaction_mode = "none"
+        else:
+            interaction_mode = "co-hosting" if cohost else "hosting"
+        voice = getattr(getattr(self, "_voice_attention", None), "state", None)
+        start, end = getattr(voice, "speech_start_mono", None), getattr(voice, "speech_end_mono", None)
+        speaking = start is not None and (end is None or end < start)
+        speaker = getattr(social_decision, "speech_aim_track_id", None)
+        if speaker != self._policy_prev.get("speaker") or not speaking:
+            self._policy_prev["speaker_since"] = now if speaking and speaker is not None else None
+        since = self._policy_prev.get("speaker_since")
+        target = actuation.get("target")
+        prev_since = self._policy_prev.get("target_since")
+        prev_dwell = (now - float(prev_since)) if prev_since is not None else 0.0  # Previous decision's dwell.
+        if target != self._policy_prev.get("target") or prev_since is None:
+            self._policy_prev["target_since"] = now
+        obs = {
+            "capture_head_yaw": capture_head_yaw,
+            "interaction_mode": interaction_mode,
+            "host": host,
+            "addressee_id": getattr(host_context, "addressee_id", None),
+            "group_addressed": presenting,
+            "allow_glance": getattr(host_context, "allow_glance", None),
+            "topic_boundary": getattr(host_context, "topic_boundary", None),
+            "presenter_partner": getattr(self._presenter, "_partner", None),
+            "audience_bearings": list(self._presenter.audience(now)) if interaction_mode == "co-hosting" else None,
+            "visible_ids": [f["id"] for f in faces],
+            "n_remembered": self._group_framing.people(now),
+            "speaking": speaking,
+            "speaker_track": speaker,
+            "speaking_s": (now - since) if since is not None else None,
+            "turn_s": (now - float(start)) if speaking else None,
+            "floor": "robot" if self._responding else ("human" if speaking else "open"),
+            "prev_behaviour": self._policy_prev.get("behaviour"),
+            "prev_target": self._policy_prev.get("target"),
+            "prev_dwell_s": prev_dwell,
+            "operator_mode": operator_mode,
+            "group_enabled": group_enabled,
+            "policy_mode": self._policy_mode.effective,
+        }
+        teacher = {
+            "behaviour": actuation.get("reason"),
+            "target": target,
+            "primary": getattr(social_decision, "primary", None),
+            "interaction_state": getattr(social_decision, "interaction_state", None),
+            "dwell_s": now - float(self._policy_prev.get("target_since") or now),
+        }
+        self._policy_prev["behaviour"] = actuation.get("reason")
+        self._policy_prev["target"] = target
+        return {"schema": 2, "obs": obs, "teacher": teacher}
 
     def _step(self) -> None:
         """Synchronous one-shot for unit tests: capture → YOLO → apply once."""

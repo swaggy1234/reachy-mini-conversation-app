@@ -97,15 +97,23 @@ def make() -> PolicyLog | None:
     return _current
 
 
-def feedback(note: str = "", kind: str = "bad_gaze") -> dict[str, Any]:
-    """Dashboard "Bad gaze": stamp this moment, with the operator's note and what the policy was doing."""
+DESIRED = frozenset({
+    "look_at_speaker", "maintain", "switch", "glance_cohost", "address_audience", "turn_taking", "crowd_pan", "wait",
+})
+
+
+def feedback(note: str = "", kind: str = "bad_gaze", desired: str = "") -> dict[str, Any]:
+    """Dashboard "Bad gaze": stamp this moment with the operator's note and what the policy was doing.
+
+    ``desired`` is the operator's correction (what it should have done), a training label; unknown values are dropped.
+    """
     log = _current
     if log is None:
         return {"ok": False, "error": "policy log is off (REACHY_MINI_POLICY_LOG=1)"}
     note = str(note or "").strip()[:500]
     context = log.last or {}
     log.record({
-        "event": kind, "note": note,
+        "event": kind, "note": note, "desired": desired if desired in DESIRED else None,
         "behaviour": context.get("behaviour"), "target": context.get("target"),
         "context": context,
     })

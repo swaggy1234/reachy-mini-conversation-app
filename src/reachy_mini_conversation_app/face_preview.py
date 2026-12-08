@@ -541,9 +541,25 @@ class FacePreview:
       <div id="gazeBehavior" role="status" aria-live="polite" style="font-weight:800;font-size:1.25em">Gaze idle</div>
       <div id="gazeFeedback" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0">
         <button id="badGaze" type="button" style="font-weight:700">👎 Bad gaze</button>
+        <select id="badGazeDesired" aria-label="What it should have done">
+          <option value="">Should have… (optional)</option>
+          <option value="look_at_speaker">Looked at the speaker</option>
+          <option value="maintain">Kept the current person</option>
+          <option value="switch">Switched to someone else</option>
+          <option value="glance_cohost">Glanced at the co-host</option>
+          <option value="address_audience">Addressed the audience</option>
+          <option value="turn_taking">Turn-taking between people</option>
+          <option value="crowd_pan">Panned the crowd</option>
+          <option value="wait">Waited / stayed still</option>
+        </select>
         <input id="badGazeNote" type="text" maxlength="500" placeholder="Note (optional): what should it have done?" style="flex:1;min-width:14em"/>
         <span id="badGazeStatus" class="muted" role="status" aria-live="polite"></span>
       </div>
+      <details id="neuralAttention" style="margin:6px 0;padding:6px 8px;border:1px solid #8884;border-radius:6px">
+        <summary style="font-weight:700">Neural Attention <span id="neuralMode" class="muted"></span></summary>
+        <div class="muted" style="font-size:0.85em">Read-only. Learned models never move the robot; the rule policy chooses every gaze target.</div>
+        <div id="neuralBody" style="font-size:0.95em;margin-top:4px">Loading…</div>
+      </details>
       <div id="liveTranscript" aria-live="polite" style="margin:6px 0;padding:6px 8px;border:1px solid #8884;border-radius:6px;max-height:11em;overflow-y:auto;font-size:0.95em">
         <div class="muted" style="font-size:0.8em">Live transcript</div>
         <div id="transcriptLines"></div>
@@ -707,12 +723,13 @@ async function sendBadGaze() {{
   try {{
     const res = await fetch("/api/gaze-feedback", {{
       method: "POST", headers: {{ "Content-Type": "application/json" }},
-      body: JSON.stringify({{ note: badGazeNote.value }}),
+      body: JSON.stringify({{ note: badGazeNote.value, desired: document.getElementById("badGazeDesired").value }}),
     }});
     const result = await res.json();
     if (!res.ok || !result.ok) throw new Error(result.error || "Could not save");
     badGazeStatus.textContent = "Saved " + new Date().toLocaleTimeString() + " (was: " + (result.behaviour || "idle") + ")";
     badGazeNote.value = "";
+    document.getElementById("badGazeDesired").value = "";
   }} catch (error) {{
     badGazeStatus.textContent = error.message;
   }} finally {{
@@ -720,6 +737,43 @@ async function sendBadGaze() {{
   }}
 }}
 badGaze.addEventListener("click", sendBadGaze);
+// Neural Attention (read-only): policy mode and the shadow process's predictions.
+function neuralText(value) {{ return value === null || value === undefined ? "—" : String(value); }}
+async function refreshNeural() {{
+  const body = document.getElementById("neuralBody");
+  try {{
+    const res = await fetch("/api/neural-attention", {{ cache: "no-store" }});
+    const s = await res.json();
+    const mode = s.policy_mode || {{}};
+    document.getElementById("neuralMode").textContent = "— policy: " + neuralText(mode.effective) +
+      (mode.requested !== mode.effective ? " (requested " + neuralText(mode.requested) + ")" : "");
+    const rows = [];
+    if (mode.reason) rows.push(["Note", mode.reason]);
+    const sh = s.shadow;
+    if (!sh) {{
+      rows.push(["Shadow", s.shadow_error || "no status"]);
+    }} else {{
+      rows.push(["Shadow", sh.stale ? "stale (" + sh.age_s + " s old)" : "live"]);
+      rows.push(["Rule behaviour", neuralText(sh.rule)]);
+      for (const [name, p] of Object.entries(sh.models || {{}})) {{
+        rows.push([name.toUpperCase(), neuralText(p.label) + " (" + Math.round(100 * (p.confidence || 0)) + "%)" +
+          (p.agrees ? " ✓" : " ✗") + " · agreement " + Math.round(100 * (p.agreement || 0)) + "%"]);
+      }}
+      if (sh.arbiter) rows.push(["Hybrid would", neuralText(sh.arbiter.would) + " — " + neuralText(sh.arbiter.reason) + " (not applied)"]);
+    }}
+    body.replaceChildren(...rows.map(([k, v]) => {{
+      const div = document.createElement("div");
+      const b = document.createElement("b");
+      b.textContent = k + ": ";
+      div.append(b, document.createTextNode(v));
+      return div;
+    }}));
+  }} catch (error) {{
+    body.textContent = "Unavailable: " + error.message;
+  }}
+}}
+refreshNeural();
+setInterval(refreshNeural, 1000);
 badGazeNote.addEventListener("keydown", (event) => {{ if (event.key === "Enter") sendBadGaze(); }});
 let gazeControlBusy = false;
 let gazeChoiceDirty = false;
@@ -1847,10 +1901,12 @@ document.getElementById("enroll").onclick = async () => {{
                         length = int(self.headers.get("Content-Length", "0") or 0)
                         raw = self.rfile.read(min(max(length, 0), 8_000)) if length > 0 else b""
                         try:
-                            note = str((json.loads(raw.decode("utf-8") or "{}") or {}).get("note", ""))
+                            data = json.loads(raw.decode("utf-8") or "{}") or {}
+                            note = str(data.get("note", ""))
+                            desired = str(data.get("desired", "") or "")
                         except (ValueError, AttributeError):
-                            note = ""
-                        payload = policy_log.feedback(note)
+                            note, desired = "", ""
+                        payload = policy_log.feedback(note, desired=desired)
                         body = json.dumps(payload).encode("utf-8")
                         self.send_response(200 if payload.get("ok") else 409)
                         self.send_header("Content-Type", "application/json")
@@ -1939,6 +1995,18 @@ document.getElementById("enroll").onclick = async () => {{
                         return
                     if preview._dashboard.handles(path):
                         preview._dashboard.handle(self)
+                        return
+                    if path == "/api/neural-attention":
+                        # Read-only: policy mode plus the separate shadow process's latest predictions.
+                        from reachy_mini_conversation_app.attention import policy_mode
+
+                        payload = json.dumps(policy_mode.neural_status()).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
                         return
                     if path == "/transcript.json":
                         from reachy_mini_conversation_app import live_transcript
