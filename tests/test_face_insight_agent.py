@@ -14,16 +14,30 @@ AGENT = Path(__file__).resolve().parents[1] / "companion" / "face_insight_agent.
 
 
 def _fake_daemon():
-    state = {"status": None}
+    state = {"status": None, "media": True, "acquires": 0}
 
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            body = json.dumps(state["status"]).encode()
+        def _send(self, payload):
+            body = json.dumps(payload).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            """Serve app status, or media status (released while a no_media launcher runs)."""
+            if self.path.startswith("/api/media/status"):
+                self._send({"available": state["media"], "released": not state["media"], "no_media": False})
+            else:
+                self._send(state["status"])
+
+        def do_POST(self):  # noqa: N802
+            """Re-acquire media."""
+            if self.path.startswith("/api/media/acquire"):
+                state["acquires"] += 1
+                state["media"] = True
+            self._send({"status": "ok"})
 
         def log_message(self, *args):
             pass
@@ -80,10 +94,12 @@ def test_agent_starts_on_start_and_stops_the_whole_process_group_on_stop(tmp_pat
         time.sleep(1.0)
         assert not pids.exists()  # Nothing runs until Control starts the launcher.
         for round_ in range(2):
+            state["media"] = False  # The daemon releases media when the no_media launcher starts.
             state["status"] = {"info": {"name": "reachy_mini_multi_face_detection"}, "state": "running"}
             assert _wait(lambda: pids.exists() and len(pids.read_text().split()) == 2 * (round_ + 1))
             shell, child = map(int, pids.read_text().split()[-2:])
             assert _alive(shell) and _alive(child)
+            assert state["media"] and state["acquires"] == round_ + 1  # Camera/audio taken back for the Mac.
             state["status"] = None  # Stop pressed in Control.
             assert _wait(lambda: not _alive(shell) and not _alive(child), timeout=40.0)  # SIGINT, then SIGTERM.
         state["status"] = {"info": {"name": "some_other_app"}, "state": "running"}

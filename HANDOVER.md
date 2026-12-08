@@ -57,7 +57,11 @@ reading those folders, so an app installed there cannot be started from Reachy M
 mkdir -p ~/PARCS && cd ~/PARCS
 git clone https://github.com/swaggy1234/reachy-mini-conversation-app.git reachy-face-insight
 cd reachy-face-insight && git checkout final-submission && git lfs pull
-uv sync                                    # app environment (.venv), Python 3.12
+uv sync                                    # app environment (.venv), Python 3.12 (pinned in .python-version;
+                                           # a conda Python breaks the bundled GStreamer)
+uv pip install --no-deps insightface==2.1 && uv pip install onnx==1.16.2 scikit-image==0.26.0 scipy==1.18.1 tqdm
+                                           # face recognition (not in uv.lock; without it faces are detected
+                                           # but never recognised: "No module named 'insightface'")
 uv venv research/.venv --python 3.12 && uv pip install -p research/.venv -r research/policy_training/requirements.txt
 hf auth login                              # the conversation session uses your Hugging Face login
 ```
