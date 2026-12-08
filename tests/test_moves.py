@@ -2554,3 +2554,72 @@ def test_operator_stop_clears_the_held_height():
     assert worker._arm_height_m is None and worker.get_status()["voice_trial_result"] == "operator_stop"
     tick()  # Continuous mode re-ARMs from the measured posture.
     assert math.isclose(worker._arm_height_m, -0.0060, abs_tol=1e-6)
+
+
+# --- Upright restore (live 2026-12-08: the head stayed lowered at -18 mm; the ratchet fix only stopped drift) ---
+
+
+def _settled_manager(lowered_z_m: float, after_settle_z_m: float):
+    """Build a manager whose lowered head the blocking startup settle leaves at after_settle_z_m."""
+    robot = MagicMock()
+    lowered = np.eye(4)
+    lowered[2, 3] = lowered_z_m
+    robot.get_current_head_pose.return_value = lowered
+    manager = MovementManager(robot, TrackingSettings())
+    assert manager.prepare_for_start() is False
+    robot.goto_target.assert_called_once()
+    np.testing.assert_allclose(robot.goto_target.call_args.kwargs["head"], np.eye(4))
+    settled = np.eye(4)
+    settled[2, 3] = after_settle_z_m
+    robot.get_current_head_pose.return_value = settled
+    robot.get_current_joint_positions.return_value = ([0.0] * 7, [0.0, 0.0])
+    return manager, robot
+
+
+def test_startup_settle_restores_and_holds_the_upright_height():
+    """A sagged head after the settle is commanded at the upright height."""
+    manager, _robot = _settled_manager(-0.018, -0.0016)
+    assert manager._arm_height_baseline_m == 0.0 and manager._arm_height_m == 0.0
+    manager.start()
+    try:
+        # Tracking copies the last commanded pose: it now carries the upright height, not the sagged one.
+        assert math.isclose(float(manager._last_commanded_pose[0][2, 3]), 0.0, abs_tol=1e-9)
+        assert math.isclose(float(manager.state.last_primary_pose[0][2, 3]), 0.0, abs_tol=1e-9)
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_startup_does_not_force_a_head_that_did_not_rise():
+    """A head still far below neutral after the settle keeps its measured height (investigate, never force)."""
+    manager, _robot = _settled_manager(-0.018, -0.012)
+    manager.start()
+    try:
+        assert math.isclose(float(manager._last_commanded_pose[0][2, 3]), -0.012, abs_tol=1e-6)
+    finally:
+        manager.stop(reset_to_neutral=False)
+
+
+def test_without_a_startup_settle_there_is_no_upright_baseline():
+    """With startup motion disabled nothing is assumed about the height."""
+    robot = MagicMock()
+    robot.get_current_head_pose.return_value = np.eye(4)
+    manager = MovementManager(robot, TrackingSettings(), no_startup_motion=True)
+    assert manager.prepare_for_start() is False
+    robot.goto_target.assert_not_called()
+    assert manager._arm_height_baseline_m is None and manager._arm_height_m is None
+
+
+def test_stop_returns_to_the_upright_height_and_a_fault_forgets_it():
+    """STOP re-ARMs upright; a motion fault falls back to the measured posture."""
+    worker, _robot, clock, measured, tick = _sagging_worker(-0.0016)
+    worker._hold_upright_height()
+    measured["head"] = measured["head"].copy()
+    measured["head"][2, 3] = -0.0030  # Sagged below upright, within tolerance.
+    worker.request_gaze_mode("off")
+    worker._handle_command(*worker._command_queue.get_nowait(), clock[0])
+    assert worker._arm_height_m == 0.0 and worker.get_status()["voice_trial_result"] == "operator_stop"
+    tick()  # Continuous mode re-ARMs: upright, not the sagged measurement.
+    assert math.isclose(worker._arm_height_m, 0.0, abs_tol=1e-9)
+    with worker._status_lock:
+        worker._latch_motion_fault("unexpected_trial_pose", clock[0])
+    assert worker._arm_height_m is None

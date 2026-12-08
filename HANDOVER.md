@@ -76,6 +76,31 @@ companion/install_agent.sh                 # installs and starts the launchd job
 
 Logs: `~/Library/Logs/FaceInsight/{agent,app,shadow}.log`. Per-frame policy logs: `~/reachy_policy_logs/`.
 
+## Moving the companion service to another lab computer
+
+Nothing ties the project to one person's Mac: the robot side is the published launcher, and the companion side is
+this repository plus three local items (the agent config, the Hugging Face login and, optionally, the face
+database). To move it:
+
+1. On the old Mac, stop the app from Reachy Mini Control, then remove the agent:
+   `companion/install_agent.sh --uninstall`.
+2. On the new Mac (macOS 13 or later, Apple silicon tested; same Wi-Fi as the robot), follow *Installation*
+   above. Log in to Hugging Face with a lab-owned account (`hf auth login`) rather than a personal one, and make
+   sure that account can read the robot launcher space (or republish `robot_app/` to a lab space).
+3. Copy `~/.config/face-insight/agent.json` from `companion/agent.example.json` and set `robot_host`, `workdir`
+   and the three absolute paths to the new clone. `companion/install_agent.sh` then installs the launchd job.
+4. Face profiles: by default start with an empty gallery (people re-enrol on first meeting). To carry them over,
+   copy `cache/reachy-instance/guest_profiles.sqlite3` with `sqlite3 OLD ".backup NEW"` over an encrypted
+   channel, only if the enrolled people agreed, and delete it from the old Mac afterwards. Never commit it.
+   Also copy `cache/reachy-instance/models/` (face detection/recognition and speaker models, ~49 MB, no
+   personal data); the YOLO face detector is loaded from there and is not fetched automatically.
+5. Verify: press Start in Control; `~/Library/Logs/FaceInsight/agent.log` shows the app and the shadow
+   starting, the right-hand panel shows the dashboard, and Stop leaves no `run.py` or `shadow_policy.py`
+   process (`pgrep -f run.py`).
+
+The agent is a launchd job, so the companion must be a Mac. A Linux companion would need an equivalent systemd
+user unit for `companion/face_insight_agent.py` (stdlib only); that has not been built or tested.
+
 Manual launch for development (bypasses Control): `./start.sh --all-tracking [ROBOT_HOST]`. Only one copy may
 control the robot; `start_app.py` stops a previous `run.py` before starting.
 
@@ -138,9 +163,12 @@ archived locally by the lab (checksums in `research/policy_training/FROZEN_SHA25
   distinction (mirror search). Robot audio drops out on busy Wi-Fi.
 - Dim light weakens face recognition; chatter in a noisy room can pull the head.
 - A wake call during the return to centre is dropped.
-- The neck sagged ~1.6 mm per Follow Voice re-arm (commanded height -4.4 → -16.9 mm in one session). Fixed by
-  holding the commanded height across re-arms (regression-tested); confirm on the robot after any motor or
-  firmware change.
+- The neck sagged ~1.6 mm per Follow Voice re-arm (commanded height -4.4 → -16.9 mm in one session), because
+  each re-arm adopted the measured (load-sagged) height and nothing restored the upright height. Fixed in two
+  parts (both regression-tested): re-arms keep the commanded height, and the startup settle's upright neutral
+  height (0 mm) is held from launch, with STOP and mode changes returning to it. A head measured more than 6 mm
+  below upright after the settle is not forced: it keeps its measured height and the startup log line
+  "Startup posture: commanded … measured …" shows the gap to investigate (mechanics, load, calibration).
 - Learned policies imitate the rules and are unstable (frequent switching); confidence drifted within a session.
   Next steps: labelled Bad Gaze corrections (the dashboard now records "should have…"), targeted sessions for
   crowds and talkers, visual active-speaker detection (`research/experiments/active_speaker/`), and a visitor
@@ -150,5 +178,5 @@ archived locally by the lab (checksums in `research/policy_training/FROZEN_SHA25
 
 ## Tests
 
-`uv run pytest` (1,053 passed, 1 skipped at hand-over). Each robot failure was reproduced as a regression test
+`uv run pytest` (1,062 passed, 1 skipped at hand-over). Each robot failure was reproduced as a regression test
 before being fixed; tests verify decision logic, not physical behaviour.

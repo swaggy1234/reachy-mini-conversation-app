@@ -138,8 +138,10 @@ _LISTEN_POSE_TOLERANCE_RAD = math.radians(4)
 # Neck-height ratchet (live 2026-12-08: commanded z -4.4 → -8.8 → -15.0 → -16.9 mm over one session): each ARM
 # took the *measured* height, which sags under load, as the height to hold. ARM now keeps the height it last
 # commanded while the measured head is only sagging below it by at most this much; a larger drop, any rise
-# (wake_up, a hand lift), a fault or a mode change re-adopts the measured height. Height is not part of the
-# tilt check, and only height is restored (rotation stays measured so every existing pose check is unchanged).
+# (a hand lift) or a fault re-adopts the measured height. The startup settle / wake-up commands the upright
+# neutral height (0 mm); that becomes the held height, and STOP or a mode change returns to it, so the head is
+# restored upright on every launch and stays there. Height is not part of the tilt check, and only height is
+# restored (rotation stays measured so every existing pose check is unchanged).
 _ARM_HEIGHT_SAG_TOLERANCE_M = 0.006
 _ARM_HEIGHT_RISE_TOLERANCE_M = 0.0015
 _WAKE_WINDOW_S = 6.0  # A wake must be submitted within this time of its speech start (doa_shadow lookback).
@@ -434,6 +436,8 @@ class MovementManager:
         self._redirect_speech_at: float | None = None  # A wake heard during gaze tracking re-arms for it.
         self._skip_recenter_once = False  # A failed re-centre listens from where it stopped instead.
         self._arm_height_m: float | None = None  # Height the last Follow Voice ARM held (see the ratchet note).
+        # Upright height commanded by the startup settle / wake-up; STOP and mode changes return to it.
+        self._arm_height_baseline_m: float | None = None
         self._voice_trial_generation = 0
         self._fault_clear_probe: tuple[float, float, float] | None = None
         self._auto_clear_at = float("-inf")  # Last automatic recovery check after a lost connection.
@@ -915,7 +919,7 @@ class MovementManager:
         trial, self._voice_trial = self._voice_trial, None
         self._voice_trial_result = result
         if result == "operator_stop":
-            self._arm_height_m = None  # STOP: the next ARM starts from the measured posture.
+            self._arm_height_m = self._arm_height_baseline_m  # STOP: back to the upright startup height.
         if (
             trial is not None and trial.recenter and self._continuous and request_hold
             and not result.startswith(("daemon_motors", "sdk_set_target_failed", "movement_worker_stopped"))
@@ -1869,7 +1873,7 @@ class MovementManager:
                 return
             self._handle_command("operator_exclusive", mode in {"voice", "social"}, current_time)
             self._operator_mode = mode
-            self._arm_height_m = None  # An operator mode change re-adopts the measured posture.
+            self._arm_height_m = self._arm_height_baseline_m  # A mode change returns to the upright height.
             self._operator_offscreen = physical and offscreen
             self._motion_feedback_epoch = feedback.feedback_epoch if feedback is not None else None
             if physical:
@@ -3154,6 +3158,7 @@ class MovementManager:
             logger.info("Settling into the upright startup pose before tracking.")
             self.current_robot.enable_motors()
             self.current_robot.goto_target(head=np.eye(4), body_yaw=0.0, duration=2.0)
+            self._hold_upright_height()
             return False
 
         logger.info("Robot is in sleep pose; running wake-up movement.")
@@ -3163,7 +3168,17 @@ class MovementManager:
         except Exception as e:
             logger.error("Failed to run wake-up movement: %s", e)
             return False
+        self._hold_upright_height()
         return True
+
+    def _hold_upright_height(self) -> None:
+        """Hold the neutral height the (blocking) startup settle or wake-up just commanded.
+
+        Without this the first ARM adopted the measured height, which sags under load, and the head never
+        returned upright (live 2026-12-08: -4.4 mm six minutes after a settle to 0 mm, -18 mm by the end).
+        The same sag tolerance applies: a head measured outside it keeps its measured height.
+        """
+        self._arm_height_baseline_m = self._arm_height_m = 0.0
 
     def start(self) -> None:
         """Start the worker thread that drives the 60 Hz control loop."""
@@ -3175,6 +3190,13 @@ class MovementManager:
             joints, antennas = self.current_robot.get_current_joint_positions()
             if head.shape != (4, 4) or len(joints) != 7 or len(antennas) != 2:
                 raise RuntimeError("Cannot start movement without a valid current robot pose")
+            measured_z = float(head[2, 3])
+            head = self._arm_start_head(head)
+            if self._arm_height_baseline_m is not None:
+                logger.info(
+                    "Startup posture: commanded height %.1f mm, measured %.1f mm (upright neutral 0.0 mm)",
+                    float(head[2, 3]) * 1000, measured_z * 1000,
+                )
             self.state.last_primary_pose = (head.copy(), (float(antennas[0]), float(antennas[1])), float(joints[0]))
             self._last_commanded_pose = clone_full_body_pose(self.state.last_primary_pose)
             self._awaiting_first_operator_aim = self._no_startup_motion
