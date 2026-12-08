@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reachy_mini_multi_face_detection"
-version = "1.0.1"
+version = "1.0.2"
 description = "Face Insight launcher for Reachy Mini Control (the full app runs on a companion Mac)"
 readme = "README.md"
 requires-python = ">=3.11"

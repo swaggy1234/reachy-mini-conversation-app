@@ -31,3 +31,15 @@ def test_launcher_is_inert_and_packaged(monkeypatch):
     assert robot.method_calls == [] and robot.mock_calls == []  # Never commands the robot.
     pyproject = (ROOT / "pyproject.toml").read_text()
     assert "reachy_mini_multi_face_detection.main:FaceInsightLauncher" in pyproject
+
+
+def test_daemon_style_module_run_starts_the_launcher(monkeypatch):
+    """`python -m <package>.main` (how the daemon starts apps) must run the launcher, not exit at once."""
+    import runpy
+
+    from reachy_mini.apps.app import ReachyMiniApp
+
+    calls = []
+    monkeypatch.setattr(ReachyMiniApp, "wrapped_run", lambda self, *a, **k: calls.append(type(self).__name__))
+    runpy.run_module("reachy_mini_multi_face_detection.main", run_name="__main__")
+    assert calls == ["FaceInsightLauncher"]

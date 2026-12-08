@@ -24,3 +24,13 @@ class FaceInsightLauncher(ReachyMiniApp):
         self.logger.info("Face Insight launcher running; the companion Mac starts the full app")
         stop_event.wait()
         self.logger.info("Face Insight launcher stopping; the companion Mac stops the full app")
+
+
+if __name__ == "__main__":
+    # The daemon starts apps as `python -m <package>.main`; without this block the module only defines the
+    # class and exits 0 at once (Control then shows the app as finished).
+    app = FaceInsightLauncher()
+    try:
+        app.wrapped_run()
+    except KeyboardInterrupt:
+        app.stop()
