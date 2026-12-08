@@ -374,3 +374,42 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
     assert len(store.list_face_samples(me)) == 1
     assert post("/api/people/forget", {"profile_id": store.profile_id("Joe")}).status == 200
     assert [p["display_name"] for p in store.list_profile_summaries()] == ["Sraghvi"]
+
+
+def test_neural_attention_route_is_served_and_read_only(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """The Neural Attention panel's GET route is reachable (not swallowed by the /api/ dashboard) and reports
+    rule control even when hybrid is requested."""
+    import json as _json
+    import time as _time
+
+    from reachy_mini_conversation_app.face_preview import FacePreview
+
+    class LocalTestServer(ThreadingHTTPServer):
+        def __init__(self, address, handler):
+            super().__init__((address[0], 0), handler)
+
+    status = tmp_path / "neural_status.json"
+    status.write_text(_json.dumps({"written_at": _time.time(), "rule": "One person",
+                                   "models": {"gru": {"label": "One person", "confidence": 0.9}}}))
+    monkeypatch.setenv("REACHY_MINI_NEURAL_STATUS", str(status))
+    monkeypatch.setenv("REACHY_MINI_ATTENTION_POLICY", "hybrid")
+    monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
+    monkeypatch.setattr("reachy_mini_conversation_app.face_preview.ThreadingHTTPServer", LocalTestServer)
+    preview = FacePreview()
+    monkeypatch.setattr(preview._doa_hint, "start", lambda: None)
+    preview.start()
+    assert preview._server is not None
+    conn = HTTPConnection(*preview._server.server_address, timeout=2)
+    try:
+        conn.request("GET", "/api/neural-attention")
+        response = conn.getresponse()
+        assert response.status == 200
+        body = _json.loads(response.read())
+        assert body["policy_mode"]["effective"] == "rule" and body["policy_mode"]["requested"] == "hybrid"
+        assert body["learned_controls_motion"] is False and body["shadow"]["models"]["gru"]["label"] == "One person"
+        conn.request("GET", "/")
+        page = conn.getresponse().read().decode("utf-8")
+        assert 'id="neuralAttention"' in page and 'id="badGazeDesired"' in page
+    finally:
+        conn.close()
+        preview.stop()

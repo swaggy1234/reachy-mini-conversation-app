@@ -1987,15 +1987,6 @@ document.getElementById("enroll").onclick = async () => {{
             def do_GET(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
-                    if path == "/dashboard":
-                        self.send_response(302)
-                        self.send_header("Location", "/")
-                        self.send_header("Content-Length", "0")
-                        self.end_headers()
-                        return
-                    if preview._dashboard.handles(path):
-                        preview._dashboard.handle(self)
-                        return
                     if path == "/api/neural-attention":
                         # Read-only: policy mode plus the separate shadow process's latest predictions.
                         from reachy_mini_conversation_app.attention import policy_mode
@@ -2007,6 +1998,15 @@ document.getElementById("enroll").onclick = async () => {{
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
                         self.wfile.write(payload)
+                        return
+                    if path == "/dashboard":
+                        self.send_response(302)
+                        self.send_header("Location", "/")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if preview._dashboard.handles(path):
+                        preview._dashboard.handle(self)
                         return
                     if path == "/transcript.json":
                         from reachy_mini_conversation_app import live_transcript
