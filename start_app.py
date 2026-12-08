@@ -9,13 +9,12 @@ The default launch uses one SDK media session, Face Insight MJPEG, and gaze Off.
 """
 
 from __future__ import annotations
-
-import argparse
 import os
-import signal
-import subprocess
 import sys
 import time
+import signal
+import argparse
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -143,19 +142,23 @@ def main() -> int:
         env.update(FACE_INSIGHT_ENV)
         env.setdefault("REACHY_MINI_FACE_AUTO_CONFIRM", "1")
         env.update(LEGACY_MEDIA_ENV if args.legacy_h264 else SDK_MEDIA_ENV)
-        env.update({
-            "REACHY_MINI_HEAD_TRACKING": "1" if args.head_tracking else "0",
-            "REACHY_MINI_MULTIPARTY_ATTENTION": "0",
-            "REACHY_MINI_SOCIAL_ATTENTION_MOTORS": "0",
-            "REACHY_MINI_SPEECH_DIRECTION_MOTORS": "0",
-            "REACHY_MINI_PARCS_SOCIAL_GAZE_MOTORS": "0",
-        })
+        env.update(
+            {
+                "REACHY_MINI_HEAD_TRACKING": "1" if args.head_tracking else "0",
+                "REACHY_MINI_MULTIPARTY_ATTENTION": "0",
+                "REACHY_MINI_SOCIAL_ATTENTION_MOTORS": "0",
+                "REACHY_MINI_SPEECH_DIRECTION_MOTORS": "0",
+                "REACHY_MINI_PARCS_SOCIAL_GAZE_MOTORS": "0",
+            }
+        )
         if not args.legacy_h264:
-            env.update({
-                "REACHY_MINI_PARCS_HOST": "1",
-                "REACHY_MINI_SOCIAL_ATTENTION_SHADOW": "1",
-                "REACHY_MINI_SPEECH_DIRECTION": "1",
-            })
+            env.update(
+                {
+                    "REACHY_MINI_PARCS_HOST": "1",
+                    "REACHY_MINI_SOCIAL_ATTENTION_SHADOW": "1",
+                    "REACHY_MINI_SPEECH_DIRECTION": "1",
+                }
+            )
             env.setdefault("REACHY_MINI_VOICE_ATTENTION", "1")
             env.setdefault("REACHY_MINI_SOCIAL_GLANCES", "1")
     env["REACHY_MINI_HOST"] = args.host

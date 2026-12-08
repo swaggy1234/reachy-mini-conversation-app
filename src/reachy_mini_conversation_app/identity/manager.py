@@ -6,29 +6,29 @@ delayed embeddings for stale generations are ignored.
 """
 
 from __future__ import annotations
-
 import logging
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
+from reachy_mini_conversation_app.identity.types import (
+    ALLOWED_TRANSITIONS,
+    IdentityState,
+    ConfirmationRequest,
+    RecognitionEvidence,
+    TrackIdentitySnapshot,
+)
 from reachy_mini_conversation_app.identity.config import (
     DEFAULT_THRESHOLDS,
     RecognitionThresholds,
 )
-from reachy_mini_conversation_app.identity.confirmation import (
-    ConfirmationOutcome,
-    ConfirmationQueue,
-    ConfirmationResult,
-)
 from reachy_mini_conversation_app.identity.matcher import RankedCandidate, rank_profiles
 from reachy_mini_conversation_app.identity.registry import IdentityRegistry
-from reachy_mini_conversation_app.identity.types import (
-    ALLOWED_TRANSITIONS,
-    ConfirmationRequest,
-    IdentityState,
-    RecognitionEvidence,
-    TrackIdentitySnapshot,
+from reachy_mini_conversation_app.identity.confirmation import (
+    ConfirmationQueue,
+    ConfirmationResult,
+    ConfirmationOutcome,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -96,17 +96,13 @@ class IdentityManager:
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None:
-                self._tracks[track_id] = _TrackRecord(
-                    track_id=track_id, appearance_generation=appearance_generation
-                )
+                self._tracks[track_id] = _TrackRecord(track_id=track_id, appearance_generation=appearance_generation)
                 return
             if appearance_generation > rec.appearance_generation:
                 self._invalidate_locked(rec, reason="appearance_generation_bump")
                 rec.appearance_generation = appearance_generation
 
-    def invalidate_track(
-        self, track_id: int, *, reason: str, bump_generation: bool = True
-    ) -> None:
+    def invalidate_track(self, track_id: int, *, reason: str, bump_generation: bool = True) -> None:
         """Clear confirmed/candidate state when physical continuity is uncertain."""
         with self._lock:
             rec = self._tracks.get(track_id)
@@ -159,9 +155,7 @@ class IdentityManager:
             frame_id=frame_id,
         )
 
-    def rank_scores(
-        self, scores: list[tuple[int, str, float]]
-    ) -> RankedCandidate:
+    def rank_scores(self, scores: list[tuple[int, str, float]]) -> RankedCandidate:
         return rank_profiles(scores, self._thresholds)
 
     def observe(self, evidence: RecognitionEvidence) -> ObserveResult:
@@ -249,9 +243,7 @@ class IdentityManager:
                         rec.vote_name = None
                         rec.candidate_name = None
                         rec.candidate_profile_id = None
-                        transitioned = self._transition_locked(
-                            rec, IdentityState.UNKNOWN, reason="below_keep_alive"
-                        )
+                        transitioned = self._transition_locked(rec, IdentityState.UNKNOWN, reason="below_keep_alive")
                 return ObserveResult(
                     snapshot=self._snapshot_locked(rec),
                     transitioned=transitioned,
@@ -268,9 +260,7 @@ class IdentityManager:
             rec.candidate_profile_id = evidence.best_profile_id
 
             if rec.state == IdentityState.UNKNOWN:
-                transitioned = self._transition_locked(
-                    rec, IdentityState.CANDIDATE, reason="above_candidate"
-                )
+                transitioned = self._transition_locked(rec, IdentityState.CANDIDATE, reason="above_candidate")
 
             # Strong recognition + votes → await conversational confirmation.
             # Never auto-confirm here.
@@ -285,31 +275,34 @@ class IdentityManager:
                 and rec.votes >= self._thresholds.required_votes
                 and (
                     released_conflict
-                    or rec.state in {
+                    or rec.state
+                    in {
                         IdentityState.CANDIDATE,
                         IdentityState.UNKNOWN,
                         IdentityState.AWAITING_CONFIRMATION,
                     }
                 )
             ):
-                claim = self.registry.claim(
-                    evidence.best_profile_id or -1, evidence.track_id
-                )
+                claim = self.registry.claim(evidence.best_profile_id or -1, evidence.track_id)
                 if not claim.ok:
-                    transitioned = self._transition_locked(
-                        rec, IdentityState.CONFLICTED, reason="registry_exclusive"
-                    ) or transitioned
+                    transitioned = (
+                        self._transition_locked(rec, IdentityState.CONFLICTED, reason="registry_exclusive")
+                        or transitioned
+                    )
                     return ObserveResult(
                         snapshot=self._snapshot_locked(rec),
                         transitioned=transitioned,
                         rejected_reason=claim.reason,
                     )
                 if rec.state != IdentityState.AWAITING_CONFIRMATION:
-                    transitioned = self._transition_locked(
-                        rec,
-                        IdentityState.AWAITING_CONFIRMATION,
-                        reason="strong_votes",
-                    ) or transitioned
+                    transitioned = (
+                        self._transition_locked(
+                            rec,
+                            IdentityState.AWAITING_CONFIRMATION,
+                            reason="strong_votes",
+                        )
+                        or transitioned
+                    )
                 if evidence.best_profile_id is not None:
                     prompt = ConfirmationQueue.recognize_prompt(name)
                     queued = self.confirmations.enqueue_recognize(
@@ -391,17 +384,13 @@ class IdentityManager:
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None:
-                rec = _TrackRecord(
-                    track_id=track_id, appearance_generation=appearance_generation
-                )
+                rec = _TrackRecord(track_id=track_id, appearance_generation=appearance_generation)
                 self._tracks[track_id] = rec
             elif appearance_generation != rec.appearance_generation:
                 # User/dashboard intent wins over a stale manager generation.
                 self._invalidate_locked(rec, reason="assign_resync_generation")
                 rec.appearance_generation = appearance_generation
-            return self._assign_confirmed_locked(
-                rec, profile_id=profile_id, name=name, source=source
-            )
+            return self._assign_confirmed_locked(rec, profile_id=profile_id, name=name, source=source)
 
     def mark_temporarily_lost(self, track_id: int) -> None:
         with self._lock:
@@ -410,9 +399,7 @@ class IdentityManager:
                 return
             self._transition_locked(rec, IdentityState.TEMPORARILY_LOST, reason="left_view")
 
-    def reacquire_confirmed(
-        self, track_id: int, *, appearance_generation: int, profile_id: int, name: str
-    ) -> bool:
+    def reacquire_confirmed(self, track_id: int, *, appearance_generation: int, profile_id: int, name: str) -> bool:
         """Restore CONFIRMED after TEMPORARILY_LOST only if registry allows and gen matches."""
         with self._lock:
             rec = self._tracks.get(track_id)
@@ -494,9 +481,7 @@ class IdentityManager:
         if rec.state != IdentityState.UNKNOWN:
             self._transition_locked(rec, IdentityState.UNKNOWN, reason=reason)
 
-    def _transition_locked(
-        self, rec: _TrackRecord, new_state: IdentityState, *, reason: str
-    ) -> bool:
+    def _transition_locked(self, rec: _TrackRecord, new_state: IdentityState, *, reason: str) -> bool:
         old = rec.state
         if old == new_state:
             return False
@@ -511,9 +496,7 @@ class IdentityManager:
             )
             raise ValueError(f"Illegal identity transition {old} → {new_state}")
         rec.state = new_state
-        rec.registry_conflict_profile_id = (
-            rec.candidate_profile_id if reason == "registry_exclusive" else None
-        )
+        rec.registry_conflict_profile_id = rec.candidate_profile_id if reason == "registry_exclusive" else None
         logger.info(
             "identity_transition track=%s %s→%s reason=%s",
             rec.track_id,

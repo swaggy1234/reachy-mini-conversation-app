@@ -5,12 +5,11 @@ A learned template must never independently authorize additional learning.
 """
 
 from __future__ import annotations
-
+import time
 import logging
 import sqlite3
-import time
-from dataclasses import dataclass
 from pathlib import Path
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +18,7 @@ from reachy_mini_conversation_app.face_embeddings import FACE_MODEL
 from reachy_mini_conversation_app.identity.config import RecognitionThresholds
 from reachy_mini_conversation_app.identity.gallery import FaceGallery
 from reachy_mini_conversation_app.identity.matcher import cosine_similarity
+
 
 logger = logging.getLogger(__name__)
 
@@ -83,11 +83,7 @@ class ContinualLearningGate:
             return LearningDecision(False, "face_crop_quality_insufficient")
         if not diversity_ok:
             return LearningDecision(False, "appearance_not_diverse_enough")
-        floor = (
-            self.thresholds.learning
-            if self.thresholds is not None
-            else 0.80
-        )
+        floor = self.thresholds.learning if self.thresholds is not None else 0.80
         if similarity < floor:
             return LearningDecision(
                 False,
@@ -137,9 +133,7 @@ class ContinualLearningGate:
             similarity_to_trusted=trusted_sim,
         )
 
-    def _best_trusted_similarity(
-        self, profile_id: int, embedding: NDArray[np.floating]
-    ) -> float | None:
+    def _best_trusted_similarity(self, profile_id: int, embedding: NDArray[np.floating]) -> float | None:
         probe = np.asarray(embedding, dtype=np.float32).reshape(-1)
         best: float | None = None
         for vid, pid, _name, vec, source in self._gallery.load_active_templates():

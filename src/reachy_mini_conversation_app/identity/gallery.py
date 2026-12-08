@@ -1,21 +1,21 @@
 """Template retrieval, gallery audit, and safe quarantine (no automatic deletion)."""
 
 from __future__ import annotations
-
+import time
 import logging
 import sqlite3
-import time
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Iterator
+from pathlib import Path
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import numpy as np
 from numpy.typing import NDArray
 
+from reachy_mini_conversation_app.identity.types import GalleryTemplateInfo
 from reachy_mini_conversation_app.face_embeddings import FACE_MODEL
 from reachy_mini_conversation_app.identity.matcher import cosine_similarity, pairwise_cosine_matrix
-from reachy_mini_conversation_app.identity.types import GalleryTemplateInfo
+
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +68,9 @@ class FaceGallery:
         """Additive columns + quarantine log. Never drops existing templates."""
         cols = {str(row[1]) for row in connection.execute("PRAGMA table_info(face_vectors)")}
         if "trusted" not in cols:
-            connection.execute(
-                "ALTER TABLE face_vectors ADD COLUMN trusted INTEGER NOT NULL DEFAULT 1"
-            )
+            connection.execute("ALTER TABLE face_vectors ADD COLUMN trusted INTEGER NOT NULL DEFAULT 1")
         if "quarantined" not in cols:
-            connection.execute(
-                "ALTER TABLE face_vectors ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0"
-            )
+            connection.execute("ALTER TABLE face_vectors ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0")
         if "source" not in cols:
             # legacy_or_unverified: no enrollment vs reinforce provenance was stored historically
             connection.execute(
@@ -145,9 +141,7 @@ class FaceGallery:
             out.append((int(vid), int(pid), str(name), vec, str(source)))
         return out
 
-    def score_probe(
-        self, embedding: NDArray[np.floating]
-    ) -> list[tuple[int, str, float]]:
+    def score_probe(self, embedding: NDArray[np.floating]) -> list[tuple[int, str, float]]:
         """Best template similarity per profile (active, non-quarantined only)."""
         probe = np.asarray(embedding, dtype=np.float32).reshape(-1)
         best: dict[int, tuple[str, float]] = {}
@@ -276,9 +270,7 @@ class FaceGallery:
             generated_at_ms=int(time.time() * 1000),
         )
 
-    def quarantine(
-        self, vector_id: int, *, reason: str, actor: str = "manual_review"
-    ) -> bool:
+    def quarantine(self, vector_id: int, *, reason: str, actor: str = "manual_review") -> bool:
         """Mark a template quarantined (excluded from matching). Does not delete."""
         reason = " ".join(reason.split()).strip() or "manual_review"
         with self._connect(readonly=False) as connection:
@@ -301,20 +293,14 @@ class FaceGallery:
                 "(vector_id, profile_id, action, reason, created_at) VALUES (?, ?, ?, ?, ?)",
                 (vector_id, profile_id, f"quarantine:{actor}", reason, int(time.time() * 1000)),
             )
-        logger.warning(
-            "Quarantined face_vector id=%s profile=%s reason=%s", vector_id, profile_id, reason
-        )
+        logger.warning("Quarantined face_vector id=%s profile=%s reason=%s", vector_id, profile_id, reason)
         return True
 
-    def restore_from_quarantine(
-        self, vector_id: int, *, reason: str = "manual_restore"
-    ) -> bool:
+    def restore_from_quarantine(self, vector_id: int, *, reason: str = "manual_restore") -> bool:
         """Clear quarantine flag after human review. Still not auto-trusted for learning."""
         with self._connect(readonly=False) as connection:
             self.ensure_schema(connection)
-            row = connection.execute(
-                "SELECT profile_id FROM face_vectors WHERE id = ?", (vector_id,)
-            ).fetchone()
+            row = connection.execute("SELECT profile_id FROM face_vectors WHERE id = ?", (vector_id,)).fetchone()
             if row is None:
                 return False
             profile_id = int(row[0])

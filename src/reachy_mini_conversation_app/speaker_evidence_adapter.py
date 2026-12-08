@@ -8,9 +8,9 @@ Old import paths keep working and resolve to the same module object::
 """
 
 from __future__ import annotations
-
 import sys
 
 from reachy_mini_conversation_app.attention import speaker_evidence_adapter as _canonical
+
 
 sys.modules[__name__] = _canonical

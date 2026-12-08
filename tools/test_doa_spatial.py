@@ -11,12 +11,11 @@ Watch ``bin`` and ``speech`` flip. Face Insight :8765 shows DoA? tags when faces
 """
 
 from __future__ import annotations
-
-import argparse
+import sys
 import json
 import math
-import sys
 import time
+import argparse
 import urllib.error
 import urllib.request
 
@@ -77,7 +76,7 @@ def main() -> int:
                     angle_f = float(angle) if angle is not None else None
                 except (TypeError, ValueError):
                     angle_f = None
-                deg = (math.degrees(angle_f) if angle_f is not None else float("nan"))
+                deg = math.degrees(angle_f) if angle_f is not None else float("nan")
                 label = bin_label(angle_f)
                 flag = "SPEAK" if speech else "quiet"
                 note = "" if speech else "(bin only meaningful while speaking)"

@@ -10,28 +10,28 @@ One-person checklist (log while performing):
 """
 
 from __future__ import annotations
-
-import argparse
-import json
 import re
 import sys
+import json
 import time
+import argparse
 import urllib.request
 from pathlib import Path
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from reachy_mini_conversation_app.multiparty_attention import (  # noqa: E402
+    VisiblePerson,
     AttentionDryRunLog,
     MultipartyAttentionPolicy,
-    VisiblePerson,
 )
 from reachy_mini_conversation_app.speaker_evidence_adapter import (  # noqa: E402
-    AudioObservation,
     DoAFaceClaim,
-    SpeakerEvidenceAdapter,
+    AudioObservation,
     VisualObservation,
+    SpeakerEvidenceAdapter,
 )
 
 
@@ -155,11 +155,7 @@ def main() -> int:
                     doa_angle_rad=(
                         float(asd["doa_angle"])
                         if asd.get("doa_angle") is not None
-                        else (
-                            float(asd["doa_calibrated"])
-                            if asd.get("doa_calibrated") is not None
-                            else None
-                        )
+                        else (float(asd["doa_calibrated"]) if asd.get("doa_calibrated") is not None else None)
                     ),
                     timestamp_mono=now,
                     source="overlay_asd",
@@ -194,9 +190,11 @@ def main() -> int:
                         actual = int(t["id"])
                         break
 
-            state = hud["state"] if hud["state"] in {
-                "IDLE", "GREETING", "LISTENING", "THINKING", "SPEAKING", "TURN_YIELDING"
-            } else "IDLE"
+            state = (
+                hud["state"]
+                if hud["state"] in {"IDLE", "GREETING", "LISTENING", "THINKING", "SPEAKING", "TURN_YIELDING"}
+                else "IDLE"
+            )
             decision = policy.decide(
                 people=people,
                 speaker=evidence,

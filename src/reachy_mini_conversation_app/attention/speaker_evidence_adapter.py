@@ -23,18 +23,18 @@ Does not enable motors. Experimental ASD scores remain non-verified.
 """
 
 from __future__ import annotations
-
 import time
-from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
+from dataclasses import field, asdict, dataclass
 
 from reachy_mini_conversation_app.multiparty_attention import (
+    VisiblePerson,
     EvidenceSource,
     SpeakerEvidence,
-    VisiblePerson,
-    build_speaker_evidence,
     speaker_is_verified,
+    build_speaker_evidence,
 )
+
 
 SceneLabel = Literal[
     "silence",
@@ -165,14 +165,8 @@ class SpeakerEvidenceAdapter:
         if claim.track_id is not None and claim.track_id not in visible_ids:
             detected = None  # claim points at missing track
 
-        overlapping = (
-            claim.scene in {"overlapping_speech", "OVERLAP", "overlap"}
-            or len(claim.active_ids) > 1
-        )
-        offscreen = (
-            speech_active
-            and n == 0
-        ) or claim.scene in {"offscreen_speaker", "OFFSCREEN", "offscreen_speech"}
+        overlapping = claim.scene in {"overlapping_speech", "OVERLAP", "overlap"} or len(claim.active_ids) > 1
+        offscreen = (speech_active and n == 0) or claim.scene in {"offscreen_speaker", "OFFSCREEN", "offscreen_speech"}
 
         # Optional ASD peek — informational only by default.
         asd_best_id: int | None = None
@@ -218,12 +212,7 @@ class SpeakerEvidenceAdapter:
             track_id = None
             confidence = 0.0
             reason = claim.reason or "multi_face_unknown_speaker"
-        elif (
-            asd_best_id is not None
-            and asd_best_score is not None
-            and asd_best_score >= 0.55
-            and allow_asd_verified
-        ):
+        elif asd_best_id is not None and asd_best_score is not None and asd_best_score >= 0.55 and allow_asd_verified:
             # Reserved path — disabled until ASD accuracy is evaluated.
             source = "verified"
             track_id = asd_best_id

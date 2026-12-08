@@ -124,15 +124,18 @@ async def test_console_feeds_host_on_real_player_submission() -> None:
     assert signals == ["player_submission", "estimated_player_drain"]
 
 
-@pytest.mark.parametrize(("text", "intent", "topic"), [
-    ("Hey Reachy, tell me about PARCS Lab", "overview", "overview"),
-    ("What do you guys do here?", "overview", "overview"),
-    ("What are you working on?", "overview", "overview"),
-    ("I'd like to learn about this lab.", "overview", "overview"),
-    ("Tell me about the robots", "topic", "multi-robot"),
-    ("Hi Reachy!", "greeting", "overview"),
-    ("What does the lab build for older adults?", "topic", "aging-in-place"),
-])
+@pytest.mark.parametrize(
+    ("text", "intent", "topic"),
+    [
+        ("Hey Reachy, tell me about PARCS Lab", "overview", "overview"),
+        ("What do you guys do here?", "overview", "overview"),
+        ("What are you working on?", "overview", "overview"),
+        ("I'd like to learn about this lab.", "overview", "overview"),
+        ("Tell me about the robots", "topic", "multi-robot"),
+        ("Hi Reachy!", "greeting", "overview"),
+        ("What does the lab build for older adults?", "topic", "aging-in-place"),
+    ],
+)
 def test_voice_activation_routes_from_idle(text, intent, topic):
     host = InteractionOrchestrator()
     host.user_started(1)
@@ -328,7 +331,7 @@ def test_cohost_request_addresses_the_group_not_the_person_who_asked() -> None:
 
 
 def test_misheard_lab_name_routes_as_parcs() -> None:
-    from reachy_mini_conversation_app.parcs.tour_intent import addresses_audience, words
+    from reachy_mini_conversation_app.parcs.tour_intent import words, addresses_audience
 
     assert "parcs lab" in words("Hey Richie, what's the park slide?")
     assert "parcs lab" in words("tell me about the parks lab")

@@ -6,14 +6,14 @@ produced by the tracker (UNKNOWN / CANDIDATE / CONFIRMED).
 """
 
 from __future__ import annotations
-
 import os
+import time
 import secrets
 import threading
-import time
-from collections import deque
-from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
+from collections import deque
+from dataclasses import field, asdict, dataclass
+
 
 IdentityLabel = Literal["UNKNOWN", "CANDIDATE", "CONFIRMED"]
 

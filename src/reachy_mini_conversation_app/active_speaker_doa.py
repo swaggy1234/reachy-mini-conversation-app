@@ -12,13 +12,12 @@ gaps, and ranks faces by angular error. Face *size* is never used as a prior.
 """
 
 from __future__ import annotations
-
 import math
-import threading
 import time
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any
+from dataclasses import field, dataclass
+
 
 if TYPE_CHECKING:
     from reachy_mini_conversation_app.attention.doa_observation_service import DoAObservation
@@ -134,12 +133,7 @@ class ActiveSpeakerFuser:
 
         # Online offset: single visible face + held speech → DoA should match that face.
         visible_boxes = [
-            tr
-            for tr in tracks
-            if (b := list(tr.get("box") or [0, 0, 0, 0]))
-            and len(b) >= 4
-            and b[2] > 1
-            and b[3] > 1
+            tr for tr in tracks if (b := list(tr.get("box") or [0, 0, 0, 0])) and len(b) >= 4 and b[2] > 1 and b[3] > 1
         ]
         if (
             speech_held
@@ -281,9 +275,7 @@ class ActiveSpeakerFuser:
             by_asd = sorted(scored, key=lambda t: -(t.asd_score or 0.0))
             best, second = by_asd[0], by_asd[1] if len(by_asd) > 1 else None
             if (best.asd_score or 0.0) < 0.55:
-                return SceneState.UNKNOWN, [], (
-                    f"LR-ASD best={best.asd_score:.2f}<0.55 — refuse forced assign"
-                )
+                return SceneState.UNKNOWN, [], (f"LR-ASD best={best.asd_score:.2f}<0.55 — refuse forced assign")
             if second and (best.asd_score or 0) - (second.asd_score or 0) < 0.08:
                 if (second.asd_score or 0) >= 0.55:
                     return (
@@ -300,10 +292,14 @@ class ActiveSpeakerFuser:
             return SceneState.UNKNOWN, [], "speech held but DoA angle missing"
 
         if best.angular_error_rad > cfg.max_match_error_rad:
-            return SceneState.OFFSCREEN, [], (
-                f"best angular_error={best.angular_error_rad:.3f}rad "
-                f"> max_match_error={cfg.max_match_error_rad:.3f}rad "
-                f"(doa_cal={doa_cal}; offset={self._doa_offset_rad:.3f})"
+            return (
+                SceneState.OFFSCREEN,
+                [],
+                (
+                    f"best angular_error={best.angular_error_rad:.3f}rad "
+                    f"> max_match_error={cfg.max_match_error_rad:.3f}rad "
+                    f"(doa_cal={doa_cal}; offset={self._doa_offset_rad:.3f})"
+                ),
             )
 
         # Multi-face DoA: only assign when one face is clearly closer to the sound

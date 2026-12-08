@@ -1,7 +1,6 @@
 """Intrinsics-only camera stub for browser-only / no_media head aiming."""
 
 from __future__ import annotations
-
 from typing import Any
 
 
@@ -13,8 +12,9 @@ def install_calibration_only_camera(robot: Any) -> None:
     ``.K`` / ``.D``. This stub is calibration only — not a second video consumer.
     """
     import numpy as np
-    from reachy_mini.media.camera_constants import CameraResolution, ReachyMiniWirelessCamSpecs
+
     from reachy_mini.media.camera_utils import scale_intrinsics
+    from reachy_mini.media.camera_constants import CameraResolution, ReachyMiniWirelessCamSpecs
 
     class _CalibrationOnlyCamera:
         """Intrinsics-only stub. Browser H.264 owns the live frames."""

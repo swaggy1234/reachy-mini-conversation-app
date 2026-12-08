@@ -5,11 +5,12 @@ import time
 import logging
 import threading
 from collections import deque
-from dataclasses import dataclass, replace
+from dataclasses import replace, dataclass
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
+
 from reachy_mini.io.protocol import HeadPoseMsg, JointPositionsMsg
 from reachy_mini.io.ws_client import WSClient
 
@@ -53,8 +54,13 @@ class HeadPoseFeedback:
             return self._epoch
 
     def observe(
-        self, timestamp: float, pose: NDArray[np.float64] | None, *, epoch: float | None = None,
-        body_yaw: float | None = None, antennas: tuple[float, float] | None = None,
+        self,
+        timestamp: float,
+        pose: NDArray[np.float64] | None,
+        *,
+        epoch: float | None = None,
+        body_yaw: float | None = None,
+        antennas: tuple[float, float] | None = None,
         joints_received_at: float | None = None,
     ) -> None:
         """Store a measured pose or advance the epoch after a feedback gap."""
@@ -79,9 +85,16 @@ class HeadPoseFeedback:
                             if gap_log is None:
                                 gap_log = ("joints", joints_received_at - self._last_motor_timestamp)
                     self._last_motor_timestamp = joints_received_at
-                self._poses.append(MeasuredHeadPose(
-                    timestamp, matrix, self._epoch if epoch is None else epoch, body_yaw, antennas, joints_received_at,
-                ))
+                self._poses.append(
+                    MeasuredHeadPose(
+                        timestamp,
+                        matrix,
+                        self._epoch if epoch is None else epoch,
+                        body_yaw,
+                        antennas,
+                        joints_received_at,
+                    )
+                )
         if gap_log is not None:
             logger.info("SDK %s feedback gap %.0f ms; continuity epoch advanced", gap_log[0], 1000 * gap_log[1])
 
@@ -110,11 +123,17 @@ class HeadPoseFeedback:
                     antennas = measurement.antennas_joint_positions
                     if (
                         0 <= received_at - joints_at <= HEAD_POSE_MAX_SKEW_S
-                        and len(head) == 7 and len(antennas) == 2
+                        and len(head) == 7
+                        and len(antennas) == 2
                         and all(math.isfinite(angle) for angle in (*head, *antennas))
                     ):
-                        self.observe(received_at, pose, body_yaw=head[0], antennas=(antennas[0], antennas[1]),
-                                     joints_received_at=joints_at)
+                        self.observe(
+                            received_at,
+                            pose,
+                            body_yaw=head[0],
+                            antennas=(antennas[0], antennas[1]),
+                            joints_received_at=joints_at,
+                        )
                         return
                 self.observe(received_at, pose)
 
@@ -182,14 +201,19 @@ class HeadPoseFeedback:
                         assert sample.joints_received_at is not None
                         if timestamp - sample.joints_received_at > HEAD_POSE_MAX_SKEW_S:
                             break
-                        return replace(sample, timestamp=sample.joints_received_at,
-                                       feedback_epoch=max(self._epoch, self._motor_epoch))
+                        return replace(
+                            sample,
+                            timestamp=sample.joints_received_at,
+                            feedback_epoch=max(self._epoch, self._motor_epoch),
+                        )
                     return sample
                 break
         return None
 
     def sample(
-        self, feedback: threading.Event, read_pose: Callable[[], NDArray[np.float64]],
+        self,
+        feedback: threading.Event,
+        read_pose: Callable[[], NDArray[np.float64]],
         read_joints: Callable[[], tuple[list[float], list[float]]] | None = None,
         joints_received: threading.Event | None = None,
     ) -> None:
@@ -212,8 +236,10 @@ class HeadPoseFeedback:
             # The daemon publishes measured joints immediately before the corresponding head pose.
             try:
                 head_joints, antenna_joints = read_joints()
-                if len(head_joints) == 7 and len(antenna_joints) == 2 and all(
-                    math.isfinite(value) for value in (*head_joints, *antenna_joints)
+                if (
+                    len(head_joints) == 7
+                    and len(antenna_joints) == 2
+                    and all(math.isfinite(value) for value in (*head_joints, *antenna_joints))
                 ):
                     body_yaw = float(head_joints[0])
                     antennas = (float(antenna_joints[0]), float(antenna_joints[1]))
@@ -222,7 +248,10 @@ class HeadPoseFeedback:
         self.observe(stamp, pose, body_yaw=body_yaw, antennas=antennas)
 
     def run(
-        self, stop: threading.Event, feedback: threading.Event, read_pose: Callable[[], NDArray[np.float64]],
+        self,
+        stop: threading.Event,
+        feedback: threading.Event,
+        read_pose: Callable[[], NDArray[np.float64]],
         read_joints: Callable[[], tuple[list[float], list[float]]] | None = None,
         joints_received: threading.Event | None = None,
     ) -> None:
@@ -280,7 +309,8 @@ class SdkLinkSupervisor:
         self._next_attempt = now + self._retry_s
         logger.warning(
             "SDK WebSocket %s (silent %.1f s); reconnecting feedback/command link",
-            "receive loop alive but stalled" if alive else "closed", silent_for,
+            "receive loop alive but stalled" if alive else "closed",
+            silent_for,
         )
         old = client._ws
         if old is not None and alive:
@@ -290,14 +320,17 @@ class SdkLinkSupervisor:
                 pass
             if thread is not None:
                 thread.join(timeout=1.0)
-        from reachy_mini.io.ws_client import _is_loopback_host
         import websockets.exceptions
         import websockets.sync.client as ws_sync
+
+        from reachy_mini.io.ws_client import _is_loopback_host
 
         uri = f"ws://{client.host}:{client.port}/ws/sdk"
         try:
             ws = ws_sync.connect(
-                uri, compression=None if _is_loopback_host(client.host) else "deflate", open_timeout=3.0,
+                uri,
+                compression=None if _is_loopback_host(client.host) else "deflate",
+                open_timeout=3.0,
             )
         except (OSError, websockets.exceptions.InvalidHandshake, TimeoutError) as exc:
             logger.warning("SDK WebSocket reconnect failed: %s", exc)

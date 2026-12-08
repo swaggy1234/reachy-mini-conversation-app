@@ -7,15 +7,14 @@ Set REACHY_MINI_SOCIAL_ATTENTION=0 to restore the legacy choose() behavior.
 """
 
 from __future__ import annotations
-
-import math
 import os
+import math
 import time
 import logging
 import threading
+from typing import Literal, Iterable
 from collections import deque
 from dataclasses import dataclass
-from typing import Iterable, Literal
 
 import numpy as np
 import requests
@@ -104,9 +103,7 @@ class SoundDirectionReader:
             angle = float(obs.angle_rad)
             if not math.isfinite(angle):
                 return None
-            direction = self.robot.get_current_head_pose()[:3, :3] @ np.array(
-                [math.sin(angle), math.cos(angle), 0.0]
-            )
+            direction = self.robot.get_current_head_pose()[:3, :3] @ np.array([math.sin(angle), math.cos(angle), 0.0])
             return math.atan2(float(direction[1]), float(direction[0]))
         except (ValueError, KeyError, TypeError, RuntimeError) as exc:
             now = time.monotonic()
@@ -372,10 +369,7 @@ class GroupAttention:
                 return self._gaze_target_id
 
             # Keep social memory of preferred during brief gaps; do not invent a new one.
-            if (
-                self._gaze_target_id is not None
-                and self._gaze_target_id not in ordered_ids
-            ):
+            if self._gaze_target_id is not None and self._gaze_target_id not in ordered_ids:
                 if self._lost_preferred_at is None:
                     self._lost_preferred_at = now
                     self._remembered_preferred = self._gaze_target_id
@@ -415,10 +409,7 @@ class GroupAttention:
             self.target = ordered_ids[0]
             self.target_since = now
         elif (
-            self._group_sweep
-            and responding
-            and len(ordered_ids) > 1
-            and now - self.target_since >= GROUP_SCAN_DWELL_S
+            self._group_sweep and responding and len(ordered_ids) > 1 and now - self.target_since >= GROUP_SCAN_DWELL_S
         ):
             index = ordered_ids.index(self.target) + self.direction
             if not 0 <= index < len(ordered_ids):

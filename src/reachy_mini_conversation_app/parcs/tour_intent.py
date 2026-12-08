@@ -1,8 +1,8 @@
 """Route familiar visitor intents by concepts and the current dialogue context."""
 
 from __future__ import annotations
-
 import re
+
 
 TOPICS = {
     "multi-robot": ("robots working together", "multiple robots coordination handoff"),
@@ -20,14 +20,26 @@ _TOPIC_CONCEPTS = {
     "team": r"\b(?:members|team|professor|leads|director|people in the lab|who works)\b",
     "news": r"\b(?:news|recent projects|ongoing projects|latest)\b",
 }
-_TOUR_CONCEPTS = re.compile(r"\b(?:parcs|lab|research|tour|what (?:do|are) (?:you|you guys)|what happens here|learn about)\b")
+_TOUR_CONCEPTS = re.compile(
+    r"\b(?:parcs|lab|research|tour|what (?:do|are) (?:you|you guys)|what happens here|learn about)\b"
+)
 _TOPIC_MARKERS = {
     "aging-in-place": ("aging", "older adults", "assistive", "home"),
     "perception": ("perception", "perceive", "identities", "bodies"),
     "multi-robot": ("bimanual", " join ", "handoff", "working together", "coordination"),
 }
 _ACCEPT = {"yes", "yeah", "yep", "sure", "okay", "ok", "go ahead", "sounds good", "please do"}
-_END = {"stop", "thanks", "thank you", "no thanks", "no thank you", "thats enough", "that is enough", "im done", "goodbye"}
+_END = {
+    "stop",
+    "thanks",
+    "thank you",
+    "no thanks",
+    "no thank you",
+    "thats enough",
+    "that is enough",
+    "im done",
+    "goodbye",
+}
 
 
 # Speech recognition often hears "PARCS lab" as one of these; route them as the lab's name.
@@ -55,12 +67,14 @@ def addresses_audience(text: str) -> bool:
 def is_topic_reference(text: str) -> bool:
     """Whether a lookup needs the resolved topic rather than the literal words."""
     phrase = words(text)
-    return phrase in _ACCEPT or bool(re.fullmatch(
-        r"(?:the )?(?:first|second)(?: one| option)?|(?:what about )?(?:the )?other one|that one|"
-        r"(?:can you )?(?:tell me more|go deeper|go on|explain more)(?: about that)?|"
-        r"(?:please )?(?:continue|resume)(?: the tour)?",
-        phrase,
-    ))
+    return phrase in _ACCEPT or bool(
+        re.fullmatch(
+            r"(?:the )?(?:first|second)(?: one| option)?|(?:what about )?(?:the )?other one|that one|"
+            r"(?:can you )?(?:tell me more|go deeper|go on|explain more)(?: about that)?|"
+            r"(?:please )?(?:continue|resume)(?: the tour)?",
+            phrase,
+        )
+    )
 
 
 def visitor_intent(text: str, topic: str | None, options: tuple[str, ...]) -> tuple[str, str | None]:
@@ -69,9 +83,13 @@ def visitor_intent(text: str, topic: str | None, options: tuple[str, ...]) -> tu
     phrase = re.sub(r"^(?:(?:hi|hello|hey) (?:reachy|richie)\b|hey\b)\s*", "", original)
     if original in {"hi", "hello", "hey", "hi reachy", "hello reachy", "hey reachy", "hi richie", "hey richie"}:
         return "greeting", None
-    if phrase in _END or phrase.startswith(("stop the tour", "end the tour", "thats enough ")) or re.fullmatch(
-        r"(?:thanks|thank you) (?:thats enough|that is enough|for (?:the tour|showing (?:me|us) around))",
-        phrase,
+    if (
+        phrase in _END
+        or phrase.startswith(("stop the tour", "end the tour", "thats enough "))
+        or re.fullmatch(
+            r"(?:thanks|thank you) (?:thats enough|that is enough|for (?:the tour|showing (?:me|us) around))",
+            phrase,
+        )
     ):
         return "end", None
     if phrase == "no":
@@ -104,7 +122,12 @@ def invitation_reply(text: str) -> str:
     """Interpret a reply to the consent question, separate from tour routing."""
     phrase = words(text)
     if phrase in _ACCEPT or phrase in {
-        "tell me more", "what is it", "what is that", "id love to", "we would love to", "yes please"
+        "tell me more",
+        "what is it",
+        "what is that",
+        "id love to",
+        "we would love to",
+        "yes please",
     }:
         return "accept"
     if phrase in _END or phrase in {"no", "not right now", "maybe later", "another time", "not now"}:

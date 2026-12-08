@@ -6,10 +6,10 @@ MovementManager executes the aims through the existing face-tracking controller 
 """
 
 from __future__ import annotations
-
-import logging
 import math
-from dataclasses import dataclass, field
+import logging
+from dataclasses import field, dataclass
+
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +132,8 @@ class GroupFraming:
     def _near(self, bearing: float, now: float, radius: float) -> tuple[int, float] | None:
         """The remembered person nearest ``bearing`` within ``radius``."""
         best = min(
-            ((abs(math.remainder(b - bearing, math.tau)), (t, b)) for t, b in self._clusters(now)), default=None,
+            ((abs(math.remainder(b - bearing, math.tau)), (t, b)) for t, b in self._clusters(now)),
+            default=None,
         )
         return best[1] if best is not None and best[0] <= radius else None
 
@@ -146,12 +147,17 @@ class GroupFraming:
                 talker.since = now  # A new stretch of talking after a pause.
             talker.last = now
             return
-        if any(abs(math.remainder(voice - b, math.tau)) <= self.speaker_rad for b, until in self._ignored if now <= until):
+        if any(
+            abs(math.remainder(voice - b, math.tau)) <= self.speaker_rad for b, until in self._ignored if now <= until
+        ):
             return
         self._candidates = [c for c in self._candidates if now - c.last <= self.talk_gap_s]
         cand = next(
-            (c for c in self._candidates
-             if any(abs(math.remainder(voice - b, math.tau)) <= self.speaker_rad for b in c.heard_at)),
+            (
+                c
+                for c in self._candidates
+                if any(abs(math.remainder(voice - b, math.tau)) <= self.speaker_rad for b in c.heard_at)
+            ),
             None,
         )
         if cand is not None:
@@ -171,7 +177,8 @@ class GroupFraming:
             self._candidates.remove(cand)
             logger.info(
                 "Group gaze: turning to %s talking at %.0f°",
-                "person %d" % cand.track if cand.track is not None else "an unseen voice", math.degrees(cand.bearing),
+                "person %d" % cand.track if cand.track is not None else "an unseen voice",
+                math.degrees(cand.bearing),
             )
 
     def _speaker_hold(
@@ -205,8 +212,12 @@ class GroupFraming:
             if person is not None:
                 talker.track, talker.bearing = person
             face = next(
-                (t for t in fresh_faces if t in self._seen
-                 and abs(math.remainder(self._seen[t][0] - talker.bearing, math.tau)) < self.seen_there_rad),
+                (
+                    t
+                    for t in fresh_faces
+                    if t in self._seen
+                    and abs(math.remainder(self._seen[t][0] - talker.bearing, math.tau)) < self.seen_there_rad
+                ),
                 None,
             )
             if face is not None:
@@ -226,18 +237,23 @@ class GroupFraming:
                 if not talker.mirrored and talker.body_yaw is not None:
                     # The microphones cannot tell front from back: try the other side once.
                     local = math.remainder(talker.bearing - talker.body_yaw, math.tau)
-                    talker.bearing = math.remainder(talker.body_yaw + math.remainder(math.pi - local, math.tau), math.tau)
+                    talker.bearing = math.remainder(
+                        talker.body_yaw + math.remainder(math.pi - local, math.tau), math.tau
+                    )
                     talker.heard_at.append(talker.bearing)
                     talker.mirrored, talker.arrived = True, None
-                    logger.info("Group gaze: no face at the voice; checking the mirror side at %.0f°",
-                                math.degrees(talker.bearing))
+                    logger.info(
+                        "Group gaze: no face at the voice; checking the mirror side at %.0f°",
+                        math.degrees(talker.bearing),
+                    )
                 else:
                     for bearing in talker.heard_at:
                         self._ignored.append((bearing, now + self.ignore_s))
                     self._ignored = [(b, until) for b, until in self._ignored if now <= until]
                     self._talker = None
-                    logger.info("Group gaze: no face found at the voice; ignoring that direction for %.0f s",
-                                self.ignore_s)
+                    logger.info(
+                        "Group gaze: no face found at the voice; ignoring that direction for %.0f s", self.ignore_s
+                    )
                     return None
         return FramingAim("voice_seek", -400, world_yaw=yaw)
 
@@ -278,9 +294,19 @@ class GroupFraming:
         # or not the group fits in the camera view: centring on the middle of a group looked at nobody.
         clusters = self._clusters(now)
         if len(clusters) != self._last_count:
-            mode = "crowd pan" if len(clusters) >= self.crowd_min else "turn-taking" if len(clusters) >= 2 else "one person"
-            logger.info("Group gaze: %d people remembered at %s; %s", len(clusters),
-                        ", ".join(f"{math.degrees(b):.0f}°" for _, b in clusters) or "-", mode)
+            mode = (
+                "crowd pan"
+                if len(clusters) >= self.crowd_min
+                else "turn-taking"
+                if len(clusters) >= 2
+                else "one person"
+            )
+            logger.info(
+                "Group gaze: %d people remembered at %s; %s",
+                len(clusters),
+                ", ".join(f"{math.degrees(b):.0f}°" for _, b in clusters) or "-",
+                mode,
+            )
             self._last_count = len(clusters)
         if len(clusters) < 2:
             self._stop_alternating()
@@ -307,16 +333,20 @@ class GroupFraming:
         # Their face already in view on the way there: lock onto it now (both yaw and pitch) instead of finishing
         # the level glide to a remembered angle first (operator 2026-12-07: group gaze "looks straight and goes
         # back and forth" without centring faces; live log 14:44:03 aimed at 47° with the person in view).
-        matched = [] if crowd else [
-            (abs(math.remainder(self._seen[t][0] - bearing, math.tau)), t)
-            for t in fresh_faces if t in self._seen
-        ]
+        matched = (
+            []
+            if crowd
+            else [
+                (abs(math.remainder(self._seen[t][0] - bearing, math.tau)), t) for t in fresh_faces if t in self._seen
+            ]
+        )
         matched = [item for item in matched if item[0] < self.cluster_rad]
         if abs(math.remainder(bearing - yaw, math.tau)) < math.radians(1) or matched:
             self._arrived_at = self._arrived_at if self._arrived_at is not None else now
             if now - self._arrived_at >= (self.crowd_dwell_s if crowd else self.dwell_s):
                 here = [
-                    t for t, (b, _) in self._seen.items()
+                    t
+                    for t, (b, _) in self._seen.items()
                     if abs(math.remainder(b - bearing, math.tau)) < self.seen_there_rad
                 ]
                 if any(self._seen[t][1] >= self._arrived_at for t in here):
@@ -331,11 +361,14 @@ class GroupFraming:
                         self._misses.pop(track, None)
                         logger.info(
                             "Group gaze: nobody at %.0f° on %d looks; forgetting them (%d people left)",
-                            math.degrees(bearing), self.empty_visits, len(self._clusters(now)),
+                            math.degrees(bearing),
+                            self.empty_visits,
+                            len(self._clusters(now)),
                         )
                     else:
-                        logger.info("Group gaze: nobody seen at %.0f° this pass; still remembering them",
-                                    math.degrees(bearing))
+                        logger.info(
+                            "Group gaze: nobody seen at %.0f° this pass; still remembering them", math.degrees(bearing)
+                        )
                 # Next person in order (a crowd: the far end); turn around at either end of the row.
                 if not 0 <= self._index + self._direction < len(clusters):
                     self._direction = -self._direction
@@ -350,7 +383,8 @@ class GroupFraming:
                 # Resting on them: centre their actual face, by remembered bearing, else (the glide arrived at
                 # their spot) the face nearest the middle of the frame (operator 2026-12-07: faces off-centre).
                 central = [
-                    (abs(cx - frame_width / 2.0), t) for t, (_, cx, _) in fresh_faces.items()
+                    (abs(cx - frame_width / 2.0), t)
+                    for t, (_, cx, _) in fresh_faces.items()
                     if abs(cx - frame_width / 2.0) <= frame_width * self.rest_pick_frac
                 ]
                 face = min(matched)[1] if matched else min(central)[1] if central else None

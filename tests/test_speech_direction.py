@@ -99,18 +99,18 @@ def test_audio_first_requires_current_vad_cluster_and_can_acquire_consistent_fac
     from reachy_mini_conversation_app.attention.speech_direction import acquire_voice_face
 
     adapter = SpeechDirectionAdapter(reflect=True)
-    samples = [_sample(adapter, 10 + i * .15, i * .1, .55, flag=i == 1) for i in range(3)]
+    samples = [_sample(adapter, 10 + i * 0.15, i * 0.1, 0.55, flag=i == 1) for i in range(3)]
     kwargs = dict(now=10.31, vad=True, speech_started=9.95)
     orientation = adapter.propose(samples, {}, **kwargs)
     assert orientation.track_id is None
-    assert orientation.orientation_yaw_rad == pytest.approx(.55)
-    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: .57}) == 4
-    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: -.57}) is None
-    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: .57, 5: .61}) is None
-    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: .57, 5: -.57}) == 4
-    visible = adapter.propose(samples, {4: .57}, **kwargs)
+    assert orientation.orientation_yaw_rad == pytest.approx(0.55)
+    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: 0.57}) == 4
+    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: -0.57}) is None
+    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: 0.57, 5: 0.61}) is None
+    assert acquire_voice_face(orientation.orientation_yaw_rad, {4: 0.57, 5: -0.57}) == 4
+    visible = adapter.propose(samples, {4: 0.57}, **kwargs)
     assert visible.track_id == 4 and visible.orientation_yaw_rad is None
-    assert visible.nearest_face_error_rad == pytest.approx(.02)
+    assert visible.nearest_face_error_rad == pytest.approx(0.02)
     assert adapter.propose(samples, {}, **kwargs, overlapping=True).orientation_yaw_rad is None
     adapter.reset_observations(10.31)
     assert adapter.propose(samples, {}, **kwargs).orientation_yaw_rad is None
@@ -118,8 +118,8 @@ def test_audio_first_requires_current_vad_cluster_and_can_acquire_consistent_fac
 
 def test_audio_first_does_not_turn_on_unflagged_or_ambiguous_polls():
     adapter = SpeechDirectionAdapter(reflect=True)
-    samples = [_sample(adapter, 10 + i * .15, 0, .55, flag=False) for i in range(3)]
+    samples = [_sample(adapter, 10 + i * 0.15, 0, 0.55, flag=False) for i in range(3)]
     kwargs = dict(now=10.31, vad=True, speech_started=9.95)
     assert adapter.propose(samples, {}, **kwargs).orientation_yaw_rad is None
-    ambiguous = adapter.propose(samples, {1: .55, 2: .6}, **kwargs)
+    ambiguous = adapter.propose(samples, {1: 0.55, 2: 0.6}, **kwargs)
     assert ambiguous.reason == "ambiguous_faces" and ambiguous.orientation_yaw_rad is None

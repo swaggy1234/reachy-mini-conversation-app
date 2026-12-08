@@ -59,10 +59,18 @@ def test_agent_starts_on_start_and_stops_the_whole_process_group_on_stop(tmp_pat
     app.write_text(f"#!/bin/bash\nsleep 300 & echo $$ $! >> {pids}\nwait\n")
     app.chmod(0o755)
     cfg = tmp_path / "agent.json"
-    cfg.write_text(json.dumps({
-        "robot_host": host, "workdir": str(tmp_path), "app_command": [str(app)], "poll_s": 0.2,
-        "log_dir": str(tmp_path / "logs"), "policy_log_dir": str(tmp_path),
-    }))
+    cfg.write_text(
+        json.dumps(
+            {
+                "robot_host": host,
+                "workdir": str(tmp_path),
+                "app_command": [str(app)],
+                "poll_s": 0.2,
+                "log_dir": str(tmp_path / "logs"),
+                "policy_log_dir": str(tmp_path),
+            }
+        )
+    )
     # The agent builds http://{host}:8000/...; point it at the fake daemon instead.
     source = AGENT.read_text().replace("http://{host}:8000/", "http://{host}/")
     agent_py = tmp_path / "agent.py"

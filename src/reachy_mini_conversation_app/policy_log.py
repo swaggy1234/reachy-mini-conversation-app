@@ -7,15 +7,15 @@ motion. On when ``REACHY_MINI_POLICY_LOG=1``; files go to ``REACHY_MINI_POLICY_L
 """
 
 from __future__ import annotations
-
-import json
-import logging
-import math
 import os
-import threading
+import json
+import math
 import time
-from pathlib import Path
+import logging
+import threading
 from typing import Any
+from pathlib import Path
+
 
 logger = logging.getLogger(__name__)
 
@@ -97,9 +97,18 @@ def make() -> PolicyLog | None:
     return _current
 
 
-DESIRED = frozenset({
-    "look_at_speaker", "maintain", "switch", "glance_cohost", "address_audience", "turn_taking", "crowd_pan", "wait",
-})
+DESIRED = frozenset(
+    {
+        "look_at_speaker",
+        "maintain",
+        "switch",
+        "glance_cohost",
+        "address_audience",
+        "turn_taking",
+        "crowd_pan",
+        "wait",
+    }
+)
 
 
 def feedback(note: str = "", kind: str = "bad_gaze", desired: str = "") -> dict[str, Any]:
@@ -112,12 +121,18 @@ def feedback(note: str = "", kind: str = "bad_gaze", desired: str = "") -> dict[
         return {"ok": False, "error": "policy log is off (REACHY_MINI_POLICY_LOG=1)"}
     note = str(note or "").strip()[:500]
     context = log.last or {}
-    log.record({
-        "event": kind, "note": note, "desired": desired if desired in DESIRED else None,
-        "behaviour": context.get("behaviour"), "target": context.get("target"),
-        "context": context,
-    })
+    log.record(
+        {
+            "event": kind,
+            "note": note,
+            "desired": desired if desired in DESIRED else None,
+            "behaviour": context.get("behaviour"),
+            "target": context.get("target"),
+            "context": context,
+        }
+    )
     log.flush()
-    logger.info("Bad gaze marked (was %s → %s)%s", context.get("behaviour"), context.get("target"),
-                f": {note}" if note else "")
+    logger.info(
+        "Bad gaze marked (was %s → %s)%s", context.get("behaviour"), context.get("target"), f": {note}" if note else ""
+    )
     return {"ok": True, "behaviour": context.get("behaviour"), "file": str(log.path)}

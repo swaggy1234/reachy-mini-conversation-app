@@ -117,7 +117,8 @@ def test_refresh_runtime_config_reloads_hf_runtime_fields(monkeypatch: pytest.Mo
 
 
 def test_saved_env_preserves_launch_media_and_gaze_but_loads_backend_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The two types of settings retain their own precedence."""
     saved = tmp_path / ".env"

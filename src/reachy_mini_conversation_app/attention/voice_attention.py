@@ -16,24 +16,24 @@ from the utterance interval, not only the latest DoA age at arrival time.
 """
 
 from __future__ import annotations
-
-import logging
-import math
 import os
 import re
+import math
 import time
-from dataclasses import asdict, dataclass, field
+import logging
 from typing import Any, Literal
+from dataclasses import field, asdict, dataclass
 
+from reachy_mini_conversation_app.attention.doa_history import (
+    get_doa_history,
+    correlate_doa_for_speech_interval,
+)
 from reachy_mini_conversation_app.attention.doa_geometry import (
     doa_bin,
     doa_degrees,
     proposed_gaze_payload,
 )
-from reachy_mini_conversation_app.attention.doa_history import (
-    correlate_doa_for_speech_interval,
-    get_doa_history,
-)
+
 
 logger = logging.getLogger(__name__)
 
@@ -57,29 +57,91 @@ def voice_orient_motors_enabled() -> bool:
 # Operator decision (2026-12-06): accept every rendering of "Hey/Hi Reachy" the STT produces.
 # Many entries were observed in live transcripts ("Hey Ricky", "Hey RG", "Hey Luigi", "her reggie").
 _ROBOT_NAME_ALIASES = (
-    "reachy", "reachie", "reechy", "reechie", "reachee", "reachi", "reachey", "reach e",
-    "riachi", "rechi", "rachi", "retchy", "roachy",
-    "richie", "ritchie", "richy", "richey", "ritchy", "richi", "ritchi",
-    "ricky", "rickie", "rikki", "ricki", "ricci",
-    "reggie", "reggi", "regi", "reg", "rg", "r g", "rishi", "ruchi", "luigi", "lu jing", "lujing",
+    "reachy",
+    "reachie",
+    "reechy",
+    "reechie",
+    "reachee",
+    "reachi",
+    "reachey",
+    "reach e",
+    "riachi",
+    "rechi",
+    "rachi",
+    "retchy",
+    "roachy",
+    "richie",
+    "ritchie",
+    "richy",
+    "richey",
+    "ritchy",
+    "richi",
+    "ritchi",
+    "ricky",
+    "rickie",
+    "rikki",
+    "ricki",
+    "ricci",
+    "reggie",
+    "reggi",
+    "regi",
+    "reg",
+    "rg",
+    "r g",
+    "rishi",
+    "ruchi",
+    "luigi",
+    "lu jing",
+    "lujing",
 )
 # Any "r + vowel(s) + (t)ch + ending" name after a greeting (Rachie, Reechy, Ritchie, Roachy, Ruchie ...).
 _ROBOT_NAME_PATTERN = r"r[aeiouy]{1,3}t?ch(?:ie|ee|ey|y|i|e)"
 _ROBOT_NAME_RE = (
-    "(?:" + "|".join(re.escape(a) for a in sorted(set(_ROBOT_NAME_ALIASES), key=len, reverse=True))
-    + "|" + _ROBOT_NAME_PATTERN + ")"
+    "(?:"
+    + "|".join(re.escape(a) for a in sorted(set(_ROBOT_NAME_ALIASES), key=len, reverse=True))
+    + "|"
+    + _ROBOT_NAME_PATTERN
+    + ")"
 )
 # Greeting renderings ("hey" is often transcribed as "hay", "a", "her", "okay").
 _GREETING_RE = r"(?:hey|hay|hei|heh|hey there|hi|hiya|hello|hallo|helo|yo|oi|ey|eh|a|her|okay|ok)"
 # Bare robot name without "Richie" (too common as a person name) — a weaker name-only match.
 _BARE_ROBOT_NAME_RE = r"(?:reachy|riachi|reachie|reechy)"
 # Whole utterances that are garbled "Hey Reachy" / "Reachy" (only when that is all that was said).
-_WHOLE_UTTERANCE_WAKES = frozenset({
-    "reachy", "richie", "ritchie", "ricky", "reggie", "rg", "reachie", "reechy", "riachi",
-    "harry g", "harry gee", "harry ji", "hairy g", "harry chi", "hairy chi", "every g", "every gee",
-    "perry chi", "perry g", "her reggie", "her richie", "here richie", "energy", "hurry g", "hurry chi",
-    "黑人机", "嘿瑞奇", "嘿里奇", "嘿 reachy", "嘿 richie",
-})
+_WHOLE_UTTERANCE_WAKES = frozenset(
+    {
+        "reachy",
+        "richie",
+        "ritchie",
+        "ricky",
+        "reggie",
+        "rg",
+        "reachie",
+        "reechy",
+        "riachi",
+        "harry g",
+        "harry gee",
+        "harry ji",
+        "hairy g",
+        "harry chi",
+        "hairy chi",
+        "every g",
+        "every gee",
+        "perry chi",
+        "perry g",
+        "her reggie",
+        "her richie",
+        "here richie",
+        "energy",
+        "hurry g",
+        "hurry chi",
+        "黑人机",
+        "嘿瑞奇",
+        "嘿里奇",
+        "嘿 reachy",
+        "嘿 richie",
+    }
+)
 
 
 def strip_wake_prefix(text: str) -> str | None:
@@ -93,7 +155,8 @@ def strip_wake_prefix(text: str) -> str | None:
         or re.match(_VOCATIVE, stripped, re.IGNORECASE)
         or re.match(rf"^hey\b{sep}", stripped, re.IGNORECASE)
     )
-    return None if match is None else stripped[match.end():].strip()
+    return None if match is None else stripped[match.end() :].strip()
+
 
 # Strong: clear address phrases. Name-only: bare Reachy/Riachi (not Richie).
 # Context: short greetings only when idle.
@@ -112,12 +175,10 @@ def _utterance_key(text: str) -> str:
 
 def _whole_utterance_wake(text: str) -> bool:
     return _utterance_key(text) in _WHOLE_UTTERANCE_WAKES
-_NAME_ONLY = (
-    rf"\b{_BARE_ROBOT_NAME_RE}\b",
-)
-_CONTEXT = (
-    r"^\s*(?:hi|hello|hey)[.!?]*\s*$",
-)
+
+
+_NAME_ONLY = (rf"\b{_BARE_ROBOT_NAME_RE}\b",)
+_CONTEXT = (r"^\s*(?:hi|hello|hey)[.!?]*\s*$",)
 
 
 _SHORT_UTTERANCE_WORDS = 3
@@ -175,7 +236,8 @@ def match_attention_phrase(text: str) -> PhraseMatch | None:
         if m:
             return PhraseMatch(phrase=m.group(0), strength="context", pattern=pat)
     if os.environ.get("REACHY_MINI_WAKE_ANY_SPEECH", "0").strip().lower() in {"1", "true", "yes", "on"} and re.search(
-        r"\w", lower,
+        r"\w",
+        lower,
     ):
         # Operator-selected demo mode: any recognized utterance acts as the wake phrase.
         return PhraseMatch(phrase=normalized, strength="strong", pattern="any_speech")
@@ -235,9 +297,7 @@ class VoiceAttentionState:
             "last_speech_angle_rad": self.last_speech_angle_rad,
             "last_speech_angle_deg": doa_degrees(self.last_speech_angle_rad),
             "last_speech_age_s": (
-                None
-                if self.last_speech_angle_rad is None
-                else max(0.0, time.monotonic() - self.last_speech_angle_at)
+                None if self.last_speech_angle_rad is None else max(0.0, time.monotonic() - self.last_speech_angle_at)
             ),
             "last_transcript": self.last_transcript,
             "last_wake_phrase": self.last_wake_phrase,
@@ -361,7 +421,9 @@ class VoiceAttentionBridge:
             head_pose_4x4=head_pose_4x4,
         )
 
-        world_yaw = assessed_world_yaw_rad if assessed_world_yaw_rad is not None else gaze.get("proposed_world_yaw_rad")
+        world_yaw = (
+            assessed_world_yaw_rad if assessed_world_yaw_rad is not None else gaze.get("proposed_world_yaw_rad")
+        )
         visible = list(visible_track_ids or [])
         track_id = best_track_id if best_track_id in visible else None
         addressed = match.strength in {"strong", "name_only"}

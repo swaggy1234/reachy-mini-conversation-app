@@ -18,13 +18,13 @@ Writes ``results/richer_targets/<session>.jsonl`` rows and a ``availability.json
 """
 
 from __future__ import annotations
-
-import argparse
+import os
 import glob
 import json
-import os
-from collections import Counter, defaultdict
+import argparse
 from pathlib import Path
+from collections import Counter, defaultdict
+
 
 HERE = Path(__file__).parent
 READY = {"min_examples": 300, "min_sessions": 3}  # Per class; below this the target is reported as insufficient.
@@ -105,29 +105,48 @@ def main() -> None:
             counts["correction"][label] += 1
             sessions["correction"][label].add(sid)
         per_session[sid] = {"frames": len(rows), "schema2": meta["schema2"], "corrections": len(meta["corrections"])}
-    report = {"ready_rule": READY, "sessions": per_session, "targets": {}, "trained": False,
-              "note": "Availability only. No model has been trained on these targets."}
+    report = {
+        "ready_rule": READY,
+        "sessions": per_session,
+        "targets": {},
+        "trained": False,
+        "note": "Availability only. No model has been trained on these targets.",
+    }
     for key, ctr in counts.items():
         classes = {}
         for label, n in ctr.most_common():
             ns = len(sessions[key][label])
-            classes[label] = {"examples": n, "sessions": ns,
-                              "ready": n >= READY["min_examples"] and ns >= READY["min_sessions"]}
-        report["targets"][key] = {"classes": classes, "ready": bool(classes) and all(c["ready"] for c in classes.values())}
+            classes[label] = {
+                "examples": n,
+                "sessions": ns,
+                "ready": n >= READY["min_examples"] and ns >= READY["min_sessions"],
+            }
+        report["targets"][key] = {
+            "classes": classes,
+            "ready": bool(classes) and all(c["ready"] for c in classes.values()),
+        }
     if "glance_cohost" not in report["targets"]:
-        report["targets"]["glance_cohost"] = {"classes": {}, "ready": False,
-                                              "note": "needs schema-2 logs (obs.presenter_partner)"}
+        report["targets"]["glance_cohost"] = {
+            "classes": {},
+            "ready": False,
+            "note": "needs schema-2 logs (obs.presenter_partner)",
+        }
     if dwell:
         dwell.sort()
-        report["targets"]["dwell_s"] = {"switches": len(dwell), "median_s": dwell[len(dwell) // 2],
-                                        "p90_s": dwell[int(0.9 * (len(dwell) - 1))],
-                                        "ready": len(dwell) >= READY["min_examples"]}
+        report["targets"]["dwell_s"] = {
+            "switches": len(dwell),
+            "median_s": dwell[len(dwell) // 2],
+            "p90_s": dwell[int(0.9 * (len(dwell) - 1))],
+            "ready": len(dwell) >= READY["min_examples"],
+        }
     (out_dir / "availability.json").write_text(json.dumps(report, indent=2))
     for key, info in report["targets"].items():
-        print(f"{key:16s} {'READY' if info['ready'] else 'insufficient':12s} "
-              + ", ".join(f"{k}: {v['examples']} ({v['sessions']} sess)" for k, v in info.get("classes", {}).items())
-              + (f" switches {info['switches']}, median {info['median_s']:.1f}s" if key == "dwell_s" else "")
-              + (f" {info['note']}" if info.get("note") else ""))
+        print(
+            f"{key:16s} {'READY' if info['ready'] else 'insufficient':12s} "
+            + ", ".join(f"{k}: {v['examples']} ({v['sessions']} sess)" for k, v in info.get("classes", {}).items())
+            + (f" switches {info['switches']}, median {info['median_s']:.1f}s" if key == "dwell_s" else "")
+            + (f" {info['note']}" if info.get("note") else "")
+        )
 
 
 if __name__ == "__main__":

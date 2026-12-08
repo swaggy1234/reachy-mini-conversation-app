@@ -30,4 +30,4 @@ def test_launcher_is_inert_and_packaged(monkeypatch):
     assert not worker.is_alive()
     assert robot.method_calls == [] and robot.mock_calls == []  # Never commands the robot.
     pyproject = (ROOT / "pyproject.toml").read_text()
-    assert 'reachy_mini_multi_face_detection.main:FaceInsightLauncher' in pyproject
+    assert "reachy_mini_multi_face_detection.main:FaceInsightLauncher" in pyproject

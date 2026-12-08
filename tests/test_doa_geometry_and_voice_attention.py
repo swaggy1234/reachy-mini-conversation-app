@@ -1,29 +1,28 @@
 """Hardware-free DoA convention + wake-phrase attention dry-run tests."""
 
 from __future__ import annotations
-
 import math
 
 import numpy as np
 import pytest
 
+from reachy_mini_conversation_app.attention.doa_history import reset_doa_history_for_tests
 from reachy_mini_conversation_app.attention.doa_geometry import (
-    DOA_FRONT_RAD,
     DOA_LEFT_RAD,
+    DOA_FRONT_RAD,
     DOA_RIGHT_RAD,
     doa_bin,
     doa_degrees,
-    proposed_gaze_payload,
     world_yaw_from_doa,
-)
-from reachy_mini_conversation_app.attention.doa_history import reset_doa_history_for_tests
-from reachy_mini_conversation_app.attention.doa_observation_service import (
-    SharedDoAService,
-    reset_shared_doa_services_for_tests,
+    proposed_gaze_payload,
 )
 from reachy_mini_conversation_app.attention.voice_attention import (
     VoiceAttentionBridge,
     match_attention_phrase,
+)
+from reachy_mini_conversation_app.attention.doa_observation_service import (
+    SharedDoAService,
+    reset_shared_doa_services_for_tests,
 )
 
 
@@ -150,11 +149,19 @@ def test_diagnostics_mark_historical_speech_not_current() -> None:
 @pytest.mark.parametrize(
     ("text", "strength"),
     [
-        ("Hey Reachy", "strong"), ("hey richie", "strong"), ("Hey Richey.", "strong"), ("Hi Reachy", "strong"),
+        ("Hey Reachy", "strong"),
+        ("hey richie", "strong"),
+        ("Hey Richey.", "strong"),
+        ("Hi Reachy", "strong"),
         # Operator decision (2026-12-06): every observed rendering of "Hey Reachy" wakes.
-        ("Heritage.", None), ("Harry G.", "strong"), ("Hey Ricky", "strong"), ("Hey Reggie.", "strong"),
+        ("Heritage.", None),
+        ("Harry G.", "strong"),
+        ("Hey Ricky", "strong"),
+        ("Hey Reggie.", "strong"),
         ("Perry Chi", "strong"),
-        ("I love our heritage.", None), ("Ricky is here", None), ("Richie is late", None),
+        ("I love our heritage.", None),
+        ("Ricky is here", None),
+        ("Richie is late", None),
     ],
 )
 def test_observed_wireless_stt_wake_aliases_are_address_or_whole_utterance_only(text, strength):
@@ -169,15 +176,43 @@ def test_every_observed_rendering_of_hey_reachy_wakes() -> None:
     from reachy_mini_conversation_app.attention.voice_attention import is_wake_phrase, strip_wake_prefix
 
     heard = (
-        "Hey Richie.", "Hey Ricky.", "Hey RG.", "Hey Luigi.", "Harry G.", "Harry, gee", "her reggie",
-        "Every G", "Perry Chi", "Energy.", "Richie.", "黑人机。", "Hi Reachy", "Hello, Ritchie!", "Hay Reechy",
-        "okay reachy what's up", "Hey Reggie, tell them about the lab", "Hey, Reg.", "Hey, Lu Jing.", "Hey, Rachie", "Hey Roachie", "Hi Reechee"
+        "Hey Richie.",
+        "Hey Ricky.",
+        "Hey RG.",
+        "Hey Luigi.",
+        "Harry G.",
+        "Harry, gee",
+        "her reggie",
+        "Every G",
+        "Perry Chi",
+        "Energy.",
+        "Richie.",
+        "黑人机。",
+        "Hi Reachy",
+        "Hello, Ritchie!",
+        "Hay Reechy",
+        "okay reachy what's up",
+        "Hey Reggie, tell them about the lab",
+        "Hey, Reg.",
+        "Hey, Lu Jing.",
+        "Hey, Rachie",
+        "Hey Roachie",
+        "Hi Reechee",
     )
     for text in heard:
         assert is_wake_phrase(text), text
-    for text in ("a rich person", "I reached the lab", "Ricky hello", "tell Richie hello",
-                 "energy is important for robots", "the weather is nice"):
+    for text in (
+        "a rich person",
+        "I reached the lab",
+        "Ricky hello",
+        "tell Richie hello",
+        "energy is important for robots",
+        "the weather is nice",
+    ):
         assert not is_wake_phrase(text), text
-    assert strip_wake_prefix("Hey Ricky, can you tell them about the PARCS lab?") == "can you tell them about the PARCS lab?"
+    assert (
+        strip_wake_prefix("Hey Ricky, can you tell them about the PARCS lab?")
+        == "can you tell them about the PARCS lab?"
+    )
     assert strip_wake_prefix("Harry G.") == ""
     assert strip_wake_prefix("A robot arm") is None

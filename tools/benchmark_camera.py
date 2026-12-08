@@ -4,13 +4,13 @@
 Measures unique-frame delivery from robot.media.get_frame() without YOLO,
 ArcFace, conversation UI, dashboard, or motor commands.
 
-IMPORTANT
+Important:
 ---------
 This opens an SDK WebRTC consumer. Do **not** run it while the conversation
 app (or another Control / preview session) already holds a media session
 unless you intentionally want a multi-consumer test.
 
-Examples
+Examples:
 --------
   # Stop the conversation app first, then:
   .venv/bin/python tools/benchmark_camera.py --host 192.168.1.141 --seconds 60
@@ -20,20 +20,20 @@ Examples
 
   # JSON report only:
   .venv/bin/python tools/benchmark_camera.py --host 192.168.1.141 --seconds 60 --json out.json
+
 """
 
 from __future__ import annotations
-
-import argparse
-import json
 import os
+import sys
+import json
+import time
+import argparse
 import resource
 import statistics
-import sys
-import time
-from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from dataclasses import field, asdict, dataclass
 
 import numpy as np
 
@@ -122,9 +122,7 @@ def _frame_signature(image: np.ndarray) -> tuple[int, ...]:
     gray = image
     if image.ndim == 3:
         # BGR → rough luma without a colorspace convert dependency.
-        gray = (
-            0.114 * image[:, :, 0] + 0.587 * image[:, :, 1] + 0.299 * image[:, :, 2]
-        ).astype(np.float32)
+        gray = (0.114 * image[:, :, 0] + 0.587 * image[:, :, 1] + 0.299 * image[:, :, 2]).astype(np.float32)
     small = gray[:: max(1, gray.shape[0] // 16), :: max(1, gray.shape[1] // 16)]
     small = small[:16, :16]
     mean = float(small.mean())
@@ -288,9 +286,7 @@ def run_once(host: str, seconds: float, poll_hz: float) -> BenchmarkResult:
     unique_count = len(unique)
     call_count = len(samples) + none_returns
     # Freezes: None-gaps >500ms, or unique-frame intervals >500ms (missed deliveries).
-    freezes_over_500ms = sum(1 for g in gap_durations if g > 0.5) + sum(
-        1 for iv in intervals_ms if iv > 500.0
-    )
+    freezes_over_500ms = sum(1 for g in gap_durations if g > 0.5) + sum(1 for iv in intervals_ms if iv > 500.0)
 
     try:
         robot.media.close()
@@ -327,9 +323,7 @@ def run_once(host: str, seconds: float, poll_hz: float) -> BenchmarkResult:
         cpu_user_s=ru1.ru_utime - ru0.ru_utime,
         cpu_system_s=ru1.ru_stime - ru0.ru_stime,
         cpu_percent_approx=(100.0 * cpu_total / wall) if wall else 0.0,
-        max_rss_mb=(ru1.ru_maxrss / (1024.0 * 1024.0))
-        if sys.platform == "darwin"
-        else (ru1.ru_maxrss / 1024.0),
+        max_rss_mb=(ru1.ru_maxrss / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru1.ru_maxrss / 1024.0),
         notes=notes,
         limitations=limitations,
     )
@@ -349,10 +343,7 @@ def _print_result(result: BenchmarkResult, rep: int | None = None) -> None:
         f"p95={iv['p95']:.1f}  p99={iv['p99']:.1f}  max={iv['max']:.1f}"
     )
     gf = result.get_frame_ms
-    print(
-        f"{prefix}get_frame_ms median={gf['median']:.2f}  "
-        f"p95={gf['p95']:.2f}  max={gf['max']:.2f}"
-    )
+    print(f"{prefix}get_frame_ms median={gf['median']:.2f}  p95={gf['p95']:.2f}  max={gf['max']:.2f}")
     print(
         f"{prefix}gaps events={result.gap_events}  max={result.max_gap_s:.2f}s  "
         f"total={result.total_gap_s:.2f}s  frac={result.gap_fraction:.2f}  "

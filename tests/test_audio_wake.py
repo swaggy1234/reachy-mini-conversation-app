@@ -16,7 +16,9 @@ def _gaze(audio_orients: bool):
     gaze = PeopleGaze.__new__(PeopleGaze)
     gaze._tracking_publish_lock = threading.RLock()
     gaze._movement_manager = SimpleNamespace(
-        audio_orients_wake=audio_orients, group_gaze_motion_busy=lambda: False, voice_plan_limits=lambda: {},
+        audio_orients_wake=audio_orients,
+        group_gaze_motion_busy=lambda: False,
+        voice_plan_limits=lambda: {},
     )
     wake = SimpleNamespace(world_yaw=math.radians(30), side=None)
     gaze._eligible_wake = lambda _now: wake
@@ -30,7 +32,9 @@ def _gaze(audio_orients: bool):
 @pytest.mark.parametrize("audio_orients", [True, False])
 def test_audio_wake_submits_without_frame_only_for_coordinated_trial(monkeypatch, audio_orients):
     monkeypatch.setattr(
-        people_module, "select_group_gaze", lambda *_a, **_k: SimpleNamespace(orientation_yaw_rad=0.5),
+        people_module,
+        "select_group_gaze",
+        lambda *_a, **_k: SimpleNamespace(orientation_yaw_rad=0.5),
     )
     gaze, wake = _gaze(audio_orients)
     gaze._try_audio_wake(set())
@@ -44,7 +48,9 @@ def test_audio_wake_submits_without_frame_only_for_coordinated_trial(monkeypatch
 
 def test_audio_wake_still_requires_motor_feedback(monkeypatch):
     monkeypatch.setattr(
-        people_module, "select_group_gaze", lambda *_a, **_k: SimpleNamespace(orientation_yaw_rad=0.5),
+        people_module,
+        "select_group_gaze",
+        lambda *_a, **_k: SimpleNamespace(orientation_yaw_rad=0.5),
     )
     gaze, _ = _gaze(True)
     gaze._head_feedback = SimpleNamespace(current_sample=lambda _now: None)

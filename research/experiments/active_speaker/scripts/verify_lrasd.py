@@ -10,14 +10,14 @@ With --video: run sliding-window scores on detected faces (OpenCV Haar) + audio 
 """
 
 from __future__ import annotations
-
-import argparse
 import sys
 import time
+import argparse
 from pathlib import Path
 
 import cv2
 import numpy as np
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -98,7 +98,7 @@ def run_video(path: Path) -> None:
         scores, ms = eng.scores()
         now = time.time()
         if now - last_print > 0.5:
-            print(f"t={frame_i/fps:.2f}s faces={len(dets)} scores={scores} infer_ms={ms:.0f}")
+            print(f"t={frame_i / fps:.2f}s faces={len(dets)} scores={scores} infer_ms={ms:.0f}")
             last_print = now
         frame_i += 1
     cap.release()
@@ -112,7 +112,7 @@ def main() -> int:
     print("loading LR-ASD…")
     t0 = time.perf_counter()
     smoke_forward()
-    print(f"smoke ok in {time.perf_counter()-t0:.2f}s")
+    print(f"smoke ok in {time.perf_counter() - t0:.2f}s")
     if args.video:
         run_video(args.video)
     return 0

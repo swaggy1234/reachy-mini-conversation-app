@@ -5,14 +5,14 @@ for gallery rollback only — production uses InsightFace buffalo_l.
 """
 
 from __future__ import annotations
-
+import os
 import atexit
 import logging
-import os
 import threading
-from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
 from typing import Any
+from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
+
 
 # Cap BLAS / TF threads before DeepFace imports TensorFlow. Unbounded threads
 # hold the GIL long enough that WebRTC get_frame() and YOLO drop to ~0 Hz.
@@ -81,6 +81,8 @@ def _active_face_model() -> str:
 
 # Model tag stored in SQLite face_vectors.model (must match the encoder space).
 FACE_MODEL = _active_face_model()
+
+
 # Live name / re-ID match on L2-normalized ArcFace vectors (cosine similarity).
 # DeepFace's published ArcFace cosine-distance threshold is 0.68 → similarity 0.32.
 # Default 0.55 is the candidate floor (was 0.45 — too permissive; impostors could match).
@@ -99,6 +101,8 @@ def _similarity_threshold() -> float:
 
 
 FACE_SIMILARITY_THRESHOLD = _similarity_threshold()
+
+
 # Strong recognition floor for conversational confirmation (never auto-confirm at candidate).
 # Override with REACHY_MINI_FACE_STRONG (must be > candidate). Calibrate before claiming accuracy.
 def _strong_threshold() -> float:
@@ -355,9 +359,11 @@ class FaceEncoder:
             return encode_face_crop(image)
         arr = np.ascontiguousarray(image, dtype=np.uint8)
         try:
-            raw = _get_arcface_pool().submit(
-                _arcface_encode_bytes, tuple(int(v) for v in arr.shape), arr.tobytes()
-            ).result(timeout=120)
+            raw = (
+                _get_arcface_pool()
+                .submit(_arcface_encode_bytes, tuple(int(v) for v in arr.shape), arr.tobytes())
+                .result(timeout=120)
+            )
         except Exception as exc:
             raise ValueError(f"Face embedding unavailable: {exc}") from exc
         vector = np.frombuffer(raw, dtype=np.float32).copy()

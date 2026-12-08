@@ -283,7 +283,9 @@ def request_sdk_video_keyframe(camera: Any) -> bool:
                 continue
             sink = element.get_static_pad("sink")
             if sink is not None and sink.is_linked():
-                return bool(sink.push_event(GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0)))
+                return bool(
+                    sink.push_event(GstVideo.video_event_new_upstream_force_key_unit(Gst.CLOCK_TIME_NONE, True, 0))
+                )
     except (AttributeError, ImportError, RuntimeError, TypeError, ValueError):
         logger.debug("SDK video keyframe request unavailable", exc_info=True)
         return False
@@ -327,6 +329,7 @@ def configure_jitter_buffer(camera: Any) -> bool:
     latency = _webrtc_latency_ms()
     original = getattr(camera, "_configure_webrtcbin", None)
     if callable(original) and not getattr(original, "_jitter_wrapped", False):
+
         def configure(webrtcsrc: Any) -> None:
             original(webrtcsrc)
             bin_ = getattr(camera, "_webrtcbin", None)

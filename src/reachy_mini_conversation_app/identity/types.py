@@ -6,10 +6,9 @@ mutates confirmed assignments.
 """
 
 from __future__ import annotations
-
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from dataclasses import field, dataclass
 
 
 class IdentityState(str, Enum):

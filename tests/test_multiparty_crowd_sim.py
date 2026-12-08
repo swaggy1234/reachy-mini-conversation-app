@@ -6,8 +6,8 @@ from reachy_mini_conversation_app.multiparty_crowd_sim import (
     CrowdSimulator,
     IsolatedAttentionAdapter,
     compute_metrics,
-    run_all_scenarios,
     scenario_catalog,
+    run_all_scenarios,
 )
 
 

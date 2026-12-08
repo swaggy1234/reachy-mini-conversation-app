@@ -18,9 +18,9 @@ same class runs offline (training) and online (the shadow process), so there is 
 """
 
 from __future__ import annotations
-
 import math
 from collections import deque
+
 
 FX_PX, CX_PX, WIDTH_PX = 550.3564, 638.0112, 1280.0  # Reachy Mini camera intrinsics (SDK camera_constants).
 MEMORY_S = 30.0  # Remember a face bearing this long.
@@ -30,16 +30,48 @@ CAP_S = 30.0
 MODES = ["off", "face", "voice", "social", "shadow"]
 EVIDENCE = ["none", "vad_direction", "firmware_direction"]
 
-FRAME_FEATURES = [
-    "n_visible", "n_fresh", "n_known", "big_area", "big_cx", "big_cy", "spread_cx", "centre_offset",
-    "speech_now", "speech_rel_head", "speech_to_nearest_face", "responding", "head_yaw", "body_yaw", "neck_yaw",
-    "group_enabled",
-] + [f"mode_{m}" for m in MODES] + [f"evidence_{e}" for e in EVIDENCE]
+FRAME_FEATURES = (
+    [
+        "n_visible",
+        "n_fresh",
+        "n_known",
+        "big_area",
+        "big_cx",
+        "big_cy",
+        "spread_cx",
+        "centre_offset",
+        "speech_now",
+        "speech_rel_head",
+        "speech_to_nearest_face",
+        "responding",
+        "head_yaw",
+        "body_yaw",
+        "neck_yaw",
+        "group_enabled",
+    ]
+    + [f"mode_{m}" for m in MODES]
+    + [f"evidence_{e}" for e in EVIDENCE]
+)
 HISTORY_FEATURES = [
-    "mem_people", "mem_extent", "mem_people_in_view", "speech_run_s", "since_speech_s", "speech_frac_3s",
-    "speech_frac_10s", "speech_bearing_std_3s", "speech_to_mem_person", "reply_run_s", "since_reply_s",
-    "reply_frac_10s", "faces_max_5s", "faces_mean_5s", "since_face_s", "since_new_face_s", "head_vel",
-    "head_range_5s", "body_vel",
+    "mem_people",
+    "mem_extent",
+    "mem_people_in_view",
+    "speech_run_s",
+    "since_speech_s",
+    "speech_frac_3s",
+    "speech_frac_10s",
+    "speech_bearing_std_3s",
+    "speech_to_mem_person",
+    "reply_run_s",
+    "since_reply_s",
+    "reply_frac_10s",
+    "faces_max_5s",
+    "faces_mean_5s",
+    "since_face_s",
+    "since_new_face_s",
+    "head_vel",
+    "head_range_5s",
+    "body_vel",
 ]
 FEATURES = FRAME_FEATURES + HISTORY_FEATURES
 FEATURE_VERSION = 2  # 2: PeopleMemory replaces the version-1 bearing clusters (same feature names and order).
@@ -47,7 +79,11 @@ ROBOT_MOTION = {"head_vel", "head_range_5s", "body_vel"}
 
 
 def _num(value: object, default: float = 0.0) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else default
+    return (
+        float(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        else default
+    )
 
 
 def _wrap(a: float) -> float:
@@ -110,11 +146,20 @@ class PeopleMemory:
                 b = face_bearing(cam, _num(f.get("cx"), 0.5))
                 person = next((p for p in self.people if f.get("id") in p["ids"] and p not in matched), None)
                 if person is None:
-                    near = [p for p in self.people if p not in matched and abs(_wrap(p["bearing"] - b)) < self.MATCH_RAD]
+                    near = [
+                        p for p in self.people if p not in matched and abs(_wrap(p["bearing"] - b)) < self.MATCH_RAD
+                    ]
                     person = min(near, key=lambda p: abs(_wrap(p["bearing"] - b)), default=None)
                 if person is None:
-                    person = {"pid": self.next_id, "bearing": b, "ids": set(), "hits": 0, "first": t, "last": t,
-                              "beside": set()}
+                    person = {
+                        "pid": self.next_id,
+                        "bearing": b,
+                        "ids": set(),
+                        "hits": 0,
+                        "first": t,
+                        "last": t,
+                        "beside": set(),
+                    }
                     self.next_id += 1
                     self.people.append(person)
                 person["bearing"] = _wrap(person["bearing"] + 0.15 * _wrap(b - person["bearing"]))
@@ -134,8 +179,10 @@ class PeopleMemory:
         for p in self.people:
             unseen = t - p["last"]
             in_view = abs(_wrap(p["bearing"] - head)) <= half and speed <= self.STILL_RAD_S
-            if unseen > self.FORGET_S or (in_view and unseen > self.GONE_IN_VIEW_S) or (
-                p["hits"] < self.CONFIRM_HITS and unseen > 2.0
+            if (
+                unseen > self.FORGET_S
+                or (in_view and unseen > self.GONE_IN_VIEW_S)
+                or (p["hits"] < self.CONFIRM_HITS and unseen > 2.0)
             ):
                 continue
             keep.append(p)
@@ -146,7 +193,7 @@ class PeopleMemory:
         while merged:
             merged = False
             for i, a in enumerate(self.people):
-                for b in self.people[i + 1:]:
+                for b in self.people[i + 1 :]:
                     if b["pid"] in a["beside"] or abs(_wrap(a["bearing"] - b["bearing"])) >= self.MERGE_RAD:
                         continue
                     keep, drop = (a, b) if a["hits"] >= b["hits"] else (b, a)
@@ -241,7 +288,9 @@ class FeatureStream:
             bearing_std = math.sqrt(max(0.0, -2.0 * math.log(max(r, 1e-6))))
         else:
             bearing_std = 0.0
-        frac3 = sum(h for tt, h, _ in self.speech if t - tt <= 3.0) / max(1, sum(1 for tt, _, _ in self.speech if t - tt <= 3.0))
+        frac3 = sum(h for tt, h, _ in self.speech if t - tt <= 3.0) / max(
+            1, sum(1 for tt, _, _ in self.speech if t - tt <= 3.0)
+        )
         frac10 = sum(h for _, h, _ in self.speech) / max(1, len(self.speech))
         to_face = min((abs(_wrap(sp - b)) for b in bearings), default=math.pi) if heard else math.pi
         to_mem = min((abs(_wrap(sp - b)) for b in mem), default=math.pi) if heard else math.pi
@@ -275,19 +324,47 @@ class FeatureStream:
         hs = [_wrap(h - head) for _, h, _ in self.head]
         since = lambda last: min(CAP_S, t - last) if last is not None else CAP_S
 
-        frame = [
-            len(faces), len(fresh), sum(bool(f.get("known")) for f in faces),
-            _num(big.get("area")) if big else 0.0, _num(big.get("cx"), 0.5) if big else 0.5,
-            _num(big.get("cy"), 0.5) if big else 0.5, (max(xs) - min(xs)) if len(xs) > 1 else 0.0,
-            min((abs(x - 0.5) for x in xs), default=0.5),
-            float(heard), abs(_wrap(sp - head)) if heard else 0.0, to_face, float(responding), head, body,
-            _wrap(head - body), float(bool(row.get("group_enabled"))),
-        ] + [float(row.get("operator_mode") == m) for m in MODES] + [
-            float((row.get("speech_evidence") or "none") == e) for e in EVIDENCE]
+        frame = (
+            [
+                len(faces),
+                len(fresh),
+                sum(bool(f.get("known")) for f in faces),
+                _num(big.get("area")) if big else 0.0,
+                _num(big.get("cx"), 0.5) if big else 0.5,
+                _num(big.get("cy"), 0.5) if big else 0.5,
+                (max(xs) - min(xs)) if len(xs) > 1 else 0.0,
+                min((abs(x - 0.5) for x in xs), default=0.5),
+                float(heard),
+                abs(_wrap(sp - head)) if heard else 0.0,
+                to_face,
+                float(responding),
+                head,
+                body,
+                _wrap(head - body),
+                float(bool(row.get("group_enabled"))),
+            ]
+            + [float(row.get("operator_mode") == m) for m in MODES]
+            + [float((row.get("speech_evidence") or "none") == e) for e in EVIDENCE]
+        )
         history = [
-            len(mem), extent, in_view, speech_run, since(self.last_speech), frac3, frac10, bearing_std, to_mem,
-            reply_run, since(self.last_reply), sum(r for _, r in self.reply) / max(1, len(self.reply)),
-            max(n for _, n in self.faces), sum(n for _, n in self.faces) / len(self.faces), since(self.last_face),
-            since(self.last_new_face), head_vel, max(hs) - min(hs), body_vel,
+            len(mem),
+            extent,
+            in_view,
+            speech_run,
+            since(self.last_speech),
+            frac3,
+            frac10,
+            bearing_std,
+            to_mem,
+            reply_run,
+            since(self.last_reply),
+            sum(r for _, r in self.reply) / max(1, len(self.reply)),
+            max(n for _, n in self.faces),
+            sum(n for _, n in self.faces) / len(self.faces),
+            since(self.last_face),
+            since(self.last_new_face),
+            head_vel,
+            max(hs) - min(hs),
+            body_vel,
         ]
         return frame + history

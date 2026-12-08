@@ -1,7 +1,6 @@
 """Hardware-free tests for the six-state social attention controller."""
 
 from __future__ import annotations
-
 import math
 from types import SimpleNamespace
 from pathlib import Path
@@ -11,17 +10,17 @@ import numpy as np
 import pytest
 
 from reachy_mini_conversation_app import people
+from reachy_mini_conversation_app.people import PeopleGaze
 from reachy_mini_conversation_app.group_attention import (
-    ANTI_OSCILLATION_S,
-    GREETING_GLANCE_S,
-    GROUP_SCAN_DWELL_S,
     MIN_DWELL_S,
-    SPEAKER_INTERRUPT_DWELL_S,
-    TARGET_LOSS_GRACE_S,
     TURN_YIELD_S,
+    GREETING_GLANCE_S,
+    ANTI_OSCILLATION_S,
+    GROUP_SCAN_DWELL_S,
+    TARGET_LOSS_GRACE_S,
+    SPEAKER_INTERRUPT_DWELL_S,
     GroupAttention,
 )
-from reachy_mini_conversation_app.people import PeopleGaze
 
 
 @pytest.fixture(autouse=True)
@@ -34,9 +33,7 @@ def test_legacy_rollback_restores_left_right_scan(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     assert attention.legacy_mode is True
-    visited = [
-        attention.choose([1, 2, 3, 4, 5], tick * 3.1, responding=True, speaker=None) for tick in range(9)
-    ]
+    visited = [attention.choose([1, 2, 3, 4, 5], tick * 3.1, responding=True, speaker=None) for tick in range(9)]
     assert visited == [1, 2, 3, 4, 5, 4, 3, 2, 1]
 
 
@@ -82,9 +79,7 @@ def test_high_confidence_speaker_can_interrupt_dwell() -> None:
     attention.set_reliable_speaker(1, confidence=0.9, now=0.0)
     assert attention.choose([1, 2], 0.0, responding=False, speaker=1) == 1
     attention.set_reliable_speaker(2, confidence=0.9, now=SPEAKER_INTERRUPT_DWELL_S + 0.05)
-    assert (
-        attention.choose([1, 2], SPEAKER_INTERRUPT_DWELL_S + 0.05, responding=False, speaker=2) == 2
-    )
+    assert attention.choose([1, 2], SPEAKER_INTERRUPT_DWELL_S + 0.05, responding=False, speaker=2) == 2
 
 
 def test_anti_oscillation_blocks_aba_without_strong_speaker(monkeypatch) -> None:
@@ -96,9 +91,7 @@ def test_anti_oscillation_blocks_aba_without_strong_speaker(monkeypatch) -> None
     assert attention.choose([1, 2], t0, responding=True, speaker=None) == 1
     assert attention.choose([1, 2], t0 + GROUP_SCAN_DWELL_S + 0.05, responding=True, speaker=None) == 2
     # Try to bounce back within anti-oscillation window without speaker evidence.
-    bounced = attention.choose(
-        [1, 2], t0 + GROUP_SCAN_DWELL_S + 0.05 + 0.1, responding=True, speaker=None
-    )
+    bounced = attention.choose([1, 2], t0 + GROUP_SCAN_DWELL_S + 0.05 + 0.1, responding=True, speaker=None)
     # Still on 2 because dwell/group scan interval has not elapsed again.
     assert bounced == 2
     # Force an early propose via listening speaker flip A->B->A blocked.
@@ -135,7 +128,12 @@ def test_speaking_locks_named_recipient() -> None:
     attention.on_assistant_response_started(1.0)
     assert attention.choose([1, 2, 3], 1.0, responding=True, speaker=None, audience="Ruby", addressee_track_id=2) == 2
     # Even with a DoA speaker candidate, speaking to Ruby stays on 2.
-    assert attention.choose([1, 2, 3], 1.0 + MIN_DWELL_S, responding=True, speaker=1, audience="Ruby", addressee_track_id=2) == 2
+    assert (
+        attention.choose(
+            [1, 2, 3], 1.0 + MIN_DWELL_S, responding=True, speaker=1, audience="Ruby", addressee_track_id=2
+        )
+        == 2
+    )
 
 
 def test_group_scan_only_when_audience_group(monkeypatch) -> None:
@@ -267,15 +265,13 @@ def test_group_reply_holds_one_face_by_default(monkeypatch) -> None:
         attention.set_audience("group")
         attention.on_assistant_response_started(0.0)
         for tick in range(10):
-            assert attention.choose(
-                [1, 2, 3], tick * 4.0, responding=True, speaker=None, audience="group"
-            ) == 1
+            assert attention.choose([1, 2, 3], tick * 4.0, responding=True, speaker=None, audience="group") == 1
 
 
-@pytest.mark.parametrize("wake_bearing", [-.2, .2])
+@pytest.mark.parametrize("wake_bearing", [-0.2, 0.2])
 def test_unified_attention_replay(wake_bearing):
+    from reachy_mini_conversation_app.multiparty_attention import VisiblePerson, SpeakerEvidence
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy
-    from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence, VisiblePerson
 
     policy = SocialAttentionPolicy()
     unknown = SpeakerEvidence(None, "none", 0, False)
@@ -290,12 +286,12 @@ def test_unified_attention_replay(wake_bearing):
     group = policy.advance(now=3, people=people, speaker=unknown)
     assert group.interaction_state == "GROUP_ATTENTION"
     assert group.audio_orientation_yaw_rad is None
-    verified = SpeakerEvidence(2, "voice", .9, True)
+    verified = SpeakerEvidence(2, "voice", 0.9, True)
     policy.advance(now=3.3, people=people, speaker=verified, speech_active=True)
     policy.advance(now=3.65, people=people, speaker=verified, speech_active=True)
     speaking = policy.advance(now=4, people=people, speaker=verified, speech_active=True)
     assert speaking.interaction_state == "SPEAKER_ATTENTION" and speaking.primary == 2
-    assert speaking.confidence == .9
+    assert speaking.confidence == 0.9
     answering = policy.advance(now=4.3, people=people, speaker=unknown, responding=True, addressee_id=2)
     assert answering.interaction_state == "CONVERSATIONAL_RESPONSE" and answering.primary == 2
     lost = policy.advance(now=4.6, people=[], speaker=unknown)
@@ -305,13 +301,13 @@ def test_unified_attention_replay(wake_bearing):
 
 def test_audio_to_face_handoff_waits_for_supported_caller():
     from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
+    from reachy_mini_conversation_app.multiparty_attention import VisiblePerson, SpeakerEvidence
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy
-    from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence, VisiblePerson
 
     policy = SocialAttentionPolicy()
     unknown = SpeakerEvidence(None, "none", 0, False)
     faces = [VisiblePerson(1, (40, 100), 9000), VisiblePerson(2, (280, 100), 9000)]
-    seek = policy.advance(now=1, people=[], speaker=unknown, audio_orientation_yaw_rad=.2)
+    seek = policy.advance(now=1, people=[], speaker=unknown, audio_orientation_yaw_rad=0.2)
     assert seek.interaction_state == "AUDIO_SEEK"
     for now in (1.25, 1.5, 1.75, 2, 2.25):
         waiting = policy.advance(now=now, people=faces[:1], speaker=unknown, acquiring_face=True)
@@ -323,7 +319,11 @@ def test_audio_to_face_handoff_waits_for_supported_caller():
 
     for now in (2.5, 2.75, 3, 3.25, 3.5, 3.75, 4, 4.25):
         acquired = policy.advance(
-            now=now, people=faces, speaker=unknown, acquiring_face=True, directional_target=2,
+            now=now,
+            people=faces,
+            speaker=unknown,
+            acquiring_face=True,
+            directional_target=2,
         )
     assert acquired.interaction_state == "SPEAKER_ATTENTION"
     selection = select_group_gaze(acquired, {1, 2}, {1, 2}, now=4.25, enabled=True, allow_single=True)

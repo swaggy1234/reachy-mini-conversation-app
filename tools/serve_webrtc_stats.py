@@ -9,11 +9,10 @@ or when opened with ?autostart=1&seconds=120&out=label
 """
 
 from __future__ import annotations
-
-import argparse
 import json
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import argparse
 from pathlib import Path
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from urllib.parse import urlparse
 
 

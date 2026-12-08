@@ -8,14 +8,14 @@ Keep REACHY_MINI_MULTIPARTY_ATTENTION=0 on the production app.
 """
 
 from __future__ import annotations
-
-import argparse
-import json
 import sys
+import json
+import argparse
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -24,8 +24,8 @@ from reachy_mini_conversation_app.multiparty_crowd_sim import (  # noqa: E402
     CrowdSimulator,
     run_all_scenarios,
 )
-
 from reachy_mini_conversation_app.simulation.speech_direction_demo import replay  # noqa: E402
+
 
 HTML = r"""<!doctype html>
 <html><head>
@@ -397,8 +397,7 @@ def main() -> int:
     sim.step(1)
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     print(
-        f"Crowd simulator (ISOLATED) at http://{args.host}:{args.port}/  "
-        f"scenario={args.scenario} seed={args.seed}",
+        f"Crowd simulator (ISOLATED) at http://{args.host}:{args.port}/  scenario={args.scenario} seed={args.seed}",
         flush=True,
     )
     print("Production :8765 is not modified. Motors are not connected.", flush=True)

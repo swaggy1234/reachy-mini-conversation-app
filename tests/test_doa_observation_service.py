@@ -1,31 +1,30 @@
 """Hardware-free Phase A tests for the shared DoA observation service."""
 
 from __future__ import annotations
-
 import math
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
 from typing import Any
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from unittest.mock import MagicMock
 
 import pytest
 
+from reachy_mini.utils import create_head_pose
+from reachy_mini_conversation_app.group_attention import SoundDirectionReader
 from reachy_mini_conversation_app.active_speaker_doa import DoAHintPoller
 from reachy_mini_conversation_app.attention.doa_observation_service import (
     SharedDoAService,
-    get_shared_doa_service,
     observation_to_hint,
+    get_shared_doa_service,
     reset_shared_doa_services_for_tests,
 )
 from reachy_mini_conversation_app.attention.speaker_evidence_adapter import (
-    AudioObservation,
     DoAFaceClaim,
-    SpeakerEvidenceAdapter,
+    AudioObservation,
     VisualObservation,
+    SpeakerEvidenceAdapter,
 )
-from reachy_mini_conversation_app.group_attention import SoundDirectionReader
-from reachy_mini.utils import create_head_pose
-from unittest.mock import MagicMock
 
 
 @pytest.fixture(autouse=True)

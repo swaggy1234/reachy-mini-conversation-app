@@ -1,7 +1,6 @@
 """Phase B: browser robot Opus bridge + delayed DoA ↔ transcript correlation."""
 
 from __future__ import annotations
-
 import math
 import time
 from types import SimpleNamespace
@@ -11,8 +10,8 @@ import pytest
 
 from reachy_mini_conversation_app.attention.doa_history import (
     DoAHistoryBuffer,
-    correlate_doa_for_speech_interval,
     reset_doa_history_for_tests,
+    correlate_doa_for_speech_interval,
 )
 from reachy_mini_conversation_app.attention.voice_attention import (
     VoiceAttentionBridge,
@@ -20,10 +19,10 @@ from reachy_mini_conversation_app.attention.voice_attention import (
 )
 from reachy_mini_conversation_app.audio.browser_robot_audio import (
     LatestAudioSlot,
-    browser_robot_audio_enabled,
-    get_browser_audio_slot,
-    reset_browser_audio_slot_for_tests,
     robot_audio_mode,
+    get_browser_audio_slot,
+    browser_robot_audio_enabled,
+    reset_browser_audio_slot_for_tests,
 )
 
 

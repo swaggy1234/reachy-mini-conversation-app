@@ -16,23 +16,20 @@ Usage (from the repo root):
 """
 
 from __future__ import annotations
-
-import argparse
-import bisect
+import os
 import copy
 import glob
 import json
-import math
-import os
 import time
-from collections import Counter, defaultdict
+import argparse
 from pathlib import Path
+from collections import Counter, defaultdict
 
 import numpy as np
-
+import train_policy as tp
 import compare_models as cm
 import independent_features as indf
-import train_policy as tp
+
 
 CLASSES = cm.CLASSES
 BLOCK_S, FOLDS, PURGE_S = 60.0, 5, 10.0
@@ -103,7 +100,9 @@ def cv_roles(sessions: dict, pool: list[str], fold: int, seed: int = 0) -> dict[
     role = np.zeros(len(y), int)
     rest, test = outer[fold]
     role[test] = 2
-    inner = next(StratifiedGroupKFold(FOLDS, shuffle=True, random_state=seed + 1).split(y[rest], y[rest], groups[rest]))
+    inner = next(
+        StratifiedGroupKFold(FOLDS, shuffle=True, random_state=seed + 1).split(y[rest], y[rest], groups[rest])
+    )
     role[rest[inner[1]]] = 1
     roles, start = {}, 0
     for sid in pool:
@@ -112,15 +111,19 @@ def cv_roles(sessions: dict, pool: list[str], fold: int, seed: int = 0) -> dict[
         t = sessions[sid]["t"]
         held = t[r > 0]
         if len(held):
-            nearest = np.minimum(np.abs(held[np.clip(np.searchsorted(held, t), 0, len(held) - 1)] - t),
-                                 np.abs(held[np.clip(np.searchsorted(held, t) - 1, 0, len(held) - 1)] - t))
+            nearest = np.minimum(
+                np.abs(held[np.clip(np.searchsorted(held, t), 0, len(held) - 1)] - t),
+                np.abs(held[np.clip(np.searchsorted(held, t) - 1, 0, len(held) - 1)] - t),
+            )
             r[(r == 0) & (nearest <= PURGE_S)] = -1
         roles[sid] = r
         start += n
     return roles
 
 
-def gather(sessions: dict, roles: dict, want: int, key: str = "x") -> tuple[np.ndarray, np.ndarray, list[tuple[str, np.ndarray]]]:
+def gather(
+    sessions: dict, roles: dict, want: int, key: str = "x"
+) -> tuple[np.ndarray, np.ndarray, list[tuple[str, np.ndarray]]]:
     xs, ys, where = [], [], []
     for sid, role in roles.items():
         m = role == want
@@ -144,17 +147,29 @@ def lagged(s: dict, names: list[str], lag: float) -> np.ndarray:
 
 # --------------------------------------------------------------------------------------------- metrics
 def evaluate(y: np.ndarray, p: np.ndarray, t: np.ndarray | None = None, groups: np.ndarray | None = None) -> dict:
-    from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
+    from sklearn.metrics import f1_score, recall_score, precision_score, confusion_matrix
 
     present = [c for c in CLASSES if c in set(y)]
     out = {
-        "frames": int(len(y)), "accuracy": float(np.mean(y == p)),
-        "balanced_accuracy": float(np.mean(recall_score(y, p, labels=present, average=None, zero_division=0))) if present else None,
+        "frames": int(len(y)),
+        "accuracy": float(np.mean(y == p)),
+        "balanced_accuracy": float(np.mean(recall_score(y, p, labels=present, average=None, zero_division=0)))
+        if present
+        else None,
         "macro_f1": float(f1_score(y, p, labels=present, average="macro", zero_division=0)) if present else None,
-        "per_class": {c: {"precision": float(pr), "recall": float(rc), "support": int((y == c).sum()),
-                          "predicted": int((p == c).sum())}
-                      for c, pr, rc in zip(present, precision_score(y, p, labels=present, average=None, zero_division=0),
-                                           recall_score(y, p, labels=present, average=None, zero_division=0))},
+        "per_class": {
+            c: {
+                "precision": float(pr),
+                "recall": float(rc),
+                "support": int((y == c).sum()),
+                "predicted": int((p == c).sum()),
+            }
+            for c, pr, rc in zip(
+                present,
+                precision_score(y, p, labels=present, average=None, zero_division=0),
+                recall_score(y, p, labels=present, average=None, zero_division=0),
+            )
+        },
         "false_alarms": {c: int(((p == c) & (y != c)).sum()) for c in CLASSES if c not in present and (p == c).any()},
         "confusion": {"labels": CLASSES, "matrix": confusion_matrix(y, p, labels=CLASSES).tolist()},
     }
@@ -165,6 +180,7 @@ def evaluate(y: np.ndarray, p: np.ndarray, t: np.ndarray | None = None, groups: 
 
 def stability(y: np.ndarray, p: np.ndarray, t: np.ndarray, groups: np.ndarray) -> dict:
     """Behaviour switches per minute (model vs teacher) and the share of switches that revert within 0.5 s."""
+
     def runs(labels: np.ndarray, times: np.ndarray) -> tuple[int, int]:
         switches = flicker = 0
         start = 0
@@ -190,8 +206,12 @@ def stability(y: np.ndarray, p: np.ndarray, t: np.ndarray, groups: np.ndarray) -
         ms, mf = ms + s, mf + f
         ts += runs(y[m][order], tt)[0]
     minutes = max(minutes, 1e-9)
-    return {"minutes": minutes, "model_switches_per_min": ms / minutes, "teacher_switches_per_min": ts / minutes,
-            "model_flickers_per_min": mf / minutes}
+    return {
+        "minutes": minutes,
+        "model_switches_per_min": ms / minutes,
+        "teacher_switches_per_min": ts / minutes,
+        "model_flickers_per_min": mf / minutes,
+    }
 
 
 def lat_single(fn, x: np.ndarray, n: int = 300) -> float:
@@ -210,7 +230,7 @@ class SeqData:
 
     def __init__(self, sessions: dict, roles: dict | None, want: int | None, sids: list[str] | None = None) -> None:
         self.parts = []
-        for sid in (sids if sids is not None else list(roles)):
+        for sid in sids if sids is not None else list(roles):
             s = sessions[sid]
             m = np.ones(len(s["t"]), bool) if roles is None else roles[sid] == want
             if m.any():
@@ -298,8 +318,9 @@ def train_gru(xtr, ytr, xva, yva, seed: int = 0):
         def predict(self, x: np.ndarray) -> np.ndarray:
             with torch.no_grad():
                 xx = torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))
-                return self.classes[np.concatenate([self.net(xx[i : i + 2048]).argmax(1).numpy()
-                                                    for i in range(0, len(xx), 2048)])]
+                return self.classes[
+                    np.concatenate([self.net(xx[i : i + 2048]).argmax(1).numpy() for i in range(0, len(xx), 2048)])
+                ]
 
     return Wrapped()
 
@@ -339,13 +360,14 @@ def _stack(sessions: dict, roles: dict, want: int, extra_fn=None, key: str = "x"
 def _rf_fast(x, y):
     from sklearn.ensemble import RandomForestClassifier
 
-    return RandomForestClassifier(n_estimators=100, min_samples_leaf=3, class_weight="balanced", random_state=0,
-                                  n_jobs=2).fit(x, y)
+    return RandomForestClassifier(
+        n_estimators=100, min_samples_leaf=3, class_weight="balanced", random_state=0, n_jobs=2
+    ).fit(x, y)
 
 
 def leakage_study(sessions: dict, folds: list[dict], out: dict) -> None:
     """Out-of-fold random forest (100 trees) with the teacher's features added now or from the past."""
-    from sklearn.metrics import balanced_accuracy_score, f1_score
+    from sklearn.metrics import f1_score, balanced_accuracy_score
 
     def score(extra_fn) -> dict:
         ys, ps = [], []
@@ -357,18 +379,24 @@ def leakage_study(sessions: dict, folds: list[dict], out: dict) -> None:
         y, p = np.concatenate(ys), np.concatenate(ps)
         present = [c for c in CLASSES if c in set(y)]
         rec = {c: float(np.mean(p[y == c] == c)) for c in present}
-        return {"balanced_accuracy": float(balanced_accuracy_score(y, p)),
-                "macro_f1": float(f1_score(y, p, labels=present, average="macro", zero_division=0)), "recall": rec}
+        return {
+            "balanced_accuracy": float(balanced_accuracy_score(y, p)),
+            "macro_f1": float(f1_score(y, p, labels=present, average="macro", zero_division=0)),
+            "recall": rec,
+        }
 
-    cur = lambda names: (lambda s: s["x31"][:, [IDX31[n] for n in names]])
-    lag = lambda names, sec: (lambda s: lagged(s, names, sec))
-    study = {"independent only": score(None),
-             "+ all 11, same frame": score(cur(DECISION_FLAT)),
-             "+ all 11, 1 s earlier": score(lag(DECISION_FLAT, 1.0)),
-             "+ all 11, 5 s earlier": score(lag(DECISION_FLAT, 5.0))}
+    cur = lambda names: lambda s: s["x31"][:, [IDX31[n] for n in names]]
+    lag = lambda names, sec: lambda s: lagged(s, names, sec)
+    study = {
+        "independent only": score(None),
+        "+ all 11, same frame": score(cur(DECISION_FLAT)),
+        "+ all 11, 1 s earlier": score(lag(DECISION_FLAT, 1.0)),
+        "+ all 11, 5 s earlier": score(lag(DECISION_FLAT, 5.0)),
+    }
     print("  leakage ablation:", {k: round(v["balanced_accuracy"], 3) for k, v in study.items()}, flush=True)
-    per_group = {group: {"same_frame": score(cur(names)), "lag_5s": score(lag(names, 5.0))}
-                 for group, names in DECISION.items()}
+    per_group = {
+        group: {"same_frame": score(cur(names)), "lag_5s": score(lag(names, 5.0))} for group, names in DECISION.items()
+    }
     info = {}
     pool = list(folds[0])
     y = np.concatenate([sessions[sid]["label"] for sid in pool])
@@ -382,8 +410,12 @@ def leakage_study(sessions: dict, folds: list[dict], out: dict) -> None:
         st = sessions[sid]["x31"][:, [IDX31[f"state_{x}"] for x in tp.STATES]]
         for k, lab in zip(st.argmax(1) + (st.max(1) == 0) * 99, sessions[sid]["label"]):
             table["none" if k >= 99 else tp.STATES[k]][lab] += 1
-    out["leakage"] = {"ablation": study, "per_group": per_group, "information": info,
-                      "state_to_label": {k: dict(v) for k, v in table.items()}}
+    out["leakage"] = {
+        "ablation": study,
+        "per_group": per_group,
+        "information": info,
+        "state_to_label": {k: dict(v) for k, v in table.items()},
+    }
 
 
 def fit_all(sessions: dict, roles: dict):
@@ -404,36 +436,52 @@ def fit_all(sessions: dict, roles: dict):
         "GRU (32)": train_gru(seq_tr[0], seq_tr[1], seq_va[0], seq_va[1]),
         "Random forest (teacher's 31)": cm.train_rf(x31, both_y),
         "Random forest, no robot-motion features": cm.train_rf(both_x[:, keep], both_y),
-        "_scaler": scaler, "_keep": keep,
+        "_scaler": scaler,
+        "_keep": keep,
     }
 
 
-def predict_all(models: dict, sessions: dict, roles: dict | None, want: int | None, sids: list[str] | None = None) -> dict:
+def predict_all(
+    models: dict, sessions: dict, roles: dict | None, want: int | None, sids: list[str] | None = None
+) -> dict:
     """Predictions of every model on the chosen frames, plus labels, times and stability groups."""
     parts = SeqData(sessions, roles, want, sids).parts
     x = np.concatenate([sessions[sid]["x"][idx] for sid, idx in parts])
     x31 = np.concatenate([sessions[sid]["x31"][idx] for sid, idx in parts])
     seq = SeqData(sessions, roles, want, sids).windows(models["_scaler"])
     return {
-        "y": seq[1], "t": seq[2], "g": seq[3],
+        "y": seq[1],
+        "t": seq[2],
+        "g": seq[3],
         "Random forest": models["Random forest"].predict(x),
         "MLP (64-32)": models["MLP (64-32)"].predict(x),
         "GRU (32)": models["GRU (32)"].predict(seq[0]),
         "Random forest (teacher's 31)": models["Random forest (teacher's 31)"].predict(x31),
-        "Random forest, no robot-motion features": models["Random forest, no robot-motion features"].predict(x[:, models["_keep"]]),
+        "Random forest, no robot-motion features": models["Random forest, no robot-motion features"].predict(
+            x[:, models["_keep"]]
+        ),
     }
 
 
-MODEL_NAMES = ["Random forest (teacher's 31)", "Random forest", "MLP (64-32)", "GRU (32)",
-               "Random forest, no robot-motion features"]
+MODEL_NAMES = [
+    "Random forest (teacher's 31)",
+    "Random forest",
+    "MLP (64-32)",
+    "GRU (32)",
+    "Random forest, no robot-motion features",
+]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--holdout", nargs="+", required=True)
-    parser.add_argument("--snapshot-until", type=float, default=None,
-                        help="Unix time: read the (growing) holdout log only up to here (default: now)")
+    parser.add_argument(
+        "--snapshot-until",
+        type=float,
+        default=None,
+        help="Unix time: read the (growing) holdout log only up to here (default: now)",
+    )
     parser.add_argument("--out", default=str(Path(__file__).parent / "results" / "social"))
     parser.add_argument("--models", default=str(Path(__file__).parent / "models"))
     parser.add_argument("--skip-leakage", action="store_true")
@@ -450,20 +498,46 @@ def main() -> None:
     holdout = [s for s in args.holdout if s in sessions]
     folds = [cv_roles(sessions, pool, k) for k in range(FOLDS)]
     report: dict = {
-        "snapshot_until": snapshot, "feature_version": args.feature_version, "features": indf.FEATURES, "n_features": len(indf.FEATURES),
-        "excluded_teacher_fields": ["interaction_state", "primary_track", "speaker_track", "survey", "acquiring_face",
-                                    "offscreen", "n_remembered"],
+        "snapshot_until": snapshot,
+        "feature_version": args.feature_version,
+        "features": indf.FEATURES,
+        "n_features": len(indf.FEATURES),
+        "excluded_teacher_fields": [
+            "interaction_state",
+            "primary_track",
+            "speaker_track",
+            "survey",
+            "acquiring_face",
+            "offscreen",
+            "n_remembered",
+        ],
         "split": {"block_s": BLOCK_S, "folds": FOLDS, "purge_s": PURGE_S, "seq_len": SEQ_LEN},
-        "sessions": {sid: {"frames": int(len(s["t"])), "labels": dict(Counter(s["label"])), "bad_gaze": s["corrections"],
-                           "role": "holdout" if sid in holdout else "pool"} for sid, s in sessions.items()},
-        "folds": [{"test": dict(Counter(_stack(sessions, f, 2)[1])),
-                   "train_frames": int(sum((r == 0).sum() for r in f.values())),
-                   "val_frames": int(sum((r == 1).sum() for r in f.values())),
-                   "purged_frames": int(sum((r == -1).sum() for r in f.values()))} for f in folds],
+        "sessions": {
+            sid: {
+                "frames": int(len(s["t"])),
+                "labels": dict(Counter(s["label"])),
+                "bad_gaze": s["corrections"],
+                "role": "holdout" if sid in holdout else "pool",
+            }
+            for sid, s in sessions.items()
+        },
+        "folds": [
+            {
+                "test": dict(Counter(_stack(sessions, f, 2)[1])),
+                "train_frames": int(sum((r == 0).sum() for r in f.values())),
+                "val_frames": int(sum((r == 1).sum() for r in f.values())),
+                "purged_frames": int(sum((r == -1).sum() for r in f.values())),
+            }
+            for f in folds
+        ],
     }
-    print(f"loaded {sum(len(s['t']) for s in sessions.values()):,} labelled frames in {time.perf_counter() - t0:.0f} s")
+    print(
+        f"loaded {sum(len(s['t']) for s in sessions.values()):,} labelled frames in {time.perf_counter() - t0:.0f} s"
+    )
     for k, f in enumerate(report["folds"]):
-        print(f"  fold {k}: train {f['train_frames']:,} val {f['val_frames']:,} purged {f['purged_frames']:,} test {f['test']}")
+        print(
+            f"  fold {k}: train {f['train_frames']:,} val {f['val_frames']:,} purged {f['purged_frames']:,} test {f['test']}"
+        )
 
     if not args.skip_leakage:
         leakage_study(sessions, folds, report)
@@ -476,10 +550,17 @@ def main() -> None:
         pred = predict_all(models, sessions, roles, 2)
         for key, value in pred.items():
             oof[key].append(value)
-        report["training"]["folds"].append({"mlp_best_epoch": models["MLP (64-32)"].best_epoch,
-                                            "gru_best_epoch": models["GRU (32)"].best_epoch,
-                                            "gru_history": models["GRU (32)"].history})
-        print(f"  fold {k}: MLP epoch {models['MLP (64-32)'].best_epoch}, GRU epoch {models['GRU (32)'].best_epoch}", flush=True)
+        report["training"]["folds"].append(
+            {
+                "mlp_best_epoch": models["MLP (64-32)"].best_epoch,
+                "gru_best_epoch": models["GRU (32)"].best_epoch,
+                "gru_history": models["GRU (32)"].history,
+            }
+        )
+        print(
+            f"  fold {k}: MLP epoch {models['MLP (64-32)'].best_epoch}, GRU epoch {models['GRU (32)'].best_epoch}",
+            flush=True,
+        )
     oof = {k: np.concatenate(v) for k, v in oof.items()}
     results = {"pool_cv": {m: evaluate(oof["y"], oof[m], oof["t"], oof["g"]) for m in MODEL_NAMES}, "holdout": {}}
 
@@ -490,9 +571,12 @@ def main() -> None:
         pred = predict_all(final, sessions, None, None, [sid])
         results["holdout"][sid] = {m: evaluate(pred["y"], pred[m], pred["t"], pred["g"]) for m in MODEL_NAMES}
     report["results"] = results
-    report["training"]["final"] = {"mlp_best_epoch": final["MLP (64-32)"].best_epoch,
-                                   "gru_best_epoch": final["GRU (32)"].best_epoch,
-                                   "gru_history": final["GRU (32)"].history, "mlp_history": final["MLP (64-32)"].history}
+    report["training"]["final"] = {
+        "mlp_best_epoch": final["MLP (64-32)"].best_epoch,
+        "gru_best_epoch": final["GRU (32)"].best_epoch,
+        "gru_history": final["GRU (32)"].history,
+        "mlp_history": final["MLP (64-32)"].history,
+    }
 
     # Latency: feature extraction per frame (FeatureStream.push) + one model call per frame.
     rows = []
@@ -530,13 +614,38 @@ def main() -> None:
 
     import joblib
 
-    joblib.dump({"model": final["Random forest"], "features": indf.FEATURES, "feature_version": args.feature_version, "kind": "rf"}, model_dir / "rf_independent.joblib")
-    joblib.dump({"model": final["MLP (64-32)"], "features": indf.FEATURES, "feature_version": args.feature_version, "kind": "mlp"}, model_dir / "mlp_independent.joblib")
+    joblib.dump(
+        {
+            "model": final["Random forest"],
+            "features": indf.FEATURES,
+            "feature_version": args.feature_version,
+            "kind": "rf",
+        },
+        model_dir / "rf_independent.joblib",
+    )
+    joblib.dump(
+        {
+            "model": final["MLP (64-32)"],
+            "features": indf.FEATURES,
+            "feature_version": args.feature_version,
+            "kind": "mlp",
+        },
+        model_dir / "mlp_independent.joblib",
+    )
     gru, scaler = final["GRU (32)"], final["_scaler"]
-    torch.save({"state_dict": gru.net.state_dict(), "classes": list(gru.classes), "seq_len": SEQ_LEN,
-                "scaler_mean": scaler.mean_.tolist(), "scaler_scale": scaler.scale_.tolist(),
-                "features": indf.FEATURES, "feature_version": args.feature_version, "input_dim": len(indf.FEATURES)},
-               model_dir / "gru_independent.pt")
+    torch.save(
+        {
+            "state_dict": gru.net.state_dict(),
+            "classes": list(gru.classes),
+            "seq_len": SEQ_LEN,
+            "scaler_mean": scaler.mean_.tolist(),
+            "scaler_scale": scaler.scale_.tolist(),
+            "features": indf.FEATURES,
+            "feature_version": args.feature_version,
+            "input_dim": len(indf.FEATURES),
+        },
+        model_dir / "gru_independent.pt",
+    )
 
     (out_dir / "report.json").write_text(json.dumps(report, indent=2, default=float))
     print_summary(report)
@@ -547,14 +656,18 @@ def main() -> None:
 
 
 def print_summary(report: dict) -> None:
-    for where, res in (("pool, out-of-fold", report["results"]["pool_cv"]),
-                       *((f"holdout {k}", v) for k, v in report["results"]["holdout"].items())):
+    for where, res in (
+        ("pool, out-of-fold", report["results"]["pool_cv"]),
+        *((f"holdout {k}", v) for k, v in report["results"]["holdout"].items()),
+    ):
         print(where)
         for name, r in res.items():
             st = r.get("stability", {})
-            print(f"  {name:42s} acc {r['accuracy']:.3f} bal {r['balanced_accuracy']:.3f} F1 {r['macro_f1']:.3f}"
-                  f"  switches/min {st.get('model_switches_per_min', float('nan')):.1f}"
-                  f" (teacher {st.get('teacher_switches_per_min', float('nan')):.1f})")
+            print(
+                f"  {name:42s} acc {r['accuracy']:.3f} bal {r['balanced_accuracy']:.3f} F1 {r['macro_f1']:.3f}"
+                f"  switches/min {st.get('model_switches_per_min', float('nan')):.1f}"
+                f" (teacher {st.get('teacher_switches_per_min', float('nan')):.1f})"
+            )
     print("latency ms:", {k: round(v, 3) for k, v in report["latency_ms"].items()})
 
 

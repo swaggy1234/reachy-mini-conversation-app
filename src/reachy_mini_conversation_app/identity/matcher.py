@@ -1,7 +1,6 @@
 """Embedding comparison and candidate ranking (pure functions, no assignment)."""
 
 from __future__ import annotations
-
 from dataclasses import dataclass
 
 import numpy as np
@@ -76,11 +75,7 @@ def rank_profiles(
     above_candidate = best_sim >= thresholds.candidate
     above_strong = best_sim >= thresholds.strong
     above_learning = best_sim >= thresholds.learning
-    ambiguous = bool(
-        above_candidate
-        and margin is not None
-        and margin < thresholds.margin
-    )
+    ambiguous = bool(above_candidate and margin is not None and margin < thresholds.margin)
     return RankedCandidate(
         best_profile_id=best_id if above_candidate else None,
         best_name=best_name if above_candidate else None,

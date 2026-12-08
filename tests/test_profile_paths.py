@@ -186,7 +186,8 @@ def test_session_greeting_prompt_uses_packaged_default_without_selection(
 
 
 def test_session_greeting_prompt_uses_builtin_default_without_profile_greeting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify the built-in greeting when packaged metadata omits it."""
     write_profile("default", tmp_path / "default", "test instructions", [])

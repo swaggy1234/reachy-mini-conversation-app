@@ -53,12 +53,14 @@ def test_stalled_samples_keep_proposal_but_are_excluded_from_attribution(sdk_sha
 async def test_audio_observer_keeps_final_transcript_and_one_nonzero_level(monkeypatch):
     stop = Event()
     queue = SimpleQueue()
-    messages = iter([
-        {"method": "conversation.activity", "params": {"reason": "user_speech_started"}},
-        {"method": "conversation.level", "params": {"role": "user", "rms": 0.2}},
-        {"method": "conversation.level", "params": {"role": "user", "rms": 0.3}},
-        {"method": "conversation.transcript", "params": {"role": "user", "text": "Hi", "final": True}},
-    ])
+    messages = iter(
+        [
+            {"method": "conversation.activity", "params": {"reason": "user_speech_started"}},
+            {"method": "conversation.level", "params": {"role": "user", "rms": 0.2}},
+            {"method": "conversation.level", "params": {"role": "user", "rms": 0.3}},
+            {"method": "conversation.transcript", "params": {"role": "user", "text": "Hi", "final": True}},
+        ]
+    )
 
     class Socket:
         async def __aenter__(self):
@@ -76,5 +78,8 @@ async def test_audio_observer_keeps_final_transcript_and_one_nonzero_level(monke
     monkeypatch.setattr(monitor.websockets, "connect", lambda *args, **kwargs: Socket())
     await monitor.monitor_audio("ws://test", stop, queue)
     assert [queue.get()[0] for _ in range(queue.qsize())] == [
-        "audio_observer_connected", "audio_activity", "nonzero_audio_level", "final_transcript",
+        "audio_observer_connected",
+        "audio_activity",
+        "nonzero_audio_level",
+        "final_transcript",
     ]

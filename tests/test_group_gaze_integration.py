@@ -163,7 +163,9 @@ def test_voice_mode_waits_for_speaker_instead_of_following_single_visible_face()
     engaged = replace(decision, speech_aim_track_id=1)
     match = select_group_gaze(engaged, {1}, {1}, now=4, enabled=True, allow_single=True, require_speech_face=True)
     assert match.target == 1
-    unavailable = select_group_gaze(engaged, {2}, {2}, now=4, enabled=True, allow_single=True, require_speech_face=True)
+    unavailable = select_group_gaze(
+        engaged, {2}, {2}, now=4, enabled=True, allow_single=True, require_speech_face=True
+    )
     assert unavailable.owns_gaze and unavailable.target is None
 
 
@@ -171,16 +173,23 @@ def test_group_selector_keeps_audio_orientation_separate_from_face_target():
     from dataclasses import replace
 
     decision = replace(
-        _decision(primary=None, glance=None), observation_at=4, audio_orientation_yaw_rad=.2,
+        _decision(primary=None, glance=None),
+        observation_at=4,
+        audio_orientation_yaw_rad=0.2,
         interaction_state="AUDIO_SEEK",
     )
     options = dict(enabled=True, allow_single=True, require_speech_face=True, allow_audio_orientation=True)
     staged = select_group_gaze(decision, set(), set(), now=4.1, **options)
-    assert staged.owns_gaze and staged.target is None and staged.orientation_yaw_rad == .2
+    assert staged.owns_gaze and staged.target is None and staged.orientation_yaw_rad == 0.2
     assert select_group_gaze(decision, set(), set(), now=4.7, **options).orientation_yaw_rad is None
     bystander = select_group_gaze(decision, {3}, {3}, now=4.1, **options)
-    assert bystander.target is None and bystander.orientation_yaw_rad == .2
-    acquired = replace(decision, primary=3, speech_aim_track_id=3, interaction_state="SPEAKER_ATTENTION",
-                       audio_orientation_yaw_rad=None)
+    assert bystander.target is None and bystander.orientation_yaw_rad == 0.2
+    acquired = replace(
+        decision,
+        primary=3,
+        speech_aim_track_id=3,
+        interaction_state="SPEAKER_ATTENTION",
+        audio_orientation_yaw_rad=None,
+    )
     result = select_group_gaze(acquired, {3}, {3}, now=4.1, **options)
     assert result.target == 3 and result.orientation_yaw_rad is None

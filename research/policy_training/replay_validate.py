@@ -18,20 +18,19 @@ the robot; it reads log files only.
 """
 
 from __future__ import annotations
-
-import argparse
+import os
 import json
 import math
-import os
-import pickle
 import time
-from collections import defaultdict
+import pickle
+import argparse
 from pathlib import Path
+from collections import defaultdict
 
 import numpy as np
-
-import shadow_policy as sp
 import train_policy as tp
+import shadow_policy as sp
+
 
 HERE = Path(__file__).parent
 
@@ -40,9 +39,14 @@ def scenarios(row: dict, hist: dict) -> list[str]:
     """Scenario tags for one frame, from inputs and the recent past only (labels used only for co-hosting)."""
     tags = []
     n = int(row.get("n_visible") or 0)
-    tags.append("group: nobody in view" if n == 0 else "group: 1" if n == 1 else "group: 2-3" if n <= 3 else "group: 4+")
+    tags.append(
+        "group: nobody in view" if n == 0 else "group: 1" if n == 1 else "group: 2-3" if n <= 3 else "group: 4+"
+    )
     t = row["t"]
-    if row.get("behaviour") == "presenting_to_audience" or (row.get("obs") or {}).get("interaction_mode") == "co-hosting":
+    if (
+        row.get("behaviour") == "presenting_to_audience"
+        or (row.get("obs") or {}).get("interaction_mode") == "co-hosting"
+    ):
         tags.append("co-hosting (audience address)")
     spk = row.get("speaker_track")
     if spk is not None and hist.get("speaker") not in (None, spk):
@@ -104,11 +108,31 @@ def replay(path: Path, model_dir: Path, scratch: Path) -> list[dict]:
             tags = scenarios(row, hist)
             if teacher is None:
                 continue
-            frames.append({"t": row["t"], "teacher": teacher, "scored": scored, "would": would, "tags": tags,
-                           "gru_logits": getattr(shadow, "gru_logits", None), "raw": row.get("behaviour"),
-                           "ctx": {k: row.get(k) for k in ("acquiring_face", "survey", "offscreen", "responding",
-                                                            "n_visible", "n_remembered", "operator_mode",
-                                                            "group_enabled", "speech_evidence")}})
+            frames.append(
+                {
+                    "t": row["t"],
+                    "teacher": teacher,
+                    "scored": scored,
+                    "would": would,
+                    "tags": tags,
+                    "gru_logits": getattr(shadow, "gru_logits", None),
+                    "raw": row.get("behaviour"),
+                    "ctx": {
+                        k: row.get(k)
+                        for k in (
+                            "acquiring_face",
+                            "survey",
+                            "offscreen",
+                            "responding",
+                            "n_visible",
+                            "n_remembered",
+                            "operator_mode",
+                            "group_enabled",
+                            "speech_evidence",
+                        )
+                    },
+                }
+            )
     classes = list(shadow.models["gru"]["classes"]) if "gru" in shadow.models else []
     for f in frames:
         f["classes"] = classes
@@ -121,21 +145,29 @@ def summarise(frames: list[dict]) -> dict:
     for name in models:
         conf = np.array([f["scored"][name][1] for f in frames])
         ok = np.array([f["scored"][name][0] == f["teacher"] for f in frames], float)
-        out["models"][name] = {"agreement": float(ok.mean()), "ece": ece(conf, ok), "mean_confidence": float(conf.mean())}
+        out["models"][name] = {
+            "agreement": float(ok.mean()),
+            "ece": ece(conf, ok),
+            "mean_confidence": float(conf.mean()),
+        }
     by_tag = defaultdict(list)
     for f in frames:
         for tag in f["tags"]:
             by_tag[tag].append(f)
     for tag, fs in sorted(by_tag.items()):
-        out["scenarios"][tag] = {"frames": len(fs), **{
-            name: float(np.mean([f["scored"][name][0] == f["teacher"] for f in fs])) for name in models}}
+        out["scenarios"][tag] = {
+            "frames": len(fs),
+            **{name: float(np.mean([f["scored"][name][0] == f["teacher"] for f in fs])) for name in models},
+        }
     accepted = [f for f in frames if f["would"]["source"] == "learned"]
     reasons = defaultdict(int)
     for f in frames:
         reasons[f["would"]["reason"].split(":")[0]] += 1
     out["arbiter"] = {
         "would_accept_rate": len(accepted) / max(1, len(frames)),
-        "agreement_when_accepted": float(np.mean([f["would"]["would"] == f["teacher"] for f in accepted])) if accepted else None,
+        "agreement_when_accepted": float(np.mean([f["would"]["would"] == f["teacher"] for f in accepted]))
+        if accepted
+        else None,
         "fallback_reasons": dict(sorted(reasons.items(), key=lambda kv: -kv[1])),
         "applied": False,
     }
@@ -175,8 +207,12 @@ def main() -> None:
                 p /= p.sum(1, keepdims=True)
                 return ece(p.max(1), (p.argmax(1) == y[half:]).astype(float))
 
-            report["gru_temperature"] = {"fit_on": f"{sid} first half ({half} frames)", "temperature": temp,
-                                         "ece_second_half_T1": ece_at(1.0), "ece_second_half_fitted": ece_at(temp)}
+            report["gru_temperature"] = {
+                "fit_on": f"{sid} first half ({half} frames)",
+                "temperature": temp,
+                "ece_second_half_T1": ece_at(1.0),
+                "ece_second_half_fitted": ece_at(temp),
+            }
     report["all"] = summarise(all_frames)
     (out_dir / "replay_report.json").write_text(json.dumps(report, indent=2, default=float))
     print(json.dumps({k: report[k] for k in ("all", "gru_temperature") if k in report}, indent=2, default=float))

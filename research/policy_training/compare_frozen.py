@@ -8,16 +8,14 @@ SHA-256 sums live in ``results/frozen_eval/logs``. No model is run here; it only
 """
 
 from __future__ import annotations
-
-import argparse
 import json
 import pickle
-from collections import Counter
+import argparse
 from pathlib import Path
-
-import numpy as np
+from collections import Counter
 
 import replay_validate as rv
+
 
 SESSIONS = ["policy-20261208-153408", "policy-20261208-162416"]
 
@@ -62,27 +60,47 @@ def main() -> None:
         same = len(a) == len(b) and all(x["t"] == y["t"] and x["teacher"] == y["teacher"] for x, y in zip(a, b))
         if not same:
             raise SystemExit(f"{sid}: v1 has {len(a)} frames, v2 {len(b)}; not identical, refusing to compare")
-        report["sessions"][sid] = {"frames": len(a), "first_t": a[0]["t"], "last_t": a[-1]["t"],
-                                   "v1": version_summary(a), "v2": version_summary(b)}
+        report["sessions"][sid] = {
+            "frames": len(a),
+            "first_t": a[0]["t"],
+            "last_t": a[-1]["t"],
+            "v1": version_summary(a),
+            "v2": version_summary(b),
+        }
         every["v1"] += a
         every["v2"] += b
-    report["all"] = {"frames": len(every["v1"]), "v1": version_summary(every["v1"]), "v2": version_summary(every["v2"])}
+    report["all"] = {
+        "frames": len(every["v1"]),
+        "v1": version_summary(every["v1"]),
+        "v2": version_summary(every["v2"]),
+    }
     Path(args.out).write_text(json.dumps(report, indent=2, default=float))
     allr = report["all"]
-    print(f"identical frozen frames: {allr['frames']:,} ({', '.join(f'{s}: {v['frames']:,}' for s, v in report['sessions'].items())})")
+    print(
+        f"identical frozen frames: {allr['frames']:,} ({', '.join(f'{s}: {v['frames']:,}' for s, v in report['sessions'].items())})"
+    )
     print(f"rule switches/min {allr['v1']['rule_switches_per_min']:.2f}")
     for name in ("rf", "mlp", "gru"):
         r1, r2 = allr["v1"]["models"][name], allr["v2"]["models"][name]
-        print(f"  {name:4s} agreement {r1['agreement']:.3f} -> {r2['agreement']:.3f}   ECE {r1['ece']:.3f} -> {r2['ece']:.3f}"
-              f"   switches/min {r1['switches_per_min']:.1f} -> {r2['switches_per_min']:.1f}")
+        print(
+            f"  {name:4s} agreement {r1['agreement']:.3f} -> {r2['agreement']:.3f}   ECE {r1['ece']:.3f} -> {r2['ece']:.3f}"
+            f"   switches/min {r1['switches_per_min']:.1f} -> {r2['switches_per_min']:.1f}"
+        )
     for v in ("v1", "v2"):
         ar = allr[v]["arbiter"]
-        print(f"  {v} arbiter: would accept {ar['would_accept_rate']:.1%}, agreement when accepted "
-              f"{ar['agreement_when_accepted']:.3f}, intervention {ar['intervention_rate']:.2%}, executed switches/min "
-              f"{ar['executed_switches_per_min']:.2f}; fallbacks {ar['fallback_reasons']}")
+        print(
+            f"  {v} arbiter: would accept {ar['would_accept_rate']:.1%}, agreement when accepted "
+            f"{ar['agreement_when_accepted']:.3f}, intervention {ar['intervention_rate']:.2%}, executed switches/min "
+            f"{ar['executed_switches_per_min']:.2f}; fallbacks {ar['fallback_reasons']}"
+        )
     for sid, s in report["sessions"].items():
-        print(f"  {sid}: " + "; ".join(f"{n} {s['v1']['models'][n]['agreement']:.3f}->{s['v2']['models'][n]['agreement']:.3f}"
-                                       for n in ("rf", "mlp", "gru")))
+        print(
+            f"  {sid}: "
+            + "; ".join(
+                f"{n} {s['v1']['models'][n]['agreement']:.3f}->{s['v2']['models'][n]['agreement']:.3f}"
+                for n in ("rf", "mlp", "gru")
+            )
+        )
 
 
 if __name__ == "__main__":

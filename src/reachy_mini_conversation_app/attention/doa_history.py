@@ -6,13 +6,12 @@ DoA polls during the utterance and look up samples in the speech interval.
 """
 
 from __future__ import annotations
-
 import math
-import threading
 import time
+import threading
+from typing import Sequence
 from collections import deque
 from dataclasses import dataclass
-from typing import Sequence
 
 
 @dataclass(frozen=True)
@@ -122,15 +121,21 @@ def correlate_doa_for_speech_interval(
     now = float(transcript_mono)
     if not (start <= end <= now and end >= now - max_lookback_s):
         return {
-            "ok": False, "reason": "expired_or_invalid_speech_interval",
-            "sample_count": 0, "speech_sample_count": 0,
+            "ok": False,
+            "reason": "expired_or_invalid_speech_interval",
+            "sample_count": 0,
+            "speech_sample_count": 0,
         }
     start = max(start, now - max_lookback_s)
     window = history.samples_in_window(start - pad_before_s, min(now, end + pad_after_s))
     speech_samples = [
-        s for s in window
-        if s.status == "LIVE" and start <= s.mono_ts <= end
-        and s.speech_detected and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
+        s
+        for s in window
+        if s.status == "LIVE"
+        and start <= s.mono_ts <= end
+        and s.speech_detected
+        and s.angle_rad is not None
+        and 0 <= s.angle_rad <= math.pi
     ]
     speech_samples = majority_cluster(speech_samples)
     if not speech_samples:
@@ -138,7 +143,10 @@ def correlate_doa_for_speech_interval(
         live_angles = [
             s
             for s in window
-            if s.status == "LIVE" and start <= s.mono_ts <= end and s.angle_rad is not None and 0 <= s.angle_rad <= math.pi
+            if s.status == "LIVE"
+            and start <= s.mono_ts <= end
+            and s.angle_rad is not None
+            and 0 <= s.angle_rad <= math.pi
         ]
         if not live_angles:
             return {
@@ -151,9 +159,7 @@ def correlate_doa_for_speech_interval(
                 "window_start_mono": start - pad_before_s,
                 "window_end_mono": end + pad_after_s,
                 "transcript_lag_s": (
-                    None
-                    if speech_end_mono is None
-                    else max(0.0, float(transcript_mono) - float(speech_end_mono))
+                    None if speech_end_mono is None else max(0.0, float(transcript_mono) - float(speech_end_mono))
                 ),
             }
         angles = [float(s.angle_rad) for s in live_angles if s.angle_rad is not None]
@@ -169,9 +175,7 @@ def correlate_doa_for_speech_interval(
             "window_start_mono": start - pad_before_s,
             "window_end_mono": end + pad_after_s,
             "transcript_lag_s": (
-                None
-                if speech_end_mono is None
-                else max(0.0, float(transcript_mono) - float(speech_end_mono))
+                None if speech_end_mono is None else max(0.0, float(transcript_mono) - float(speech_end_mono))
             ),
             "weak": True,
         }
@@ -188,9 +192,7 @@ def correlate_doa_for_speech_interval(
         "window_start_mono": start - pad_before_s,
         "window_end_mono": end + pad_after_s,
         "transcript_lag_s": (
-            None
-            if speech_end_mono is None
-            else max(0.0, float(transcript_mono) - float(speech_end_mono))
+            None if speech_end_mono is None else max(0.0, float(transcript_mono) - float(speech_end_mono))
         ),
         "weak": False,
     }
@@ -215,11 +217,7 @@ def reset_doa_history_for_tests() -> None:
 
 
 def median_angle(samples: Sequence[DoASample]) -> float | None:
-    angles = [
-        float(s.angle_rad)
-        for s in samples
-        if s.angle_rad is not None and math.isfinite(float(s.angle_rad))
-    ]
+    angles = [float(s.angle_rad) for s in samples if s.angle_rad is not None and math.isfinite(float(s.angle_rad))]
     if not angles:
         return None
     return float(sorted(angles)[len(angles) // 2])

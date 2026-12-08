@@ -10,26 +10,24 @@ Never moves motors. Does not modify production code.
 """
 
 from __future__ import annotations
-
-import argparse
 import json
-import struct
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+import argparse
+import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
-
+from bridge import DoAClient, ProductionVisionBridge
 from asd_lrasd import try_create_lrasd
 from attribution import SpeakerAttributionManager
-from bridge import DoAClient, ProductionVisionBridge
 from calibration import Calibration
-from diagnostics import pose_diagnostics, read_pose, shadow_attribution
+from diagnostics import read_pose, pose_diagnostics, shadow_attribution
 from mouth_motion import MouthMotionTracker
+
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
@@ -56,9 +54,7 @@ def _build_face_detector():
 
     if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
         try:
-            cascade = cv2.CascadeClassifier(
-                cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-            )
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
             def _haar(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -201,18 +197,14 @@ class ASDExperiment:
                     "for neural ASD (5Hz JPEG alone is not enough)"
                 )
             elif audio_posts < 5 or av_posts < 8:
-                neural_block = (
-                    f"waiting_synced_av audio_posts={audio_posts} video_posts={av_posts}"
-                )
+                neural_block = f"waiting_synced_av audio_posts={audio_posts} video_posts={av_posts}"
 
             if self.lrasd is not None and self.mode == "live-av":
                 asd_scores, asd_ms = self.lrasd.scores()
 
             mouth_m, mouth_a = self.mouth.scores()
             neural_ready = bool(asd_scores) and self.mode == "live-av"
-            backend = "lrasd+mouth+doa" if neural_ready else (
-                "neural_asd_unavailable" if neural_block else "warming"
-            )
+            backend = "lrasd+mouth+doa" if neural_ready else ("neural_asd_unavailable" if neural_block else "warming")
 
             result = self.attr.attribute(
                 tracks=tracks,
@@ -285,7 +277,10 @@ class ASDExperiment:
             )
             fresh_ids = {track.get("id") for track in tracks if not track.get("stale")}
             candidate = shadow_attribution(
-                overlay, [track for track in result.tracks if track.track_id in fresh_ids], self.calibration, stamp,
+                overlay,
+                [track for track in result.tracks if track.track_id in fresh_ids],
+                self.calibration,
+                stamp,
                 same_clock=self._local_vision_clock,
             )
             payload = {
@@ -304,9 +299,7 @@ class ASDExperiment:
                 "state": result.state.value,
                 "reason": result.reason,
                 "doa_angle_rad": result.doa_angle_rad,
-                "doa_angle_deg": None
-                if result.doa_angle_rad is None
-                else float(result.doa_angle_rad) * 180.0 / np.pi,
+                "doa_angle_deg": None if result.doa_angle_rad is None else float(result.doa_angle_rad) * 180.0 / np.pi,
                 "doa_calibrated_rad": result.doa_calibrated_rad,
                 "doa_calibrated_deg": None
                 if result.doa_calibrated_rad is None
@@ -322,13 +315,9 @@ class ASDExperiment:
                         "name": t.name,
                         "box": t.box,
                         "face_bearing_rad": t.face_bearing_rad,
-                        "face_bearing_deg": None
-                        if t.face_bearing_rad is None
-                        else t.face_bearing_rad * 180.0 / np.pi,
+                        "face_bearing_deg": None if t.face_bearing_rad is None else t.face_bearing_rad * 180.0 / np.pi,
                         "angular_error_rad": t.doa_error_rad,
-                        "angular_error_deg": None
-                        if t.doa_error_rad is None
-                        else t.doa_error_rad * 180.0 / np.pi,
+                        "angular_error_deg": None if t.doa_error_rad is None else t.doa_error_rad * 180.0 / np.pi,
                         "doa_score": t.doa_score,
                         "asd_score": t.lrasd_score,
                         "mouth_motion": t.mouth_motion,
@@ -473,6 +462,7 @@ async function tick(){{
 }}
 tick();
 </script></body></html>""".encode()
+
 
 def page_live_av(host: str) -> bytes:
     # offerToReceiveAudio:true — production Face Insight currently requests VIDEO ONLY.

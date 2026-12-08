@@ -1,13 +1,12 @@
 """Fit a fixed DoA offset from independent, operator-labelled captures."""
 
 from __future__ import annotations
-
-import argparse
 import json
 import math
+import argparse
 import statistics
-from dataclasses import asdict, dataclass
 from pathlib import Path
+from dataclasses import asdict, dataclass
 
 
 def _number(value: object) -> bool:
@@ -63,7 +62,8 @@ def _observations(capture: dict, references: dict) -> tuple[dict, set]:
         observed[condition] = (expected, statistics.median(angles), len(angles), max(angles) - min(angles))
     if any(
         abs(_wrap(yaw - reference)) > math.radians(3)
-        for heading in headings for yaw, reference in zip(heading, headings[0])
+        for heading in headings
+        for yaw, reference in zip(heading, headings[0])
     ):
         raise ValueError("Measured head or body yaw changed by more than 3° from the initial pose")
     return observed, stamps
@@ -85,9 +85,15 @@ def fit_calibration(training: dict, validation: dict, references: dict) -> dict:
 
     def report(values: dict) -> dict:
         return {
-            key: {"expected_deg": expected, "raw_deg": raw, "calibrated_deg": raw - offset_deg,
-                  "raw_error_deg": raw - expected, "calibrated_error_deg": raw - offset_deg - expected,
-                  "flagged_polls": count, "spread_deg": spread}
+            key: {
+                "expected_deg": expected,
+                "raw_deg": raw,
+                "calibrated_deg": raw - offset_deg,
+                "raw_error_deg": raw - expected,
+                "calibrated_error_deg": raw - offset_deg - expected,
+                "flagged_polls": count,
+                "spread_deg": spread,
+            }
             for key, (expected, raw, count, spread) in values.items()
         }
 
@@ -95,8 +101,14 @@ def fit_calibration(training: dict, validation: dict, references: dict) -> dict:
     raw_errors = [abs(row["raw_error_deg"]) for row in held.values()]
     corrected = [abs(row["calibrated_error_deg"]) for row in held.values()]
     accepted = max(corrected) <= 15 and sum(corrected) <= sum(raw_errors) + 0.5
-    return {"schema": 1, "validated": accepted, "locked": True, "offset_rad": math.radians(offset_deg),
-            "training": report(train), "held_out": held}
+    return {
+        "schema": 1,
+        "validated": accepted,
+        "locked": True,
+        "offset_rad": math.radians(offset_deg),
+        "training": report(train),
+        "held_out": held,
+    }
 
 
 def main() -> int:
@@ -109,7 +121,8 @@ def main() -> int:
     args = parser.parse_args()
     try:
         report = fit_calibration(
-            json.loads(args.train.read_text()), json.loads(args.validate.read_text()),
+            json.loads(args.train.read_text()),
+            json.loads(args.validate.read_text()),
             {"left": args.left_deg, "front": 90, "right": args.right_deg},
         )
         rendered = json.dumps(report, indent=2)

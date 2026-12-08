@@ -1,14 +1,13 @@
 """Read-only bridges: production vision + daemon DoA. No new media / motors."""
 
 from __future__ import annotations
-
 import json
 import math
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
 from typing import Any
+from dataclasses import dataclass
 
 import cv2
 import numpy as np

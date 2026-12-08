@@ -15,7 +15,10 @@ class PARCSLookup(Tool):
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Specific question with relevant prior topic"},
-            "start_visit": {"type": "boolean", "description": "Open a tour only when the visitor asked about the lab or requested a visit"},
+            "start_visit": {
+                "type": "boolean",
+                "description": "Open a tour only when the visitor asked about the lab or requested a visit",
+            },
         },
         "required": ["query"],
     }

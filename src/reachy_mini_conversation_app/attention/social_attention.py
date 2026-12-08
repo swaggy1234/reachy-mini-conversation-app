@@ -134,14 +134,28 @@ class SocialAttentionPolicy:
         self._acquiring_face = False
 
     def propose_confirmed_wake(
-        self, *, now: float, observation_at: float, yaw: float, motion_busy: bool,
+        self,
+        *,
+        now: float,
+        observation_at: float,
+        yaw: float,
+        motion_busy: bool,
     ) -> SocialAttentionDecision | None:
         """Propose an accepted wake without advancing face-track hysteresis."""
         if motion_busy or not 0 <= now - observation_at <= self.config.max_observation_age:
             return None
         return SocialAttentionDecision(
-            now, "offscreen_voice_request", None, None, "listen_offscreen", "confirmed_wake_direction", 0.0, (),
-            observation_at=observation_at, audio_orientation_yaw_rad=yaw, interaction_state="AUDIO_SEEK",
+            now,
+            "offscreen_voice_request",
+            None,
+            None,
+            "listen_offscreen",
+            "confirmed_wake_direction",
+            0.0,
+            (),
+            observation_at=observation_at,
+            audio_orientation_yaw_rad=yaw,
+            interaction_state="AUDIO_SEEK",
         )
 
     def advance(
@@ -323,13 +337,18 @@ class SocialAttentionPolicy:
             # cooldown of) a presenting look.
             self._glance, self._last_glance, self._glance_reason = None, float("-inf"), ""
         if (
-            glance_allowed and presenting and self._glance is None and not topic_boundary
+            glance_allowed
+            and presenting
+            and self._glance is None
+            and not topic_boundary
             and now - self._last_glance >= cfg.present_cooldown
         ):
             primary_bearing = world_bearings.get(self._primary) if self._primary is not None else None
             audience = [
-                key for key in stable - {self._primary}
-                if primary_bearing is None or key not in world_bearings
+                key
+                for key in stable - {self._primary}
+                if primary_bearing is None
+                or key not in world_bearings
                 or abs(math.remainder(world_bearings[key] - primary_bearing, math.tau)) >= cfg.glance_deadband_rad
             ]
             if audience:
@@ -372,20 +391,32 @@ class SocialAttentionPolicy:
                 self._people[self._glance].glanced = now
         if self._glance is not None:
             mode = (
-                "acknowledge_arrival" if self._glance_reason == "stable_arrival"
-                else "presenting_to_group" if self._glance_reason == "presenting_to_group"
+                "acknowledge_arrival"
+                if self._glance_reason == "stable_arrival"
+                else "presenting_to_group"
+                if self._glance_reason == "presenting_to_group"
                 else "glance_side_participant"
             )
             intent, reason = "glance", self._glance_reason
-        elif group and group_addressed and mode not in {
-            "turn_transition", "temporary_face_loss", "uncertain", "face_acquisition", "offscreen_voice_request",
-        }:
+        elif (
+            group
+            and group_addressed
+            and mode
+            not in {
+                "turn_transition",
+                "temporary_face_loss",
+                "uncertain",
+                "face_acquisition",
+                "offscreen_voice_request",
+            }
+        ):
             mode, intent, reason = "group_speaking", "attend_group", "group_address"
         elif group and self._primary is None and mode == "group_idle":
             intent = "attend_group"
         arrivals = (
             stable.intersection(arrival_tracks)
-            if desired is None and not speech_active and not acquiring_face and not audio_seek else set()
+            if desired is None and not speech_active and not acquiring_face and not audio_seek
+            else set()
         )
         if self._arrival_anchor not in arrivals:
             self._arrival_anchor = None
@@ -399,7 +430,9 @@ class SocialAttentionPolicy:
                     arrivals, key=lambda key: (abs(math.remainder(world_bearings[key] - center, math.tau)), key)
                 )
             else:
-                positions = sorted((person.center_xy[0], person.track_id) for person in people if person.track_id in arrivals)
+                positions = sorted(
+                    (person.center_xy[0], person.track_id) for person in people if person.track_id in arrivals
+                )
                 midpoint = (positions[0][0] + positions[-1][0]) / 2
                 self._arrival_anchor = min(positions, key=lambda pos: (abs(pos[0] - midpoint), pos[1]))[1]
         rows = tuple(
@@ -479,8 +512,9 @@ class SocialAttentionPolicy:
             interaction_state=interaction_state,
             confidence=confidence,
             speech_aim_track_id=(
-                self._primary if speech_aim is not None
-                and self._primary == speech_aim[0] and now - speech_aim[1] <= cfg.loss_grace else None
+                self._primary
+                if speech_aim is not None and self._primary == speech_aim[0] and now - speech_aim[1] <= cfg.loss_grace
+                else None
             ),
         )
         signature = (decision.primary, decision.glance, decision.intent, decision.reason)

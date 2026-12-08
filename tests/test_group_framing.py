@@ -190,6 +190,7 @@ def test_people_found_by_a_survey_are_remembered_after_it() -> None:
 
 # Talker attention (operator decisions 2026-12-07): no wake word needed; longest talker wins; back after 2.5 s.
 
+
 def _talk(framing, faces, start, stop, yaw, step=0.1, **kw):
     """Speak from ``yaw`` between ``start`` and ``stop``; return the aims."""
     aims, t = [], start
@@ -249,7 +250,9 @@ def test_an_unseen_voice_is_turned_to_and_its_face_remembered() -> None:
     assert all(a.kind != "voice_seek" for _, a in aims)  # Unseen direction needs 1.5 s.
     aims = _talk(framing, {}, 1.2, 3.0, math.radians(-110))
     seek = [a for _, a in aims if a.kind == "voice_seek"]
-    assert seek and all(abs(b.world_yaw - a.world_yaw) <= math.radians(22) * 0.1 + 1e-9 for a, b in zip(seek, seek[1:]))
+    assert seek and all(
+        abs(b.world_yaw - a.world_yaw) <= math.radians(22) * 0.1 + 1e-9 for a, b in zip(seek, seek[1:])
+    )
     framing.observe({7: math.radians(-105)}, 3.0)  # Their face comes into view.
     aim = framing.plan({7: (7, 640.0, 360.0)}, 1280, 3.1, speech_yaw=math.radians(-110))
     assert aim.kind == "speaker" and aim.target == 7

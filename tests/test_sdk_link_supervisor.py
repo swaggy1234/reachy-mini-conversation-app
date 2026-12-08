@@ -10,7 +10,11 @@ from reachy_mini_conversation_app.robot_feedback import SdkLinkSupervisor
 
 def _fake_client(recv_alive: bool):
     client = SimpleNamespace(
-        host="192.168.1.141", port=8000, _stop_event=threading.Event(), _ws=None, _is_alive=False,
+        host="192.168.1.141",
+        port=8000,
+        _stop_event=threading.Event(),
+        _ws=None,
+        _is_alive=False,
         dispatched=[],
     )
     stop_recv = threading.Event()
@@ -27,7 +31,9 @@ def _fake_client(recv_alive: bool):
 def test_closed_socket_is_reconnected_and_dispatch_hook_kept(monkeypatch):
     client, stop_recv = _fake_client(recv_alive=False)
     connects = []
-    monkeypatch.setattr(ws_sync, "connect", lambda uri, **kw: connects.append((uri, kw)) or SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        ws_sync, "connect", lambda uri, **kw: connects.append((uri, kw)) or SimpleNamespace(close=lambda: None)
+    )
     supervisor = SdkLinkSupervisor(client)
     client._dispatch("message")  # The supervisor's wrapper still forwards to the original handler.
     assert client.dispatched == ["message"]

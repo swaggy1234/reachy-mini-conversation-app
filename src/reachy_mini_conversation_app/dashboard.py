@@ -1,16 +1,16 @@
 """Local Face Insight API for identity, attention, and operator controls."""
 
 from __future__ import annotations
-
 import json
 import logging
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler
 from typing import Any, Callable
+from http.server import BaseHTTPRequestHandler
+from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
 from reachy_mini_conversation_app.identity import IdentityStoreError
 from reachy_mini_conversation_app.identity_observability import get_observatory
+
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +58,9 @@ class DashboardRouter:
             return
         if method == "POST" and path == "/api/gaze-mode":
             expected_origin = "http://" + (handler.headers.get("Host") or "")
-            if handler.headers.get("Origin") != expected_origin or not get_observatory().authorized(self._session(handler)):
+            if handler.headers.get("Origin") != expected_origin or not get_observatory().authorized(
+                self._session(handler)
+            ):
                 self._json(handler, 403, {"error": "Open Face Insight locally to change gaze mode"})
                 return
             try:
@@ -74,14 +76,17 @@ class DashboardRouter:
                 self._json(handler, 400, {"error": "Invalid gaze mode"})
                 return
             people = self._people()
-            result = people.set_operator_gaze_mode(mode, offscreen=offscreen) if people is not None else {"ok": False, "error": "Gaze unavailable"}
+            result = (
+                people.set_operator_gaze_mode(mode, offscreen=offscreen)
+                if people is not None
+                else {"ok": False, "error": "Gaze unavailable"}
+            )
             self._json(handler, 200 if result.get("ok") else 400, result)
             return
         if method == "POST" and path == "/api/av-learning":
-            if (
-                handler.headers.get("Origin") != "http://" + (handler.headers.get("Host") or "")
-                or not get_observatory().authorized(self._session(handler))
-            ):
+            if handler.headers.get("Origin") != "http://" + (
+                handler.headers.get("Host") or ""
+            ) or not get_observatory().authorized(self._session(handler)):
                 self._json(handler, 403, {"error": "Open Face Insight locally"})
                 return
             try:
@@ -96,7 +101,11 @@ class DashboardRouter:
                 return
             people = self._people()
             ok = people is not None and people.control_av_learning(action, attempt_id)
-            self._json(handler, 200 if ok else 409, {"ok": ok, "error": None if ok else "Select Off or Shadow and choose an eligible attempt"})
+            self._json(
+                handler,
+                200 if ok else 409,
+                {"ok": ok, "error": None if ok else "Select Off or Shadow and choose an eligible attempt"},
+            )
             return
         if method == "POST" and path == "/api/enroll":
             if not get_observatory().authorized(self._session(handler)):
@@ -105,10 +114,9 @@ class DashboardRouter:
             self._enroll(handler)
             return
         if method == "POST" and path in {"/api/people/delete-sample", "/api/people/forget"}:
-            if (
-                handler.headers.get("Origin") != "http://" + (handler.headers.get("Host") or "")
-                or not get_observatory().authorized(self._session(handler))
-            ):
+            if handler.headers.get("Origin") != "http://" + (
+                handler.headers.get("Host") or ""
+            ) or not get_observatory().authorized(self._session(handler)):
                 self._json(handler, 403, {"error": "Open Face Insight locally to edit the gallery"})
                 return
             self._edit_gallery(handler, path)
@@ -172,8 +180,11 @@ class DashboardRouter:
             if name is None:
                 self._json(handler, 404, {"error": "No such profile"})
                 return
-            self._json(handler, 200, {"profile_id": profile_id, "display_name": name,
-                                      "samples": store.list_face_samples(profile_id)})
+            self._json(
+                handler,
+                200,
+                {"profile_id": profile_id, "display_name": name, "samples": store.list_face_samples(profile_id)},
+            )
             return
         if path == "/api/facts":
             store = self._store()

@@ -17,8 +17,8 @@ asynchronous intent through the host context; the arbiter never waits for it.
 """
 
 from __future__ import annotations
+from dataclasses import field, dataclass
 
-from dataclasses import dataclass, field
 
 RULE_ONLY = {"Co-host: audience"}
 
@@ -38,8 +38,12 @@ class Arbiter:
         if label != self._label:
             self._label, self._since = label, t
         reason = self._veto(t, rule, preds, row, label)
-        out = {"would": rule if reason else label, "source": "rules" if reason else "learned",
-               "reason": reason or "confident, agreeing and stable", "rule": rule}
+        out = {
+            "would": rule if reason else label,
+            "source": "rules" if reason else "learned",
+            "reason": reason or "confident, agreeing and stable",
+            "rule": rule,
+        }
         self.stats[out["source"]] = self.stats.get(out["source"], 0) + 1
         return out
 

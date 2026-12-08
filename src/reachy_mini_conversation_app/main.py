@@ -200,7 +200,8 @@ def run(
     # Operator opt-in: arm continuous Follow Voice at startup instead of waiting for the marker.
     # The marker path still clears motion faults, which never resume on their own.
     auto_arm_follow_voice = bool(
-        voice_arm_marker and continuous_follow_voice
+        voice_arm_marker
+        and continuous_follow_voice
         and os.environ.get("REACHY_MINI_FOLLOW_VOICE_AUTO_ARM", "0").strip() == "1"
     )
     if voice_arm_marker:
@@ -214,7 +215,9 @@ def run(
     if orient_test_deg and not voice_arm_marker:
         raise RuntimeError("REACHY_MINI_SUPERVISED_ORIENT_DEG requires the supervised ARM marker")
     movement_manager = MovementManager(
-        current_robot=robot, supervised_shadow=supervised_shadow, stationary=stationary,
+        current_robot=robot,
+        supervised_shadow=supervised_shadow,
+        stationary=stationary,
         no_startup_motion=no_startup_motion,
         supervised_head_test=bool(smoke_marker and not supervised_shadow),
         supervised_voice_trial=bool(voice_arm_marker),
@@ -350,7 +353,9 @@ def run(
     # Each async service → its own thread/loop
     # REACHY_MINI_HEAD_TRACKING=0 keeps camera/CV on but disables face-follow motors (camera A/B tests).
     _head_tracking_env = os.environ.get("REACHY_MINI_HEAD_TRACKING", "0").strip().lower()
-    _enable_head_tracking = not (stationary or no_startup_motion or args.no_camera or smoke_marker or voice_arm_marker) and _head_tracking_env not in {
+    _enable_head_tracking = not (
+        stationary or no_startup_motion or args.no_camera or smoke_marker or voice_arm_marker
+    ) and _head_tracking_env not in {
         "0",
         "false",
         "no",
@@ -398,6 +403,7 @@ def run(
         people.set_operator_gaze_mode("off")
     people.start()
     if voice_arm_marker:
+
         def wait_for_voice_trial_arm() -> None:
             marker = Path(voice_arm_marker)
             if auto_arm_follow_voice:
@@ -409,16 +415,26 @@ def run(
                 time.sleep(0.1)
                 if auto_arm_follow_voice:
                     armed = people.set_operator_gaze_mode(
-                        "voice", offscreen=True, supervised_arm=True,
+                        "voice",
+                        offscreen=True,
+                        supervised_arm=True,
                         microphone_ready=stream_manager.supervised_voice_microphone_ready,
                     )
                     reason = armed.get("error")
                     if armed["ok"]:
                         deadline = time.monotonic() + 1.5
-                        while time.monotonic() < deadline and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm":
+                        while (
+                            time.monotonic() < deadline
+                            and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm"
+                        ):
                             time.sleep(0.02)
                         reason = movement_manager.get_status()["voice_trial_result"]
-                        if reason not in {"awaiting_arm", "arm_preflight_rejected", "sdk_microphone_not_ready", "trial_envelope_outside_limits"}:
+                        if reason not in {
+                            "awaiting_arm",
+                            "arm_preflight_rejected",
+                            "sdk_microphone_not_ready",
+                            "trial_envelope_outside_limits",
+                        }:
                             logger.info("Follow Voice auto-armed at startup (%s)", reason)
                             reason = None
                         else:
@@ -442,14 +458,19 @@ def run(
                         logger.warning("Supervised Follow Voice arm rejected: missing physical safeguard confirmation")
                         return
                     armed = people.set_operator_gaze_mode(
-                        "voice", offscreen=True, supervised_arm=True,
+                        "voice",
+                        offscreen=True,
+                        supervised_arm=True,
                         microphone_ready=stream_manager.supervised_voice_microphone_ready,
                     )
                     if not armed["ok"]:
                         logger.warning("Supervised Follow Voice arm rejected: %s", armed.get("error"))
                         return
                 deadline = time.monotonic() + 1.0
-                while time.monotonic() < deadline and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm":
+                while (
+                    time.monotonic() < deadline
+                    and movement_manager.get_status()["voice_trial_result"] == "awaiting_arm"
+                ):
                     time.sleep(0.02)
                 if continuous_follow_voice:
                     # One ARM per session; MovementManager re-arms after timeouts and lost faces. A motion
@@ -478,7 +499,10 @@ def run(
                     return
                 # A successful handoff continues as face tracking until the caller leaves the view.
                 while movement_manager.get_status()["voice_trial_result"] in {
-                    "armed", "seeking", "face_handoff", "face_tracking",
+                    "armed",
+                    "seeking",
+                    "face_handoff",
+                    "face_tracking",
                 }:
                     time.sleep(0.1)
                 people.set_operator_gaze_mode("off")

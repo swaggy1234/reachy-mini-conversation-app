@@ -43,7 +43,11 @@ def app_running(host: str, name: str) -> bool | None:
             status = json.loads(res.read() or b"null")
     except (OSError, ValueError):
         return None
-    return bool(status) and (status.get("info") or {}).get("name") == name and status.get("state") in {"starting", "running"}
+    return (
+        bool(status)
+        and (status.get("info") or {}).get("name") == name
+        and status.get("state") in {"starting", "running"}
+    )
 
 
 class Child:
@@ -54,8 +58,15 @@ class Child:
         self.label = label
         logfile.parent.mkdir(parents=True, exist_ok=True)
         self.out = logfile.open("ab")
-        self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=self.out, stderr=subprocess.STDOUT,
-                                     stdin=subprocess.DEVNULL, start_new_session=True)
+        self.proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdout=self.out,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         log.info("started %s (pid %d): %s", label, self.proc.pid, " ".join(argv))
 
     def alive(self) -> bool:
@@ -128,18 +139,27 @@ def main() -> None:
             unreachable_since = unreachable_since or now
         else:
             unreachable_since = None
-        want = state is True or (state is None and app is not None and now - unreachable_since < cfg["unreachable_stop_s"])
+        want = state is True or (
+            state is None and app is not None and now - unreachable_since < cfg["unreachable_stop_s"]
+        )
         if want and app is None:
             app = Child("face-insight app", cfg["app_command"], cfg["workdir"], env, logs / "app.log")
             started_at = now
         if app is not None and want and shadow is None and cfg.get("shadow_command"):
             fresh = newest_log(cfg["policy_log_dir"], started_at)
             if fresh is not None:
-                shadow = Child("neural shadow", [*cfg["shadow_command"], "--file", str(fresh)], cfg["workdir"], env,
-                               logs / "shadow.log")
+                shadow = Child(
+                    "neural shadow",
+                    [*cfg["shadow_command"], "--file", str(fresh)],
+                    cfg["workdir"],
+                    env,
+                    logs / "shadow.log",
+                )
         if app is not None and not app.alive() and want:
-            log.warning("app exited on its own (exit %s); press Stop then Start in Reachy Mini Control to restart",
-                        app.proc.poll())
+            log.warning(
+                "app exited on its own (exit %s); press Stop then Start in Reachy Mini Control to restart",
+                app.proc.poll(),
+            )
         if app is not None and not want:
             log.info("launcher stopped%s; stopping the app", " (robot unreachable)" if state is None else "")
             for child in (shadow, app):

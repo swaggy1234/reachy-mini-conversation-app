@@ -6,10 +6,10 @@ This module only decides *whether* a wake may move the head and *how far*
 """
 
 from __future__ import annotations
-
-import math
 import os
+import math
 from typing import Any
+
 
 HEAD_BODY_YAW_LIMIT_RAD = math.radians(65)
 
@@ -103,9 +103,7 @@ def evaluate_motor_evidence(event: Any, *, supported_side: bool = False) -> dict
     if isinstance(speech_samples, int) and speech_samples < 1:
         out["decision"] = "reject_no_speech_samples"
         return out
-    if isinstance(samples, int) and samples < 2 and not (
-        corr == "live_doa_at_transcript_arrival" and speech_flag
-    ):
+    if isinstance(samples, int) and samples < 2 and not (corr == "live_doa_at_transcript_arrival" and speech_flag):
         out["decision"] = "reject_too_few_samples"
         return out
     # Temporally consistent: speech-flagged angles in the window should agree.
@@ -134,7 +132,8 @@ def plan_clamped_voice_yaw(
     lim = float(yaw_limit_rad)
     cur, prop = float(current_yaw_rad), float(proposed_world_yaw_rad)
     if (
-        not all(math.isfinite(v) for v in (cur, prop, lim)) or lim <= 0.0
+        not all(math.isfinite(v) for v in (cur, prop, lim))
+        or lim <= 0.0
         or (step_cap is not None and (not math.isfinite(step_cap) or step_cap < 0.0))
         or (body_yaw_rad is not None and not math.isfinite(body_yaw_rad))
         or wake_side not in {None, -1, 1}

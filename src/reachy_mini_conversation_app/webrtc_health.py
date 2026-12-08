@@ -25,7 +25,7 @@ def h264_nal_types(data, length_size):
     types = set()
     at = 0
     while at + length_size < len(data):
-        size = int.from_bytes(data[at:at + length_size], "big")
+        size = int.from_bytes(data[at : at + length_size], "big")
         at += length_size
         if not 0 < size <= len(data) - at:
             return set()
@@ -36,14 +36,10 @@ def h264_nal_types(data, length_size):
 
 def read_stats(reply):
     """Keep numeric counters per RTP stream. Missing fields stay unavailable."""
-    rows = {
-        key: _fields(value) for key, value in _fields(reply).items()
-        if hasattr(value, "n_fields")
-    }
+    rows = {key: _fields(value) for key, value in _fields(reply).items() if hasattr(value, "n_fields")}
     video, audio, candidates = {}, {}, {}
     selected = {
-        row.get("selected-candidate-pair-id") for row in rows.values()
-        if _enum(row.get("type")) == "transport"
+        row.get("selected-candidate-pair-id") for row in rows.values() if _enum(row.get("type")) == "transport"
     }
     for key, row in rows.items():
         kind = _enum(row.get("kind")) or _enum(row.get("media-type"))
@@ -52,9 +48,18 @@ def read_stats(reply):
             kind = mime.lower().partition("/")[0]
         role = _enum(row.get("type"))
         if role == "inbound-rtp" and kind == "video":
-            target, fields = video, (
-                "packets-received", "bytes-received", "packets-lost", "jitter",
-                "frames-received", "frames-decoded", "frames-dropped", "total-decode-time",
+            target, fields = (
+                video,
+                (
+                    "packets-received",
+                    "bytes-received",
+                    "packets-lost",
+                    "jitter",
+                    "frames-received",
+                    "frames-decoded",
+                    "frames-dropped",
+                    "total-decode-time",
+                ),
             )
         elif role == "outbound-rtp" and kind == "audio":
             target, fields = audio, ("packets-sent", "bytes-sent")
@@ -69,7 +74,9 @@ def read_stats(reply):
         if _enum(row.get("type")) == "remote-inbound-rtp" and row.get("local-id") in audio
     }
     return {
-        "video_inbound": video, "audio_outbound": audio, "remote_audio_inbound": remote_audio,
+        "video_inbound": video,
+        "audio_outbound": audio,
+        "remote_audio_inbound": remote_audio,
         "selected_candidates": candidates,
     }
 
@@ -111,11 +118,11 @@ class VideoBoundaries:
             self.pipeline = pipeline
             bus = pipeline.get_bus()
             if bus is not None:
+
                 def observe_message(_bus, message):
                     if message.type in {gst.MessageType.WARNING, gst.MessageType.ERROR}:
                         error, debug = (
-                            message.parse_error() if message.type == gst.MessageType.ERROR
-                            else message.parse_warning()
+                            message.parse_error() if message.type == gst.MessageType.ERROR else message.parse_warning()
                         )
                         self.messages.append((time.monotonic(), message.src.get_name(), str(error), str(debug)[:240]))
                     elif message.type == gst.MessageType.STATE_CHANGED and message.src == pipeline:
@@ -144,14 +151,25 @@ class VideoBoundaries:
                     stats = element.get_property("stats")
                     video_jitter[element.get_path_string()] = {
                         "latency_ms": element.get_property("latency"),
-                        **{key: stats.get_value(key) for key in ("num-pushed", "num-lost", "num-late", "num-duplicates")},
+                        **{
+                            key: stats.get_value(key)
+                            for key in ("num-pushed", "num-lost", "num-late", "num-duplicates")
+                        },
                     }
                 if kind == "videorate" and media is not None and media.get_name().startswith("video/"):
                     video_rate[element.get_path_string()] = {
                         key: element.get_property(key) for key in ("in", "out", "duplicate", "drop")
                     }
             klass = factory.get_metadata("klass") or ""
-            if "Video" not in klass and kind not in {"queue", "queue2", "rtph264depay", "h264parse", "h265parse", "appsink", "videorate"}:
+            if "Video" not in klass and kind not in {
+                "queue",
+                "queue2",
+                "rtph264depay",
+                "h264parse",
+                "h265parse",
+                "appsink",
+                "videorate",
+            }:
                 continue
             for name in ("sink", "src"):
                 pad = element.get_static_pad(name)
@@ -201,7 +219,10 @@ class VideoBoundaries:
                         counts["buffers"] += 1
                         counts["last_mono"] = time.monotonic()
                         counts["pts_ns"] = buffer.pts if buffer.pts != gst.CLOCK_TIME_NONE else None
-                        for flag, label in ((gst.BufferFlags.DISCONT, "discont"), (gst.BufferFlags.CORRUPTED, "corrupted")):
+                        for flag, label in (
+                            (gst.BufferFlags.DISCONT, "discont"),
+                            (gst.BufferFlags.CORRUPTED, "corrupted"),
+                        ):
                             if buffer.has_flags(flag):
                                 counts[label] = counts.get(label, 0) + 1
                         if is_rtp:
@@ -210,7 +231,7 @@ class VideoBoundaries:
                                 try:
                                     seq, ssrc = packet.get_seq(), packet.get_ssrc()
                                     if counts.get("rtp_ssrc") == ssrc:
-                                        if (seq - counts["rtp_seq"]) & 0xffff != 1:
+                                        if (seq - counts["rtp_seq"]) & 0xFFFF != 1:
                                             counts["rtp_sequence_breaks"] = counts.get("rtp_sequence_breaks", 0) + 1
                                     counts.update(rtp_seq=seq, rtp_ssrc=ssrc, rtp_timestamp=packet.get_timestamp())
                                 finally:

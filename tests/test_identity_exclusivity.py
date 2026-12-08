@@ -1,12 +1,7 @@
 """Hardware-free checks for global confirmed-identity exclusivity."""
 
 from __future__ import annotations
-
 import time
-from types import SimpleNamespace
-
-import numpy as np
-import pytest
 
 from reachy_mini_conversation_app.people import PeopleGaze, PersonTrack
 

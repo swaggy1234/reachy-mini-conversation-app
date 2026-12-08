@@ -11,17 +11,17 @@ after an approved restart).
 """
 
 from __future__ import annotations
-
-import math
 import os
-import threading
+import math
 import time
+import threading
+from typing import Literal
 from collections import deque
 from dataclasses import dataclass
-from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
+
 
 RobotAudioMode = Literal["off", "browser"]
 LinkStatus = Literal["CONNECTED", "STALE", "DISCONNECTED"]
@@ -257,9 +257,7 @@ class LatestAudioSlot:
         with self._lock:
             now = time.monotonic()
             age_ms = (
-                None
-                if self._last_chunk_mono <= 0.0
-                else int(round(max(0.0, now - self._last_chunk_mono) * 1000.0))
+                None if self._last_chunk_mono <= 0.0 else int(round(max(0.0, now - self._last_chunk_mono) * 1000.0))
             )
             link = self.link_status(now=now)
             # Packet rate from recent accept timestamps.

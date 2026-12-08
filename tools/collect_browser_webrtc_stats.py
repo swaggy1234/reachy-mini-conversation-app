@@ -8,12 +8,11 @@ Avoids Playwright (its bundled Node requires a newer macOS than this host).
 """
 
 from __future__ import annotations
-
-import argparse
 import os
-import signal
-import subprocess
 import time
+import signal
+import argparse
+import subprocess
 from pathlib import Path
 
 
@@ -38,10 +37,7 @@ def main() -> None:
     parser.add_argument("--headed", action="store_true", help="Show a Chrome window (more reliable for WebRTC)")
     args = parser.parse_args()
 
-    url = (
-        f"http://127.0.0.1:{args.port}/"
-        f"?autostart=1&host={args.host}&seconds={int(args.seconds)}&out={args.out}"
-    )
+    url = f"http://127.0.0.1:{args.port}/?autostart=1&host={args.host}&seconds={int(args.seconds)}&out={args.out}"
     expected = args.results_dir / f"{args.out}.jsonl"
     meta = args.results_dir / f"{args.out}.meta.json"
     for path in (expected, meta):

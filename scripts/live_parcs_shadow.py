@@ -1,15 +1,15 @@
 """Record Face Insight and local audio events alongside manual speaker labels."""
 
-import argparse
-import asyncio
+import sys
 import json
 import math
-import sys
 import time
-from datetime import datetime
-from pathlib import Path
+import asyncio
+import argparse
 from queue import SimpleQueue
 from select import select
+from pathlib import Path
+from datetime import datetime
 from threading import Event, Thread
 from urllib.request import urlopen
 
@@ -71,7 +71,9 @@ def observation(overlay, actual, now, frame_still_s):
         "camera_age_s": camera_age,
         "frame_still_s": frame_still_s,
         "camera_stalled": stalled,
-        "face_tracks": [{"id": track["id"], "stale_box": bool(track.get("stale"))} for track in overlay.get("tracks", [])],
+        "face_tracks": [
+            {"id": track["id"], "stale_box": bool(track.get("stale"))} for track in overlay.get("tracks", [])
+        ],
         "face_timestamp_mono": observed_at,
         "face_age_s": face_age,
         "face_observation_fresh": fresh,
@@ -153,13 +155,19 @@ def main():
     stop = Event()
     observer = Thread(target=asyncio.run, args=(monitor_audio(args.rpc_url, stop, events),), daemon=True)
     with args.out.open("x") as output:
+
         def write(kind, **payload):
-            output.write(json.dumps({
-                "event": kind,
-                "operator_mono": time.monotonic(),
-                "wall_time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-                **payload,
-            }) + "\n")
+            output.write(
+                json.dumps(
+                    {
+                        "event": kind,
+                        "operator_mono": time.monotonic(),
+                        "wall_time": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                        **payload,
+                    }
+                )
+                + "\n"
+            )
             output.flush()
 
         def drain_audio():
@@ -185,9 +193,13 @@ def main():
                         write("operator_note", text=line[5:].strip())
                     else:
                         try:
-                            label = None if command == "uncertain" else [] if command == "quiet" else [
-                                int(track.strip()) for track in command.split(",")
-                            ]
+                            label = (
+                                None
+                                if command == "uncertain"
+                                else []
+                                if command == "quiet"
+                                else [int(track.strip()) for track in command.split(",")]
+                            )
                         except ValueError:
                             print("Use track IDs, quiet, uncertain, heard, mark TEXT, or quit.", flush=True)
                             continue
@@ -211,8 +223,11 @@ def main():
                     if row["detected"] != previous["detected"]:
                         write("detected_handoff", previous=previous["detected"], current=row["detected"])
                     if row["direction"].get("track_id") != previous["direction"].get("track_id"):
-                        write("direction_handoff", previous=previous["direction"].get("track_id"),
-                              current=row["direction"].get("track_id"))
+                        write(
+                            "direction_handoff",
+                            previous=previous["direction"].get("track_id"),
+                            current=row["direction"].get("track_id"),
+                        )
                     stamp = row["host"].get("last_interruption_mono")
                     if stamp is not None and stamp != previous["host"].get("last_interruption_mono"):
                         write("interruption", host_mono=stamp)

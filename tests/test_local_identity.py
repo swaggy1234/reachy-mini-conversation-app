@@ -13,7 +13,7 @@ import pytest
 import reachy_mini_conversation_app.people as people
 import reachy_mini_conversation_app.identity as identity
 from reachy_mini_conversation_app.people import PeopleGaze
-from reachy_mini_conversation_app.identity import FaceMatch, IdentityStoreError, LocalIdentityStore
+from reachy_mini_conversation_app.identity import IdentityStoreError, LocalIdentityStore
 from reachy_mini_conversation_app.face_embeddings import FaceEncoder
 
 
@@ -258,9 +258,7 @@ def test_ambiguous_multi_face_introduction_refused_without_speaker_attribution(
         tracker.update(boxes, now=clock[0])
         tracker.update(boxes, now=clock[0])
         assert sum(1 for track in tracker._tracks if track.visible) == 2
-        tracker._face_crops = {
-            track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks
-        }
+        tracker._face_crops = {track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks}
         tracker.begin_speech()
         # No DoA / voice lock → _speaker_track_locked returns None with two faces.
         tracker.hear("My name is Sraghvi")
@@ -386,9 +384,7 @@ def test_multi_face_conflicting_doa_refuses_enrollment(
         tracker.update(boxes, now=clock[0])
         tracker.update(boxes, now=clock[0])
         tracker._bearings = [(1, 0.5), (2, -0.5)]
-        tracker._face_crops = {
-            track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks
-        }
+        tracker._face_crops = {track.id: np.zeros((80, 80, 3), dtype=np.uint8) for track in tracker._tracks}
         tracker.begin_speech()
         # Keep bearings fresh (<0.5s) so each yaw can associate a different face.
         for tick in range(3):

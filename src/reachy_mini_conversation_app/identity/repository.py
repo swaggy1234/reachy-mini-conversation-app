@@ -2,8 +2,8 @@
 
 import time
 import uuid
-import sqlite3
 import logging
+import sqlite3
 import threading
 from typing import Any, Iterator
 from pathlib import Path
@@ -17,11 +17,12 @@ from reachy_mini_conversation_app.memory import MemoryFact, ForgetMemoryResult, 
 from reachy_mini_conversation_app.face_embeddings import (
     FACE_MODEL,
     FACE_MATCH_MARGIN,
+    FACE_TEMPLATE_LIMIT,
     FACE_REINFORCE_THRESHOLD,
     FACE_SIMILARITY_THRESHOLD,
-    FACE_TEMPLATE_LIMIT,
     FaceEncoder,
 )
+
 
 logger = logging.getLogger(__name__)
 
@@ -297,7 +298,11 @@ class LocalIdentityStore:
                 "WHERE profile_id = ? ORDER BY created_at, id",
                 (int(profile_id),),
             ).fetchall()
-        current = [(int(r[0]), _normalise_embedding(np.frombuffer(r[1], dtype=np.float32))) for r in rows if r[2] == FACE_MODEL]
+        current = [
+            (int(r[0]), _normalise_embedding(np.frombuffer(r[1], dtype=np.float32)))
+            for r in rows
+            if r[2] == FACE_MODEL
+        ]
         # A template far below its siblings may be someone else's face saved under this name.
         sims: dict[int, float] = {}
         if len(current) > 1:
@@ -307,10 +312,14 @@ class LocalIdentityStore:
                 sims[sample_id] = float((gram[i].sum() - gram[i, i]) / (len(current) - 1))
         return [
             {
-                "sample_id": int(r[0]), "model": str(r[2]), "source": str(r[3] or ""),
-                "trusted": bool(r[4]), "quarantined": bool(r[5]),
+                "sample_id": int(r[0]),
+                "model": str(r[2]),
+                "source": str(r[3] or ""),
+                "trusted": bool(r[4]),
+                "quarantined": bool(r[5]),
                 "created_ms": int(r[6]) if r[6] is not None else None,
-                "current_model": r[2] == FACE_MODEL, "similarity_to_others": sims.get(int(r[0])),
+                "current_model": r[2] == FACE_MODEL,
+                "similarity_to_others": sims.get(int(r[0])),
             }
             for r in rows
         ]

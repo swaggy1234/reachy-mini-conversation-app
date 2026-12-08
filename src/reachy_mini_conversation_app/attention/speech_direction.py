@@ -9,10 +9,9 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
-from reachy_mini_conversation_app.robot_feedback import HeadPoseFeedback, MeasuredHeadPose
-
 from .doa_history import DoASample
 from .doa_geometry import world_yaw_from_doa
+from reachy_mini_conversation_app.robot_feedback import HeadPoseFeedback, MeasuredHeadPose
 
 
 def speech_direction_enabled() -> bool:
@@ -85,9 +84,7 @@ class SpeechDirectionAdapter:
         self._last_stamp = float("-inf")
         self._accept_after = cutoff
 
-    def observe_pose(
-        self, timestamp: float, pose: NDArray[np.float64] | None, *, feedback_epoch: float = 0.0
-    ) -> None:
+    def observe_pose(self, timestamp: float, pose: NDArray[np.float64] | None, *, feedback_epoch: float = 0.0) -> None:
         """Record a timestamped head matrix in the robot kinematic reference."""
         self._feedback.observe(timestamp, pose, epoch=feedback_epoch)
 
@@ -157,7 +154,9 @@ class SpeechDirectionAdapter:
                     self._last_direction = direction
                 self._last_stamp = max(stamp for stamp, _ in cluster)
                 if (
-                    vad is True and speech_started is not None and not faces
+                    vad is True
+                    and speech_started is not None
+                    and not faces
                     and now - self._last_stamp <= 0.35
                     and any(stamp in speech_flags and now - stamp <= 0.45 for stamp, _ in cluster)
                 ):
@@ -177,12 +176,16 @@ class SpeechDirectionAdapter:
         ranked = _rank_face_bearings(direction, faces)
         if not ranked or ranked[0][0] > _MAX_FACE_ERROR_RAD:
             return DirectionProposal(
-                "offscreen_or_unmatched", world_yaw_rad=direction, evidence=evidence,
+                "offscreen_or_unmatched",
+                world_yaw_rad=direction,
+                evidence=evidence,
                 orientation_yaw_rad=orientation_yaw,
                 nearest_face_error_rad=ranked[0][0] if ranked else None,
             )
         if _ambiguous_faces(ranked):
-            return DirectionProposal("ambiguous_faces", world_yaw_rad=direction, evidence=evidence, nearest_face_error_rad=ranked[0][0])
+            return DirectionProposal(
+                "ambiguous_faces", world_yaw_rad=direction, evidence=evidence, nearest_face_error_rad=ranked[0][0]
+            )
         return DirectionProposal(
             "provisional_face",
             ranked[0][1],

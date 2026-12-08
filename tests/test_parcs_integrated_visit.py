@@ -6,14 +6,14 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
-from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
-from reachy_mini_conversation_app.camera_pipeline import CapturedFrame, DetectionResult
-from reachy_mini_conversation_app.head_control import TrackingSettings
-from reachy_mini_conversation_app.moves import MovementManager
-from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, VisitPhase
-from reachy_mini_conversation_app.people import PeopleGaze
 from reachy_mini.utils import create_head_pose
+from reachy_mini_conversation_app.moves import MovementManager
+from reachy_mini_conversation_app.people import PeopleGaze
+from reachy_mini_conversation_app.parcs.host import VisitPhase, InteractionOrchestrator
+from reachy_mini_conversation_app.head_control import TrackingSettings
+from reachy_mini_conversation_app.camera_pipeline import CapturedFrame, DetectionResult
+from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
+from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
 
 
 def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors(monkeypatch):
@@ -27,10 +27,10 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
     tracker = PeopleGaze(captured_face_bearing=lambda x, _y, _pose: (x - 320) / 300)
     host = tracker.parcs_host = InteractionOrchestrator()
     image = np.zeros((360, 640, 3), dtype=np.uint8)
-    boxes = ((100, 120, 70, 90, .95), (285, 120, 70, 90, .95), (470, 120, 70, 90, .95))
+    boxes = ((100, 120, 70, 90, 0.95), (285, 120, 70, 90, 0.95), (470, 120, 70, 90, 0.95))
     for index in range(12):
-        at = 10 + index * .22
-        clock[0] = at + .02
+        at = 10 + index * 0.22
+        clock[0] = at + 0.02
         tracker._apply_detection_result(DetectionResult(index + 1, at, clock[0], boxes, np.eye(4)), image)
     assert host.visit_phase(clock[0]) == VisitPhase.VISITORS_PRESENT
     assert tracker._last_multiparty["social_proposal"] == {"target": 2, "reason": "arrival_group_center"}
@@ -41,12 +41,12 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
     assert host.dispatch_greeting(offer, clock[0], audio_ready=True)
     assert host.visit_phase(clock[0]) == VisitPhase.GREETING
     assert host.reserve_greeting(clock[0], audio_ready=True, conversation_idle=True) is None
-    host.audio_submitted(clock[0], duration_s=.1)
+    host.audio_submitted(clock[0], duration_s=0.1)
     host.output_finished(clock[0])
-    host.settle_playback(clock[0] + .12)
-    assert host.visit_phase(clock[0] + .12) == VisitPhase.AWAITING_RESPONSE
-    assert host.question("yes", clock[0] + .13)
-    assert host.visit_phase(clock[0] + .13) == VisitPhase.TOUR
+    host.settle_playback(clock[0] + 0.12)
+    assert host.visit_phase(clock[0] + 0.12) == VisitPhase.AWAITING_RESPONSE
+    assert host.question("yes", clock[0] + 0.13)
+    assert host.visit_phase(clock[0] + 0.13) == VisitPhase.TOUR
     assert host.snapshot()["addressee"] is None
 
     # Feed the same production direction adapter a VAD-bounded turn at face 1.
@@ -54,11 +54,13 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
     tracker._preview._vad_speech = True
     host.user_started(12.7, interrupt_playback=False)
     for index in range(10):
-        at = 12.7 + index * .22
-        clock[0] = at + .02
+        at = 12.7 + index * 0.22
+        clock[0] = at + 0.02
         history.push(
             angle_rad=math.pi / 2 - (135 - 320) / 300,
-            speech_detected=True, status="LIVE", mono_ts=at,
+            speech_detected=True,
+            status="LIVE",
+            mono_ts=at,
         )
         # This fixture injects YOLO results directly, so also supply the SDK capture pose.
         tracker._speech_direction.observe_pose(at, np.eye(4))
@@ -68,12 +70,12 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
     assert snapshot["social_proposal"]["target"] == 1
     assert not snapshot["speaker_verified"]
     host.user_finished()
-    host.question("Tell me about the robots", clock[0] + .1)
+    host.question("Tell me about the robots", clock[0] + 0.1)
     assert host.snapshot()["addressee"] == 1
     tracker._preview._vad_speech = False
     for index in range(10):
-        at = 15.0 + index * .22
-        clock[0] = at + .02
+        at = 15.0 + index * 0.22
+        clock[0] = at + 0.02
         tracker._apply_detection_result(DetectionResult(40 + index, at, clock[0], boxes[:1], np.eye(4)), image)
     assert host.shadow_status()["visitor_count"] == 1
     last = tracker._social_attention.last
@@ -85,7 +87,7 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
 def test_freeze_and_brief_occlusion_preserve_visit_but_fresh_empty_frames_close_it():
     host = InteractionOrchestrator()
     for i in range(6):
-        at = 1 + i * .4
+        at = 1 + i * 0.4
         host.observe_faces(at, at, {1: None, 2: None, 3: None})
     assert host.question("What does PARCS Lab research?", 3.01)
     # Too large a time jump is a freeze, not evidence people left.
@@ -95,7 +97,7 @@ def test_freeze_and_brief_occlusion_preserve_visit_but_fresh_empty_frames_close_
     host.observe_faces(9.4, 9.4, {1: None})
     assert host.visit_phase(9.4) == VisitPhase.TOUR
     for i in range(12):
-        at = 9.8 + i * .4
+        at = 9.8 + i * 0.4
         host.observe_faces(at, at, {})
     assert host.visit_phase(at) == VisitPhase.COOLDOWN
     assert any(r["event"] == "visit_departed" for r in host.snapshot()["history"])
@@ -129,7 +131,7 @@ def test_slow_detection_cannot_publish_an_expired_frame(monkeypatch):
 
     def delayed_detection(_image):
         clock[0] = 10.8
-        return [(270, 115, 80, 100, .95)]
+        return [(270, 115, 80, 100, 0.95)]
 
     monkeypatch.setattr("reachy_mini_conversation_app.people._detect_faces", delayed_detection)
     tracker._infer_and_apply(CapturedFrame(1, 10.0, image, np.eye(4)))
@@ -149,7 +151,7 @@ def test_stale_or_pre_reconnect_projection_cannot_install_an_aim(reconnect):
         if reconnect:
             manager.clear_tracking_aim()
         else:
-            clock[0] += .7
+            clock[0] += 0.7
         return create_head_pose(yaw=30)
 
     robot.look_at_image.side_effect = delayed_projection
@@ -186,8 +188,15 @@ def test_social_selector_rejects_cached_decision_even_with_a_fresh_face():
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionDecision
 
     decision = SocialAttentionDecision(
-        10.5, "group_listening", 1, None, "attentive_listen", "provisional_direction",
-        1.0, (), observation_at=10.0,
+        10.5,
+        "group_listening",
+        1,
+        None,
+        "attentive_listen",
+        "provisional_direction",
+        1.0,
+        (),
+        observation_at=10.0,
     )
     group = select_group_gaze(decision, {1}, {1}, now=10.7, enabled=True, allow_single=True)
     assert group.owns_gaze and group.target is None
@@ -235,8 +244,9 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
     history = DoAHistoryBuffer()
     if isinstance(angle, tuple):
         for index, degrees in enumerate(angle):
-            history.push(angle_rad=math.radians(degrees), speech_detected=index == 2,
-                         status="LIVE", mono_ts=20.1 + index * .15)
+            history.push(
+                angle_rad=math.radians(degrees), speech_detected=index == 2, status="LIVE", mono_ts=20.1 + index * 0.15
+            )
     else:
         for stamp in (20.1, 20.35, 20.6):
             history.push(angle_rad=angle, speech_detected=flagged, status="LIVE", mono_ts=stamp)
@@ -259,7 +269,8 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
     tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
     try:
         assert tracker.set_operator_gaze_mode(
-            "face" if mode == "face_only" else mode, offscreen=mode in {"face", "voice"},
+            "face" if mode == "face_only" else mode,
+            offscreen=mode in {"face", "voice"},
         )["ok"]
         manager._poll_signals(clock[0])
         tracker._voice_attention.mark_speech_started(20.0)
@@ -293,8 +304,10 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
             assert tracker.wake_seek_pending()
             assert manager._tracking_observation is None
             for _ in range(15 if expected else 21):
-                clock[0] += .05
-                tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
+                clock[0] += 0.05
+                tracker._head_feedback.observe(
+                    clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0)
+                )
             # The first post-gap SDK frame arrives after the ordinary wake deadline.
             assert tracker._capture_once() is not None
             assert tracker._camera_recover_at == 0.0
@@ -308,9 +321,7 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
         else:
             clock[0] += 0.05
             tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
-        tracker._apply_detection_result(
-            DetectionResult(1, clock[0] - frame_age, clock[0], (), np.eye(4)), image
-        )
+        tracker._apply_detection_result(DetectionResult(1, clock[0] - frame_age, clock[0], (), np.eye(4)), image)
         if feedback_gap:
             assert tracker._wake_seek_reason == "stale_head_feedback"
             assert tracker._last_multiparty["audio_orientation_yaw_rad"] is None
@@ -328,9 +339,7 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
             assert not tracker.wake_seek_pending()
             clock[0] += 0.2
             tracker.observe_voice_attention(phrase)
-            tracker._apply_detection_result(
-                DetectionResult(2, clock[0] - 0.02, clock[0], (), np.eye(4)), image
-            )
+            tracker._apply_detection_result(DetectionResult(2, clock[0] - 0.02, clock[0], (), np.eye(4)), image)
             assert manager._tracking_observation is observation
             acquisition = tracker._wake_behavior.acquisition
             started, bearing = acquisition.started_at, acquisition.caller_bearing
@@ -341,16 +350,16 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
                 return
             tracker._captured_face_bearing = lambda x, _y, _pose: bearing if x > 160 else bearing + 1
             robot.look_at_image.return_value = create_head_pose(yaw=math.degrees(bearing))
-            bystander = (30, 70, 55, 80, .95)
-            caller = (240, 70, 55, 80, .95)
-            clock[0] = started + .25
+            bystander = (30, 70, 55, 80, 0.95)
+            caller = (240, 70, 55, 80, 0.95)
+            clock[0] = started + 0.25
             tracker._apply_detection_result(
                 DetectionResult(3, clock[0] - 0.02, clock[0], (bystander,), np.eye(4)), image
             )
             assert tracker._last_multiparty["interaction_state"] == "FACE_ACQUIRE"
             assert manager._tracking_observation is observation
             for index in range(18):
-                clock[0] = started + .3 + index * .1
+                clock[0] = started + 0.3 + index * 0.1
                 tracker._apply_detection_result(
                     DetectionResult(4 + index, clock[0] - 0.02, clock[0], (bystander, caller), np.eye(4)), image
                 )
@@ -371,13 +380,27 @@ def test_off_camera_wake_reaches_existing_motion_owner_once(
 
 @pytest.mark.parametrize(
     ("mode", "caller_visible", "side_only", "sdk_frame_age"),
-    (("shadow", False, False, None), ("voice", False, False, None), ("voice", True, False, None),
-     ("face", True, False, None), ("face", False, False, .43), ("face_only", False, False, None),
-     ("shadow", False, True, None), ("voice", False, True, None), ("shadow", False, False, .43),
-     ("voice", False, False, .43), ("shadow", False, False, .61)),
+    (
+        ("shadow", False, False, None),
+        ("voice", False, False, None),
+        ("voice", True, False, None),
+        ("face", True, False, None),
+        ("face", False, False, 0.43),
+        ("face_only", False, False, None),
+        ("shadow", False, True, None),
+        ("voice", False, True, None),
+        ("shadow", False, False, 0.43),
+        ("voice", False, False, 0.43),
+        ("shadow", False, False, 0.61),
+    ),
 )
 def test_right_wake_with_visible_face_through_movement_manager(
-    monkeypatch, caplog, mode, caller_visible, side_only, sdk_frame_age,
+    monkeypatch,
+    caplog,
+    mode,
+    caller_visible,
+    side_only,
+    sdk_frame_age,
 ) -> None:
     """Use the recorded right bearing with a visible face and held aim."""
     from reachy_mini.io.protocol import MotorControlMode
@@ -392,7 +415,8 @@ def test_right_wake_with_visible_face_through_movement_manager(
     history = DoAHistoryBuffer()
     observations = (
         ((20.1, 15, False), (20.25, 26, False), (20.4, 33, True), (20.55, 51, False), (20.7, 60, False))
-        if side_only else ((20.1, 52, True), (20.35, 52, True), (20.6, 52, True))
+        if side_only
+        else ((20.1, 52, True), (20.35, 52, True), (20.6, 52, True))
     )
     for stamp, angle, flagged in observations:
         history.push(angle_rad=math.radians(angle), speech_detected=flagged, status="LIVE", mono_ts=stamp)
@@ -407,34 +431,41 @@ def test_right_wake_with_visible_face_through_movement_manager(
     robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
     manager = MovementManager(robot, TrackingSettings(settle_time=0))
     manager._now = lambda: clock[0]
-    face_bearing = math.radians(-33.6) if caller_visible else .25
+    face_bearing = math.radians(-33.6) if caller_visible else 0.25
     tracker = PeopleGaze(
-        robot=robot, movement_manager=manager, face_bearing=lambda _x, _y: face_bearing,
+        robot=robot,
+        movement_manager=manager,
+        face_bearing=lambda _x, _y: face_bearing,
         captured_face_bearing=lambda _x, _y, _pose: face_bearing,
     )
     tracker._peer_health = MagicMock()
     monkeypatch.setattr(tracker, "_browser_vision_enabled", lambda: False)
     frame = np.zeros((240, 320, 3), dtype=np.uint8)
-    bystander = ((30, 70, 55, 80, .95),)
+    bystander = ((30, 70, 55, 80, 0.95),)
     caplog.set_level("INFO")
     manager.set_motion_feedback_source(tracker.measured_motor_feedback)
     clock[0] = 20.0
     tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
     try:
         assert tracker.set_operator_gaze_mode(
-            "face" if mode == "face_only" else mode, offscreen=mode in {"face", "voice"},
+            "face" if mode == "face_only" else mode,
+            offscreen=mode in {"face", "voice"},
         )["ok"]
         manager._poll_signals(clock[0])
         tracker._voice_attention.mark_speech_started(20.0)
         tracker._voice_attention.mark_speech_stopped(20.8)
         for index in range(21):
-            clock[0] = 20.0 + index * .05
+            clock[0] = 20.0 + index * 0.05
             tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
             if index % 4 == 0:
-                tracker._apply_detection_result(DetectionResult(index + 1, clock[0] - .02, clock[0], bystander, head), frame)
+                tracker._apply_detection_result(
+                    DetectionResult(index + 1, clock[0] - 0.02, clock[0], bystander, head), frame
+                )
         assert tracker._last_multiparty["visible_track_ids"] == [1]
         if mode == "voice":
-            manager.update_tracking_faces([(1, 57, 110)], clock[0], preferred_person=1, group_selected=True, operator_mode=mode)
+            manager.update_tracking_faces(
+                [(1, 57, 110)], clock[0], preferred_person=1, group_selected=True, operator_mode=mode
+            )
             assert manager._tracking_observation[0] == 1
         elif mode in {"face", "face_only"}:
             assert manager._tracking_observation[0] == 1
@@ -444,7 +475,7 @@ def test_right_wake_with_visible_face_through_movement_manager(
         tracker.observe_voice_attention("Hey Richie", speech_window=(20.0, 20.8))
         if mode == "face_only":
             assert not tracker.wake_seek_pending()
-            tracker._apply_detection_result(DetectionResult(22, clock[0] - .01, clock[0], bystander, head), frame)
+            tracker._apply_detection_result(DetectionResult(22, clock[0] - 0.01, clock[0], bystander, head), frame)
             assert manager._tracking_observation[0] == 1
             assert not manager.get_status()["voice_orientation_active"]
             return
@@ -462,13 +493,15 @@ def test_right_wake_with_visible_face_through_movement_manager(
         if sdk_frame_age is None:
             assert tracker.wake_seek_pending()
             for _ in range(3):
-                clock[0] += .07
-                tracker._head_feedback.observe(clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0))
-            tracker._apply_detection_result(DetectionResult(22, clock[0] - .02, clock[0], bystander, head), frame)
+                clock[0] += 0.07
+                tracker._head_feedback.observe(
+                    clock[0], robot.get_current_head_pose(), body_yaw=0.0, antennas=(0.0, 0.0)
+                )
+            tracker._apply_detection_result(DetectionResult(22, clock[0] - 0.02, clock[0], bystander, head), frame)
             assert tracker._last_multiparty["interaction_state"] == "AUDIO_SEEK"
             assert tracker._last_multiparty["social_proposal"] == {"target": None, "reason": "audio_first_orientation"}
         else:
-            if sdk_frame_age > .6:
+            if sdk_frame_age > 0.6:
                 assert tracker.wake_seek_pending()
                 assert tracker._last_wake_proposal is None
                 assert "Wake target at MovementManager" not in caplog.text
@@ -476,7 +509,7 @@ def test_right_wake_with_visible_face_through_movement_manager(
                 assert tracker._last_wake_proposal is not None
                 assert f"frame_age_ms={sdk_frame_age * 1000:.0f}" in caplog.text
             # SDK delivery may recover while the detector is still busy. One wake may publish only once.
-            clock[0] += .04
+            clock[0] += 0.04
             robot.media.camera.calibration_only = False
             robot.media.get_frame.return_value = frame
             assert tracker._capture_once() is not None
@@ -503,7 +536,7 @@ def test_right_wake_with_visible_face_through_movement_manager(
                 tracker._apply_detection_result(DetectionResult(22, observation[3], clock[0], bystander, head), frame)
                 assert manager._tracking_observation is observation
             manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
-            clock[0] += .02
+            clock[0] += 0.02
             pose = manager._apply_head_tracking(manager._get_primary_pose(clock[0]), clock[0])
             manager._issue_control_command(*pose)
             assert manager._tracking_observation is observation
@@ -548,12 +581,15 @@ def test_measured_pose_resumes_after_feedback_loss_without_reusing_old_epoch(mon
         tracker.stop()
 
 
-@pytest.mark.parametrize(("feedback_interruption", "expected_reason"), [
-    ("brief_after_turn", "wake_direction_confirmed"),
-    ("long_after_turn", "wake_direction_confirmed"),
-    # Operator decision (2026-12-06): a feedback gap during the utterance is irrelevant while the head is still.
-    ("during_turn", "wake_direction_confirmed"),
-])
+@pytest.mark.parametrize(
+    ("feedback_interruption", "expected_reason"),
+    [
+        ("brief_after_turn", "wake_direction_confirmed"),
+        ("long_after_turn", "wake_direction_confirmed"),
+        # Operator decision (2026-12-06): a feedback gap during the utterance is irrelevant while the head is still.
+        ("during_turn", "wake_direction_confirmed"),
+    ],
+)
 def test_reflected_right_wake_uses_historical_pose_epoch(monkeypatch, feedback_interruption, expected_reason) -> None:
     """A delayed transcript must preserve the measured endpoints of the live right-side interval."""
     monkeypatch.setenv("REACHY_MINI_SPEECH_DIRECTION", "1")
@@ -565,8 +601,10 @@ def test_reflected_right_wake_uses_historical_pose_epoch(monkeypatch, feedback_i
     history = DoAHistoryBuffer()
     for index, angle_deg in enumerate((44, 42, 43, 43, 44, 43)):
         history.push(
-            angle_rad=math.radians(angle_deg), speech_detected=index in (1, 2),
-            status="LIVE", mono_ts=start + 0.1 + index * 0.2,
+            angle_rad=math.radians(angle_deg),
+            speech_detected=index in (1, 2),
+            status="LIVE",
+            mono_ts=start + 0.1 + index * 0.2,
         )
     monkeypatch.setattr("reachy_mini_conversation_app.people.get_doa_history", lambda: history)
     monkeypatch.setattr("reachy_mini_conversation_app.attention.voice_attention.get_doa_history", lambda: history)
@@ -618,8 +656,9 @@ def test_recorded_right_wake_waits_for_fresh_control_feedback(monkeypatch, recov
     history = DoAHistoryBuffer()
     # The capture retained interval bounds, median and counts, without individual poll timestamps.
     for i in range(6):
-        history.push(angle_rad=math.radians(11), speech_detected=i in (2, 3),
-                     status="LIVE", mono_ts=start + 0.05 + i * 0.22)
+        history.push(
+            angle_rad=math.radians(11), speech_detected=i in (2, 3), status="LIVE", mono_ts=start + 0.05 + i * 0.22
+        )
     monkeypatch.setattr("reachy_mini_conversation_app.people.get_doa_history", lambda: history)
     monkeypatch.setattr("reachy_mini_conversation_app.attention.voice_attention.get_doa_history", lambda: history)
     robot = MagicMock()

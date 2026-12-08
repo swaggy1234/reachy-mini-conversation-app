@@ -6,13 +6,13 @@ or change configuration.
 
 Example:
   .venv/bin/python tools/probe_robot_health.py --host 192.168.1.141
+
 """
 
 from __future__ import annotations
-
-import argparse
-import json
 import sys
+import json
+import argparse
 import urllib.error
 import urllib.request
 from typing import Any
@@ -87,14 +87,10 @@ def main() -> None:
         "media_available": media.get("available") if isinstance(media, dict) else None,
         "media_released": media.get("released") if isinstance(media, dict) else None,
         "motor_control_mode": (
-            (status.get("backend_status") or {}).get("motor_control_mode")
-            if isinstance(status, dict)
-            else None
+            (status.get("backend_status") or {}).get("motor_control_mode") if isinstance(status, dict) else None
         ),
         "control_loop_hz": (
-            ((status.get("backend_status") or {}).get("control_loop_stats") or {}).get(
-                "mean_control_loop_frequency"
-            )
+            ((status.get("backend_status") or {}).get("control_loop_stats") or {}).get("mean_control_loop_frequency")
             if isinstance(status, dict)
             else None
         ),

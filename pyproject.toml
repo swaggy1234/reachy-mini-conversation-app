@@ -80,7 +80,7 @@ reachy_talk_data = [
 
 [tool.ruff]
 line-length = 119
-exclude = [".venv", "dist", "build", "**/__pycache__", "*.egg-info", ".mypy_cache", ".pytest_cache"]
+exclude = [".venv", "dist", "build", "**/__pycache__", "*.egg-info", ".mypy_cache", ".pytest_cache", "research/experiments/active_speaker/vendor"]
 
 [tool.ruff.lint]
 select = [

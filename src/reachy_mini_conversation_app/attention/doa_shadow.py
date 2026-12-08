@@ -1,8 +1,8 @@
 """Conservative acoustic face proposals that never authorize motion or identity."""
 
 from __future__ import annotations
-import math
 import os
+import math
 from collections.abc import Mapping
 
 import numpy as np
@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 
 from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer, majority_cluster
 from reachy_mini_conversation_app.attention.doa_geometry import world_yaw_from_doa
+
 
 # Speech start may be this old when assessed: STT over the robot's Wi-Fi delivers transcripts late (2026-12-06).
 INTERVAL_LOOKBACK_S = 6.0
@@ -49,7 +50,8 @@ def assess_interval(
     }
     flagged = [s for s in samples.values() if s.speech_detected]
     held = [
-        s for s in history.samples_in_window(start - INTERVAL_LOOKBACK_S, start)
+        s
+        for s in history.samples_in_window(start - INTERVAL_LOOKBACK_S, start)
         if s.mono_ts < start and s.status == "LIVE" and s.angle_rad is not None
     ]
     if flagged and held:
@@ -73,12 +75,18 @@ def assess_interval(
             pool = nearby
     angles = sorted(float(s.angle_rad) for s in pool if s.angle_rad is not None)
     span = angles[-1] - angles[0] if angles else None
-    result.update(sample_count=len(samples), speech_flag_count=len(flagged), direction_sample_count=len(pool), angle_span_rad=span)
+    result.update(
+        sample_count=len(samples),
+        speech_flag_count=len(flagged),
+        direction_sample_count=len(pool),
+        angle_span_rad=span,
+    )
     # Diagnostic only: raw in-window polls (degrees, firmware speech flag, in direction pool) in time order.
     pooled = {s.mono_ts for s in pool}
     result["polls"] = [
         (round(math.degrees(float(s.angle_rad)), 1), bool(s.speech_detected), stamp in pooled)
-        for stamp, s in sorted(samples.items()) if s.angle_rad is not None
+        for stamp, s in sorted(samples.items())
+        if s.angle_rad is not None
     ]
     result["poll_times_ms"] = [round((stamp - start) * 1000) for stamp in sorted(samples)]
     result["interval_ms"] = round((end - start) * 1000)
@@ -114,9 +122,11 @@ def assess_interval(
         offsets = {
             stamp: math.remainder(
                 world_yaw_from_doa(sample.angle_rad, head_at_end, reflect=reflect, yaw_offset_rad=yaw_offset_rad)
-                - head_yaw, math.tau,
+                - head_yaw,
+                math.tau,
             )
-            for stamp, sample in samples.items() if sample.angle_rad is not None
+            for stamp, sample in samples.items()
+            if sample.angle_rad is not None
         }
         margin = math.radians(12)
         if flagged:
@@ -127,7 +137,8 @@ def assess_interval(
         # Near-center polls can abstain. Speech-flagged polls must support the same side. Without any
         # firmware speech flag, every in-turn poll must clearly support one side.
         if (
-            len(support) >= 3 and max(support) - min(support) >= 0.30
+            len(support) >= 3
+            and max(support) - min(support) >= 0.30
             and all(side * offset >= 0 for offset in offsets.values())
             and all(sample.mono_ts in support for sample in flagged)
             and (bool(flagged) or len(support) == len(offsets))

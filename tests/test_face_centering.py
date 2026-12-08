@@ -1,20 +1,18 @@
 """Hardware-free tests for face centering geometry and head-pose anchoring."""
 
 from __future__ import annotations
-
 import math
-import os
 import time
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
-from reachy_mini_conversation_app.camera_pipeline import CapturedFrame
-from reachy_mini_conversation_app.face_yolo import YOLO_INPUT_SIZE
-from reachy_mini_conversation_app.group_attention import GroupAttention
 from reachy_mini_conversation_app.moves import MovementManager
 from reachy_mini_conversation_app.people import PeopleGaze
+from reachy_mini_conversation_app.face_yolo import YOLO_INPUT_SIZE
+from reachy_mini_conversation_app.camera_pipeline import CapturedFrame
+from reachy_mini_conversation_app.group_attention import GroupAttention
 
 
 def _pose(yaw: float = 0.0) -> np.ndarray:
@@ -97,9 +95,7 @@ def test_yolo_letterbox_centers_map_to_full_frame_pixels(monkeypatch: pytest.Mon
         (640, 600, 0, -1),
     ],
 )
-def test_look_at_image_pixel_directions(
-    u: int, v: int, expect_yaw_sign: int, expect_pitch_sign: int
-) -> None:
+def test_look_at_image_pixel_directions(u: int, v: int, expect_yaw_sign: int, expect_pitch_sign: int) -> None:
     """MovementManager must pass full-resolution pixels into look_at_image unchanged."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)

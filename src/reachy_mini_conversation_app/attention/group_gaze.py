@@ -71,10 +71,13 @@ def select_group_gaze(
     if decision.interaction_state == "FACE_ACQUIRE":
         return GroupGazeSelection(True, None, decision.reason)
     if (
-        allow_audio_orientation and decision.interaction_state == "AUDIO_SEEK"
+        allow_audio_orientation
+        and decision.interaction_state == "AUDIO_SEEK"
         and decision.audio_orientation_yaw_rad is not None
     ):
-        return GroupGazeSelection(True, None, "audio_first_orientation", orientation_yaw_rad=decision.audio_orientation_yaw_rad)
+        return GroupGazeSelection(
+            True, None, "audio_first_orientation", orientation_yaw_rad=decision.audio_orientation_yaw_rad
+        )
     if require_speech_face and (decision.primary is None or decision.speech_aim_track_id != decision.primary):
         return GroupGazeSelection(True, None, "waiting_for_supported_speaker_face")
     if include_arrival_anchor and decision.arrival_anchor in aim_ids and decision.primary is None:
@@ -89,7 +92,8 @@ def select_group_gaze(
         and decision.glance_expires is not None
         and decision.glance_started <= now < decision.glance_expires
         and any(
-            person.track_id == decision.glance and (
+            person.track_id == decision.glance
+            and (
                 person.role in {Role.ATTENTIVE, Role.SIDE}
                 # Presenting to the group includes silent audience members (bystanders).
                 or (decision.reason == "presenting_to_group" and person.role == Role.BYSTANDER)

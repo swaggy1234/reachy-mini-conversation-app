@@ -74,7 +74,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
     parser.add_argument("--overlay", default="http://127.0.0.1:8765/overlay.json")
-    parser.add_argument("--condition", choices=(*CONDITIONS, "offscreen", "two_visitors", "all", "uncontrolled"), default="all")
+    parser.add_argument(
+        "--condition", choices=(*CONDITIONS, "offscreen", "two_visitors", "all", "uncontrolled"), default="all"
+    )
     parser.add_argument("--left-deg", type=float, default=0, help="Known left position in array degrees")
     parser.add_argument("--right-deg", type=float, default=180, help="Known right position in array degrees")
     parser.add_argument("--hz", type=float, default=8)

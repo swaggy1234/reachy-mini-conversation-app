@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, call
 import numpy as np
 
 from reachy_mini.reachy_mini import SLEEP_HEAD_POSE
-from reachy_mini_conversation_app.moves import MovementManager
 from reachy_mini_conversation_app import daemon_api, app_lifecycle
+from reachy_mini_conversation_app.moves import MovementManager
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
 

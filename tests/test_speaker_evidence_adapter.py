@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from reachy_mini_conversation_app.multiparty_attention import VisiblePerson
 from reachy_mini_conversation_app.speaker_evidence_adapter import (
-    AudioObservation,
     DoAFaceClaim,
-    SpeakerEvidenceAdapter,
+    AudioObservation,
     VisualObservation,
+    SpeakerEvidenceAdapter,
 )
 
 
@@ -19,9 +19,7 @@ def test_sole_visible_not_verified() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1),), timestamp_mono=10.0),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.57, timestamp_mono=10.0
-        ),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.57, timestamp_mono=10.0),
         doa_claim=DoAFaceClaim(track_id=1, confident=True, scene="visible_speaker"),
         conversation_speech_active=True,
         now=10.05,
@@ -34,15 +32,9 @@ def test_sole_visible_not_verified() -> None:
 def test_doa_never_verified() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
-        visual=VisualObservation(
-            people=(_person(1, 300), _person(2, 900)), timestamp_mono=10.0
-        ),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.2, timestamp_mono=10.0
-        ),
-        doa_claim=DoAFaceClaim(
-            track_id=2, confident=True, scene="visible_speaker", active_ids=(2,)
-        ),
+        visual=VisualObservation(people=(_person(1, 300), _person(2, 900)), timestamp_mono=10.0),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.2, timestamp_mono=10.0),
+        doa_claim=DoAFaceClaim(track_id=2, confident=True, scene="visible_speaker", active_ids=(2,)),
         conversation_speech_active=True,
         now=10.05,
     )
@@ -54,12 +46,8 @@ def test_doa_never_verified() -> None:
 def test_unknown_when_multi_face_no_claim() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
-        visual=VisualObservation(
-            people=(_person(1), _person(2)), timestamp_mono=10.0
-        ),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0
-        ),
+        visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0),
         doa_claim=DoAFaceClaim(track_id=None, confident=False, scene="unknown_speaker"),
         conversation_speech_active=True,
         now=10.05,
@@ -73,9 +61,7 @@ def test_offscreen_speech() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(), timestamp_mono=10.0),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=0.2, timestamp_mono=10.0
-        ),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=0.2, timestamp_mono=10.0),
         doa_claim=DoAFaceClaim(track_id=None, confident=False, scene="offscreen_speaker"),
         conversation_speech_active=True,
         now=10.05,
@@ -88,12 +74,8 @@ def test_offscreen_speech() -> None:
 def test_overlap_ambiguous() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
-        visual=VisualObservation(
-            people=(_person(1), _person(2)), timestamp_mono=10.0
-        ),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0
-        ),
+        visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0),
         doa_claim=DoAFaceClaim(
             track_id=1,
             confident=False,
@@ -111,12 +93,8 @@ def test_overlap_ambiguous() -> None:
 def test_asd_scores_not_verified_by_default() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
-        visual=VisualObservation(
-            people=(_person(1), _person(2)), timestamp_mono=10.0
-        ),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0
-        ),
+        visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0),
         doa_claim=DoAFaceClaim(track_id=None, confident=False, scene="unknown_speaker"),
         asd_scores={1: 0.91, 2: 0.2},
         conversation_speech_active=True,
@@ -131,12 +109,8 @@ def test_asd_scores_not_verified_by_default() -> None:
 def test_voice_is_verified() -> None:
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
-        visual=VisualObservation(
-            people=(_person(1), _person(2)), timestamp_mono=10.0
-        ),
-        audio=AudioObservation(
-            speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0
-        ),
+        visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
+        audio=AudioObservation(speech_detected=True, doa_angle_rad=1.5, timestamp_mono=10.0),
         voice_track_id=1,
         conversation_speech_active=True,
         now=10.05,

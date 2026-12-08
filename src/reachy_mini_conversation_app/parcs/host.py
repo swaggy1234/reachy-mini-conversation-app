@@ -1,9 +1,9 @@
 """Host state and the adapter from dialogue events to social attention inputs."""
 
 from __future__ import annotations
-import logging
 import os
 import time
+import logging
 from enum import StrEnum
 from threading import RLock
 from collections import deque
@@ -11,9 +11,10 @@ from dataclasses import dataclass
 
 from .knowledge import load_index
 
+
 logger = logging.getLogger(__name__)
-from .tour_intent import TOPICS, addresses_audience, invitation_reply, is_topic_reference, visitor_intent, words
-from .visitor_arrival import DISPATCH_TIMEOUT, MAX_FRAME_GAP, OFFER_TIMEOUT, VisitorArrival, VisitorOffer
+from .tour_intent import TOPICS, words, visitor_intent, invitation_reply, addresses_audience, is_topic_reference
+from .visitor_arrival import MAX_FRAME_GAP, OFFER_TIMEOUT, DISPATCH_TIMEOUT, VisitorOffer, VisitorArrival
 from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence
 
 
@@ -137,7 +138,11 @@ class InteractionOrchestrator:
             if not self._visit_had_faces:
                 return
             self._empty_since = captured_at if self._empty_since is None else self._empty_since
-            if captured_at - self._empty_since >= 4.0 and not self._user_speaking and host.playback not in {"queued", "submitted"}:
+            if (
+                captured_at - self._empty_since >= 4.0
+                and not self._user_speaking
+                and host.playback not in {"queued", "submitted"}
+            ):
                 self._end_offer(now, "all_visitors_left")
                 host.record("visit_departed", now, topic=host.topic)
                 host.state, host.playback = HostState.OFF, "idle"
@@ -173,7 +178,11 @@ class InteractionOrchestrator:
             if self.host.state == HostState.CLOSING or self.host.intent == "proactive_decline":
                 return VisitPhase.WRAP_UP
             if self._visitor_offer is not None:
-                return VisitPhase.AWAITING_RESPONSE if self._visitor_offer.waiting_until is not None else VisitPhase.GREETING
+                return (
+                    VisitPhase.AWAITING_RESPONSE
+                    if self._visitor_offer.waiting_until is not None
+                    else VisitPhase.GREETING
+                )
             if self.host.state in {HostState.QA, HostState.ANSWERING}:
                 return VisitPhase.OPEN_QA
             if self.host.state not in {HostState.OFF, HostState.STOPPED}:
@@ -204,17 +213,19 @@ class InteractionOrchestrator:
                 if offer.waiting_until is not None:
                     if now >= offer.waiting_until or not self._offer_visitor_recent(offer, now) or not audio_ready:
                         self._end_offer(now, "visitor_left_or_offer_expired")
-                elif (
-                    (host.playback == "queued" and now - offer.started >= DISPATCH_TIMEOUT)
-                    or (host.playback == "submitted" and not host.output_ended and now > host.playout_until + 4.0)
+                elif (host.playback == "queued" and now - offer.started >= DISPATCH_TIMEOUT) or (
+                    host.playback == "submitted" and not host.output_ended and now > host.playout_until + 4.0
                 ):
                     self._end_offer(now, "greeting_audio_timeout")
                 return None
             waiting = host.state == HostState.WELCOME and not host.planned_options and host.question is None
             if (
-                not (host.state == HostState.OFF or waiting) or host.playback != "idle"
-                or self._user_speaking or now - self._last_final_question < 2.0
-                or not audio_ready or not conversation_idle
+                not (host.state == HostState.OFF or waiting)
+                or host.playback != "idle"
+                or self._user_speaking
+                or now - self._last_final_question < 2.0
+                or not audio_ready
+                or not conversation_idle
             ):
                 return None
             tracks = self._arrivals.eligible(now)
@@ -310,7 +321,13 @@ class InteractionOrchestrator:
             if host.state in {HostState.OFF, HostState.STOPPED}:
                 return
             self._boundary_until = now
-            if host.state in {HostState.WELCOME, HostState.INTRO, HostState.RESUMING, HostState.EXPLORING, HostState.FOLLOW_UP}:
+            if host.state in {
+                HostState.WELCOME,
+                HostState.INTRO,
+                HostState.RESUMING,
+                HostState.EXPLORING,
+                HostState.FOLLOW_UP,
+            }:
                 host.resume_state = host.state
             if host.playback in {"queued", "submitted"}:
                 host.playout_until, host.output_ended = 0.0, False
@@ -334,9 +351,12 @@ class InteractionOrchestrator:
             host = self.host
             reference = words(text)
             offer = self._visitor_offer
-            if offer is not None and offer.waiting_until is None and host.intent in {
-                "proactive_greeting", "proactive_clarify"
-            } and invitation_reply(text) != "question":
+            if (
+                offer is not None
+                and offer.waiting_until is None
+                and host.intent in {"proactive_greeting", "proactive_clarify"}
+                and invitation_reply(text) != "question"
+            ):
                 return None
             if offer is not None and offer.waiting_until is not None:
                 if now >= offer.waiting_until or not self._offer_visitor_recent(offer, now):
@@ -399,7 +419,9 @@ class InteractionOrchestrator:
             if intent in {"end", "decline"}:
                 host.state = HostState.CLOSING
                 host.planned_options = ()
-            elif intent == "overview" and ("overview" in host.progress or host.state not in {HostState.WELCOME, HostState.INTRO}):
+            elif intent == "overview" and (
+                "overview" in host.progress or host.state not in {HostState.WELCOME, HostState.INTRO}
+            ):
                 host.intent = "overview_follow_up"
                 host.state = HostState.FOLLOW_UP
             elif intent in {"greeting", "overview"}:
@@ -416,10 +438,15 @@ class InteractionOrchestrator:
             else:
                 host.state = HostState.ANSWERING
             if intent not in {"end", "decline"}:
-                host.planned_options = tuple(
-                    key for key in TOPICS
-                    if key not in host.offered and key not in host.progress and key != host.topic
-                )[:2] if host.state != HostState.ANSWERING and intent != "acknowledge" else ()
+                host.planned_options = (
+                    tuple(
+                        key
+                        for key in TOPICS
+                        if key not in host.offered and key not in host.progress and key != host.topic
+                    )[:2]
+                    if host.state != HostState.ANSWERING and intent != "acknowledge"
+                    else ()
+                )
             host.record(
                 "visitor_turn",
                 now,
@@ -454,16 +481,24 @@ class InteractionOrchestrator:
                 host.cohost_request = addresses_audience(pending[0])
                 if host.cohost_request:
                     logger.info("PARCS host co-host request: addressing the group (%r)", pending[0])
-                host.addressee = speaker[0] if speaker and 0 <= now - speaker[1] <= 3 and not host.cohost_request else None
+                host.addressee = (
+                    speaker[0] if speaker and 0 <= now - speaker[1] <= 3 and not host.cohost_request else None
+                )
                 host.audience = "person" if host.addressee is not None else "group"
                 host.planned_options = tuple(key for key in TOPICS if key != host.topic)[:2]
                 host.record("visitor_activated", now, intent="grounded_semantic_activation", topic=host.topic)
             else:
                 # Searching "the second one" could accidentally retrieve a
                 # paper about a second robot. Resolve the reference first.
-                grounding_query = TOPICS[host.topic][1] if host.topic in TOPICS and is_topic_reference(query) else query
+                grounding_query = (
+                    TOPICS[host.topic][1] if host.topic in TOPICS and is_topic_reference(query) else query
+                )
                 hits = load_index().search(grounding_query, host.topic)
-                if not hits and host.topic == "overview" and host.intent in {"overview", "greeting", "overview_follow_up", "deepen", "resume"}:
+                if (
+                    not hits
+                    and host.topic == "overview"
+                    and host.intent in {"overview", "greeting", "overview_follow_up", "deepen", "resume"}
+                ):
                     hits = load_index().search("overview mission", "overview")
             host.sources = tuple(hit.url for hit in hits)
             if hits and hits[0].topic != host.topic:
@@ -475,8 +510,11 @@ class InteractionOrchestrator:
             return {
                 "status": "grounded" if hits else "insufficient_evidence",
                 "sources": passages,
-                "tour": {"topic": host.topic, "intent": host.intent,
-                         "offer": [TOPICS[key][0] for key in host.planned_options]},
+                "tour": {
+                    "topic": host.topic,
+                    "intent": host.intent,
+                    "offer": [TOPICS[key][0] for key in host.planned_options],
+                },
             }
 
     def generated(self, text: str, now: float) -> None:
@@ -577,7 +615,13 @@ class InteractionOrchestrator:
                     host.interrupted_topic = None
                 if self._visit_had_faces and host.state in {HostState.ANSWERING, HostState.EXPLORING}:
                     self._boundary_until = now + 0.5
-                if host.state in {HostState.WELCOME, HostState.INTRO, HostState.RESUMING, HostState.EXPLORING, HostState.FOLLOW_UP}:
+                if host.state in {
+                    HostState.WELCOME,
+                    HostState.INTRO,
+                    HostState.RESUMING,
+                    HostState.EXPLORING,
+                    HostState.FOLLOW_UP,
+                }:
                     host.options = host.planned_options
                     host.offered.update(host.options)
                     if host.state in {HostState.WELCOME, HostState.INTRO, HostState.RESUMING}:
@@ -589,8 +633,13 @@ class InteractionOrchestrator:
             host.record("playback_boundary", now, signal="simulated_end" if simulated else "estimated_player_drain")
 
     def attention(
-        self, speaker: SpeakerEvidence, *, now: float, speech_active: bool, directional_track_id: int | None = None,
-        observation_at: float | None = None
+        self,
+        speaker: SpeakerEvidence,
+        *,
+        now: float,
+        speech_active: bool,
+        directional_track_id: int | None = None,
+        observation_at: float | None = None,
     ) -> AttentionContext | None:
         """Read the existing speaker adapter and publish conversation context only."""
         with self._lock:
@@ -599,11 +648,16 @@ class InteractionOrchestrator:
             fresh = 0 <= now - stamp <= MAX_FRAME_GAP
 
             if self._user_speaking:
-                self._directional_speaker = (directional_track_id, stamp) if directional_track_id is not None and fresh else None
+                self._directional_speaker = (
+                    (directional_track_id, stamp) if directional_track_id is not None and fresh else None
+                )
             if speech_active and self._user_speaking:
                 self._speaker = (
                     (speaker.track_id, stamp)
-                    if fresh and speaker.track_id is not None and speaker.fresh and speaker.source in {"voice", "verified"}
+                    if fresh
+                    and speaker.track_id is not None
+                    and speaker.fresh
+                    and speaker.source in {"voice", "verified"}
                     else None
                 )
             if host.state == HostState.OFF:
@@ -641,9 +695,9 @@ class InteractionOrchestrator:
                 "playback": self.host.playback,
                 "visit_phase": self.visit_phase(time.monotonic()),
                 "visitor_count": len(self._arrivals.stable_tracks(time.monotonic())),
-                "greeting": None if self._visitor_offer is None else (
-                    "awaiting_reply" if self._visitor_offer.waiting_until is not None else "pending"
-                ),
+                "greeting": None
+                if self._visitor_offer is None
+                else ("awaiting_reply" if self._visitor_offer.waiting_until is not None else "pending"),
                 "last_interruption_mono": next(
                     (event["t"] for event in reversed(self.host.history) if event["event"] == "interruption"),
                     None,
@@ -711,26 +765,38 @@ def _host_state_instructions(interaction: InteractionOrchestrator) -> str:
         "proactive_decline": "Briefly and warmly acknowledge the visitor's decline. Ask no follow-up question.",
     }.get(state["intent"])
     if greeting_instruction:
-        return "\n" + greeting_instruction + " Use one short utterance, then wait. Do not start the tour or call motion tools."
+        return (
+            "\n"
+            + greeting_instruction
+            + " Use one short utterance, then wait. Do not start the tour or call motion tools."
+        )
     options = [TOPICS[key][0] for key in state["planned_options"]]
     return (
         f"\nYou are hosting PARCS Lab. State: {state['state']}. Depth: {state['depth']}. "
         f"Visitor intent: {state['intent']}. Current topic: {state['topic']}. Previous topic: {state['previous_topic']}. "
         f"Completed topics: {state['progress']}. Offered choices for reference: {state['options']}. "
-        + ("A co-host asked you to address the visitors: speak to the whole group (them, not the person who asked), "
-           "warmly and briefly, as a guide presenting to an audience. " if state.get("cohost_request") else "")
+        + (
+            "A co-host asked you to address the visitors: speak to the whole group (them, not the person who asked), "
+            "warmly and briefly, as a guide presenting to an audience. "
+            if state.get("cohost_request")
+            else ""
+        )
         + "Use parcs_lookup before factual claims. For an ordinal, yes, or tell me more, use the resolved current "
         "topic rather than searching for the literal short reply. Answer a specific question first. "
         "Speak in short, approachable segments, with one concrete example when supported. "
         + (
             "The previous answer was cut off by a media interruption. Give a brief continuation with the next key point. "
             "Avoid restarting the introduction or repeating the entire answer. "
-            if state["media_resume_pending"] and state["intent"] == "resume" else ""
+            if state["media_resume_pending"] and state["intent"] == "resume"
+            else ""
         )
         + "If you are in closing, say a short goodbye and ask no question. If greeting, welcome the visitor "
         "and offer to explore the lab without launching into a lecture. Do not repeat a completed introduction. "
-        + (f"End this segment with one natural question offering exactly these choices in this order: {options}. " if options else
-           "Do not repeat old choices or force a menu. Let the visitor lead once the answer is complete. ")
+        + (
+            f"End this segment with one natural question offering exactly these choices in this order: {options}. "
+            if options
+            else "Do not repeat old choices or force a menu. Let the visitor lead once the answer is complete. "
+        )
         + "Acknowledge a return to a previous topic briefly. Do not identify an ambiguous speaker. "
         "Avoid starting your own utterances with Hey or Hey Reachy. If sources are absent, say you do not know. "
         "Do not invent lab claims or call motion tools during the visit."

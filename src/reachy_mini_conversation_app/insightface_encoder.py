@@ -8,15 +8,15 @@ Embeddings are a different space from DeepFace ArcFace — store under model tag
 """
 
 from __future__ import annotations
-
-import logging
 import sys
+import logging
 import threading
 from typing import Any
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+
 
 logger = logging.getLogger(__name__)
 

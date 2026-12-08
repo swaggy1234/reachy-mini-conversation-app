@@ -17,12 +17,12 @@ the head rotation matrix as in ``SoundDirectionReader``.
 """
 
 from __future__ import annotations
-
 import math
 from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+
 
 # SDK / daemon documented endpoints of the semicircle.
 DOA_LEFT_RAD = 0.0

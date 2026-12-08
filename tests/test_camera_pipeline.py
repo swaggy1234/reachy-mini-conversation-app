@@ -1,21 +1,20 @@
 """Hardware-free tests for latest-frame camera / YOLO handoff."""
 
 from __future__ import annotations
-
-import threading
 import time
+import threading
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from reachy_mini_conversation_app.people import PeopleGaze
 from reachy_mini_conversation_app.camera_pipeline import (
     CapturedFrame,
     DetectionResult,
-    DetectionSequencer,
     LatestFrameSlot,
+    DetectionSequencer,
 )
-from reachy_mini_conversation_app.people import PeopleGaze
 
 
 def _frame(frame_id: int, value: int = 0) -> CapturedFrame:
@@ -133,8 +132,8 @@ def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
     import json
 
-    from reachy_mini_conversation_app.camera_pipeline import PersonTrack
     from reachy_mini_conversation_app.face_preview import FacePreview
+    from reachy_mini_conversation_app.camera_pipeline import PersonTrack
 
     preview = FacePreview()
     image = np.full((720, 1280, 3), 40, dtype=np.uint8)
@@ -241,9 +240,7 @@ def test_clean_worker_shutdown_joins_threads(monkeypatch: pytest.MonkeyPatch) ->
     robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = None
     monkeypatch.setattr("reachy_mini_conversation_app.people.warm_face_models", lambda: None)
-    monkeypatch.setattr(
-        "reachy_mini_conversation_app.face_yolo.warm_yolo_face_model", lambda model_path=None: None
-    )
+    monkeypatch.setattr("reachy_mini_conversation_app.face_yolo.warm_yolo_face_model", lambda model_path=None: None)
     tracker = PeopleGaze(robot, MagicMock())
     monkeypatch.setattr(tracker._preview, "start", lambda: None)
     tracker.start()
@@ -260,9 +257,7 @@ def test_start_does_not_create_duplicate_camera_readers(monkeypatch: pytest.Monk
     robot.media.camera.calibration_only = False
     robot.media.get_frame.return_value = None
     monkeypatch.setattr("reachy_mini_conversation_app.people.warm_face_models", lambda: None)
-    monkeypatch.setattr(
-        "reachy_mini_conversation_app.face_yolo.warm_yolo_face_model", lambda model_path=None: None
-    )
+    monkeypatch.setattr("reachy_mini_conversation_app.face_yolo.warm_yolo_face_model", lambda model_path=None: None)
     tracker = PeopleGaze(robot, MagicMock())
     monkeypatch.setattr(tracker._preview, "start", lambda: None)
     tracker.start()
@@ -586,14 +581,18 @@ def test_webrtc_stats_keep_unsupported_counters_unavailable():
         def get_value(self, key):
             return self[key]
 
-    output = read_stats(Structure({
-        "video": Structure({"type": "inbound-rtp", "codec-id": "codec", "packets-received": 432}),
-        "codec": Structure({"mime-type": "video/H264"}),
-        "audio": Structure({"type": "outbound-rtp", "kind": "audio", "packets-sent": 52}),
-        "remote": Structure({"type": "remote-inbound-rtp", "local-id": "audio", "packets-lost": 1}),
-        "transport": Structure({"type": "transport", "selected-candidate-pair-id": "pair"}),
-        "pair": Structure({"type": "candidate-pair", "current-round-trip-time": 0.04}),
-    }))
+    output = read_stats(
+        Structure(
+            {
+                "video": Structure({"type": "inbound-rtp", "codec-id": "codec", "packets-received": 432}),
+                "codec": Structure({"mime-type": "video/H264"}),
+                "audio": Structure({"type": "outbound-rtp", "kind": "audio", "packets-sent": 52}),
+                "remote": Structure({"type": "remote-inbound-rtp", "local-id": "audio", "packets-lost": 1}),
+                "transport": Structure({"type": "transport", "selected-candidate-pair-id": "pair"}),
+                "pair": Structure({"type": "candidate-pair", "current-round-trip-time": 0.04}),
+            }
+        )
+    )
     assert output["video_inbound"]["video"]["packets-received"] == 432
     assert output["video_inbound"]["video"]["frames-decoded"] is None
     assert output["audio_outbound"]["audio"]["packets-sent"] == 52

@@ -16,31 +16,29 @@ Safety:
 """
 
 from __future__ import annotations
-
-import math
 import random
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
 from typing import Any, Literal
+from dataclasses import field, replace, dataclass
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
-from reachy_mini_conversation_app.attention.doa_history import DoASample
-from reachy_mini_conversation_app.attention.speech_direction import DirectionProposal, SpeechDirectionAdapter
-
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
-from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
-from reachy_mini_conversation_app.attention.speaker_evidence_adapter import SpeakerEvidenceAdapter
 from reachy_mini_conversation_app.multiparty_attention import (
-    ConversationState,
-    MultipartyAttentionPolicy,
-    MultipartyDecision,
-    SpeakerEvidence,
     VisiblePerson,
+    SpeakerEvidence,
+    ConversationState,
+    MultipartyDecision,
+    MultipartyAttentionPolicy,
     speaker_is_verified,
 )
+from reachy_mini_conversation_app.attention.doa_history import DoASample
+from reachy_mini_conversation_app.attention.social_attention import SocialConfig, SocialAttentionPolicy
+from reachy_mini_conversation_app.attention.speech_direction import DirectionProposal, SpeechDirectionAdapter
+from reachy_mini_conversation_app.attention.speaker_evidence_adapter import SpeakerEvidenceAdapter
+
 
 EvidenceMode = Literal["none", "doa_uncertain", "voice", "sole_visible"]
 
@@ -381,7 +379,9 @@ def scenario_catalog() -> dict[str, list[SimEvent]]:
             SimEvent(5.0, "end", {}),
         ],
         "tracking_loss_delay": [
-            SimEvent(0.0, "noise", {"seed": 19, "coord_noise_px": 8.0, "dropout_prob": 0.15, "observation_delay_s": 0.25}),
+            SimEvent(
+                0.0, "noise", {"seed": 19, "coord_noise_px": 8.0, "dropout_prob": 0.15, "observation_delay_s": 0.25}
+            ),
             SimEvent(0.0, "spawn", {"n": 2}),
             SimEvent(0.0, "state", {"state": "LISTENING"}),
             SimEvent(0.5, "speak", {"ids": [1], "mode": "voice"}),
@@ -588,9 +588,7 @@ class CrowdSimulator:
             new_id = int(p["new_id"])
             if old_id in self.people and new_id not in self.people:
                 old = self.people.pop(old_id)
-                self.people[new_id] = replace(
-                    old, track_id=new_id, true_id=old.true_id or old_id
-                )
+                self.people[new_id] = replace(old, track_id=new_id, true_id=old.true_id or old_id)
                 if old_id in self.gt_speakers:
                     self.gt_speakers.discard(old_id)
                     self.gt_speakers.add(new_id)
@@ -700,8 +698,13 @@ class CrowdSimulator:
         """Feed timestamped observations into the same direction adapter as live gaze."""
         self.direction_adapter.observe_pose(self.t, pose)
         proposal = self.direction_adapter.propose(
-            samples, bearings, now=self.t, vad=vad, speech_started=speech_started,
-            assistant_speaking=assistant_speaking, overlapping=overlapping,
+            samples,
+            bearings,
+            now=self.t,
+            vad=vad,
+            speech_started=speech_started,
+            assistant_speaking=assistant_speaking,
+            overlapping=overlapping,
         )
         self.directional_target = proposal.track_id
         return proposal
@@ -715,14 +718,19 @@ class CrowdSimulator:
         evidence, detected, verified = self._evidence(visible_people)
         host_context = (
             self.interaction.attention(
-                evidence, now=self.t, speech_active=bool(self.gt_speakers) or self.directional_target is not None,
+                evidence,
+                now=self.t,
+                speech_active=bool(self.gt_speakers) or self.directional_target is not None,
                 directional_track_id=(
-                    self.directional_target if self.adapter.social.last is not None and
-                    self.adapter.social.last.primary == self.directional_target and
-                    self.adapter.social.last.reason == "provisional_direction" else None
+                    self.directional_target
+                    if self.adapter.social.last is not None
+                    and self.adapter.social.last.primary == self.directional_target
+                    and self.adapter.social.last.reason == "provisional_direction"
+                    else None
                 ),
             )
-            if self.interaction is not None else None
+            if self.interaction is not None
+            else None
         )
         previous = self.adapter._last_gaze
         dwell_before = self.adapter.dwell_s(self.t)
@@ -743,9 +751,7 @@ class CrowdSimulator:
         )
         dwell_now = dwell_before if switched else self.adapter.dwell_s(self.t)
         if switched and decision.gaze_track_id in self._gt_speak_started:
-            self._switch_latencies.append(
-                max(0.0, self.t - self._gt_speak_started[decision.gaze_track_id])
-            )
+            self._switch_latencies.append(max(0.0, self.t - self._gt_speak_started[decision.gaze_track_id]))
         silence = len(self.gt_speakers) == 0
         incorrect = bool(
             switched
@@ -761,7 +767,13 @@ class CrowdSimulator:
                 or len(self.gt_speakers) > 1
                 or (self.gt_speakers and next(iter(self.gt_speakers)) not in {p.track_id for p in visible_people})
             )
-            and (decision.hold or decision.switch_suppressed or "hold" in decision.reason or "ambiguous" in decision.reason or "addressee" in decision.reason)
+            and (
+                decision.hold
+                or decision.switch_suppressed
+                or "hold" in decision.reason
+                or "ambiguous" in decision.reason
+                or "addressee" in decision.reason
+            )
         )
         # Display positions: true state (noise applied only to policy inputs).
         people_rows = []
@@ -789,8 +801,11 @@ class CrowdSimulator:
             people=visible_people,
             speaker=evidence,
             conversation_state=(
-                self.conversation_state if host_context is None
-                else "SPEAKING" if host_context.responding else "LISTENING"
+                self.conversation_state
+                if host_context is None
+                else "SPEAKING"
+                if host_context.responding
+                else "LISTENING"
             ),
             addressee_id=self.addressee_id if host_context is None else host_context.addressee_id,
             responding=self.responding if host_context is None else host_context.responding,
@@ -804,7 +819,11 @@ class CrowdSimulator:
         )
         ids = {person.track_id for person in visible_people}
         group = select_group_gaze(
-            social, ids, ids, now=self.t, enabled=True,
+            social,
+            ids,
+            ids,
+            now=self.t,
+            enabled=True,
             allow_glance=host_context is None or host_context.allow_glance,
             audible_boundary_confirmed=True,
         )
@@ -994,9 +1013,7 @@ def compute_metrics(
         if f.switch
         and f.silence
         and not (
-            f.addressee_id is not None
-            and f.proposed_gaze_id == f.addressee_id
-            and "addressee" in (f.reason or "")
+            f.addressee_id is not None and f.proposed_gaze_id == f.addressee_id and "addressee" in (f.reason or "")
         )
     ]
     scored = [
@@ -1014,8 +1031,7 @@ def compute_metrics(
     unknown_frames = [
         f
         for f in frames
-        if (f.silence or len(f.gt_speakers) != 1 or f.verified_speaker_id is None)
-        and not f.believed_verified
+        if (f.silence or len(f.gt_speakers) != 1 or f.verified_speaker_id is None) and not f.believed_verified
     ]
     unknown_holds = [f for f in unknown_frames if f.unknown_speaker_hold or not f.switch]
     dwells = [f.dwell_s for f in switches]
@@ -1028,15 +1044,11 @@ def compute_metrics(
         "correct_speaker_gaze_proportion": (
             None if not verified_frames else round(len(verified_correct) / len(verified_frames), 3)
         ),
-        "speaker_selection_accuracy": (
-            None if not scored else round(len(correct) / len(scored), 3)
-        ),
+        "speaker_selection_accuracy": (None if not scored else round(len(correct) / len(scored), 3)),
         "scored_verified_frames": len(scored),
         "switch_latency_avg_s": None if not lats else round(sum(lats) / len(lats), 3),
         "unnecessary_silence_switches": len(silence_switches),
-        "unknown_hold_rate": (
-            None if not unknown_frames else round(len(unknown_holds) / len(unknown_frames), 3)
-        ),
+        "unknown_hold_rate": (None if not unknown_frames else round(len(unknown_holds) / len(unknown_frames), 3)),
         "suppressed_switches": sum(1 for f in frames if f.switch_suppressed),
         "doa_uncertain_frames": sum(1 for f in frames if f.believed_source == "doa_uncertain"),
         "verified_belief_frames": sum(1 for f in frames if f.believed_verified),
@@ -1059,30 +1071,21 @@ def run_scenario(name: str, dt: float = 0.1, seed: int = 7) -> dict[str, Any]:
 
 
 def run_all_scenarios(dt: float = 0.1, seed: int = 7) -> dict[str, Any]:
-    results = {
-        name: run_scenario(name, dt=dt, seed=seed) for name in sorted(scenario_catalog())
-    }
+    results = {name: run_scenario(name, dt=dt, seed=seed) for name in sorted(scenario_catalog())}
     totals: dict[str, Any] = {
         "seed": seed,
         "scenarios": len(results),
         "gaze_switches": sum(r["metrics"]["gaze_switches"] for r in results.values()),
-        "incorrect_attention_switches": sum(
-            r["metrics"]["incorrect_attention_switches"] for r in results.values()
-        ),
-        "unnecessary_silence_switches": sum(
-            r["metrics"]["unnecessary_silence_switches"] for r in results.values()
-        ),
+        "incorrect_attention_switches": sum(r["metrics"]["incorrect_attention_switches"] for r in results.values()),
+        "unnecessary_silence_switches": sum(r["metrics"]["unnecessary_silence_switches"] for r in results.values()),
         "speaker_selection_accuracy_mean": None,
         "correct_speaker_gaze_proportion_mean": None,
         "switch_latency_avg_s_mean": None,
         "unknown_hold_rate_mean": None,
     }
+
     def _mean(key: str) -> float | None:
-        vals = [
-            r["metrics"][key]
-            for r in results.values()
-            if r["metrics"].get(key) is not None
-        ]
+        vals = [r["metrics"][key] for r in results.values() if r["metrics"].get(key) is not None]
         return None if not vals else round(sum(vals) / len(vals), 3)
 
     totals["speaker_selection_accuracy_mean"] = _mean("speaker_selection_accuracy")

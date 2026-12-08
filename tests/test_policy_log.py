@@ -52,24 +52,54 @@ def test_bad_gaze_records_the_desired_alternative(tmp_path, monkeypatch) -> None
 def test_policy_context_separates_observations_from_teacher_labels() -> None:
     from types import SimpleNamespace
 
+    from reachy_mini_conversation_app.people import PeopleGaze
     from reachy_mini_conversation_app.attention import policy_mode
     from reachy_mini_conversation_app.attention.presenter import PresenterSweep
-    from reachy_mini_conversation_app.people import PeopleGaze
 
-    host = SimpleNamespace(snapshot=lambda: {"state": "answering", "cohost_request": True, "audience": "group",
-                                             "addressee": None, "intent": "tour", "playback": None})
+    host = SimpleNamespace(
+        snapshot=lambda: {
+            "state": "answering",
+            "cohost_request": True,
+            "audience": "group",
+            "addressee": None,
+            "intent": "tour",
+            "playback": None,
+        }
+    )
     fake = SimpleNamespace(
-        parcs_host=host, _presenter=PresenterSweep(), _policy_prev={}, _policy_mode=policy_mode.resolve("hybrid"),
-        _responding=False, _voice_attention=SimpleNamespace(state=SimpleNamespace(speech_start_mono=9.0, speech_end_mono=None)),
+        parcs_host=host,
+        _presenter=PresenterSweep(),
+        _policy_prev={},
+        _policy_mode=policy_mode.resolve("hybrid"),
+        _responding=False,
+        _voice_attention=SimpleNamespace(state=SimpleNamespace(speech_start_mono=9.0, speech_end_mono=None)),
         _group_framing=SimpleNamespace(people=lambda now: 3),
     )
     decision = SimpleNamespace(speech_aim_track_id=4, primary=4, interaction_state="listening")
     ctx = SimpleNamespace(group_addressed=True, addressee_id=None, allow_glance=True, topic_boundary=False)
     pose = [[math.cos(0.3), -math.sin(0.3), 0, 0], [math.sin(0.3), math.cos(0.3), 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
-    first = PeopleGaze._policy_context(fake, 10.0, [{"id": 4}], pose, ctx, decision,
-                                       {"reason": "presenting_to_audience", "target": -1}, "social", True)
-    second = PeopleGaze._policy_context(fake, 11.5, [{"id": 4}], pose, ctx, decision,
-                                        {"reason": "presenting_to_audience", "target": -1}, "social", True)
+    first = PeopleGaze._policy_context(
+        fake,
+        10.0,
+        [{"id": 4}],
+        pose,
+        ctx,
+        decision,
+        {"reason": "presenting_to_audience", "target": -1},
+        "social",
+        True,
+    )
+    second = PeopleGaze._policy_context(
+        fake,
+        11.5,
+        [{"id": 4}],
+        pose,
+        ctx,
+        decision,
+        {"reason": "presenting_to_audience", "target": -1},
+        "social",
+        True,
+    )
     obs, teacher = second["obs"], second["teacher"]
     assert first["obs"]["prev_behaviour"] is None and obs["prev_behaviour"] == "presenting_to_audience"
     assert obs["interaction_mode"] == "co-hosting" and obs["floor"] == "human" and obs["turn_s"] == 2.5

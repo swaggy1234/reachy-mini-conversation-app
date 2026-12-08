@@ -6,15 +6,15 @@ Spoken names are not bound to faces unless speaker attribution is reliable.
 """
 
 from __future__ import annotations
-
+import time
 import logging
 import threading
-import time
+from enum import Enum
 from collections import deque
 from dataclasses import dataclass
-from enum import Enum
 
 from reachy_mini_conversation_app.identity.types import ConfirmationRequest
+
 
 logger = logging.getLogger(__name__)
 
@@ -99,9 +99,7 @@ class ConfirmationQueue:
             now = time.monotonic()
             if self._active is not None and self._active_since is not None:
                 if now - self._active_since > self._prompt_ttl_s:
-                    logger.info(
-                        "Confirmation timed out track=%s", self._active.track_id
-                    )
+                    logger.info("Confirmation timed out track=%s", self._active.track_id)
                     self._active = None
                     self._active_since = None
             if self._active is None and self._pending:

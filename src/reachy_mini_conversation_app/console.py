@@ -939,9 +939,7 @@ class LocalStream:
         )
 
         input_sample_rate = self._robot.media.get_input_audio_samplerate()
-        use_browser_bridge = (
-            input_sample_rate is None or input_sample_rate <= 0
-        ) and browser_robot_audio_enabled()
+        use_browser_bridge = (input_sample_rate is None or input_sample_rate <= 0) and browser_robot_audio_enabled()
 
         if input_sample_rate is None or input_sample_rate <= 0:
             if not use_browser_bridge:
@@ -953,9 +951,7 @@ class LocalStream:
                 while not self._stop_event.is_set():
                     await asyncio.sleep(0.5)
                 return
-            logger.info(
-                "no_media SDK mic — draining Face Insight browser robot Opus bridge → HF STT"
-            )
+            logger.info("no_media SDK mic — draining Face Insight browser robot Opus bridge → HF STT")
             from reachy_mini_conversation_app.audio.browser_robot_audio import (
                 pcm_int16_energy,
                 browser_pcm_to_receive_frame,
@@ -1022,7 +1018,10 @@ class LocalStream:
         if since is None:
             self._mic_silent_since = now
             return
-        if now - since >= self._MIC_SILENCE_WARN_S and now - getattr(self, "_mic_silence_warn_at", float("-inf")) >= 60.0:
+        if (
+            now - since >= self._MIC_SILENCE_WARN_S
+            and now - getattr(self, "_mic_silence_warn_at", float("-inf")) >= 60.0
+        ):
             # A quiet room is also near-silent. Only a robot array that flags speech while the stream stays
             # silent proves the audio link is dead.
             try:
@@ -1038,7 +1037,9 @@ class LocalStream:
                 "Robot microphone audio has been digitally silent for %.0f s (rms %.5f) while the robot's array "
                 "detected speech %d times: speech recognition cannot hear wake calls. Restart the app to reconnect "
                 "audio if it does not return.",
-                now - since, rms, heard,
+                now - since,
+                rms,
+                heard,
             )
 
     async def play_loop(self) -> None:
@@ -1108,9 +1109,13 @@ class LocalStream:
                     if people is not None and sample_rate > 0:
                         people.note_direction_audio_submitted(len(audio_frame) / sample_rate)
                     if isinstance(host, InteractionOrchestrator):
-                        host.audio_submitted(time.monotonic(), duration_s=len(audio_frame) / sample_rate if sample_rate > 0 else 0.0)
+                        host.audio_submitted(
+                            time.monotonic(), duration_s=len(audio_frame) / sample_rate if sample_rate > 0 else 0.0
+                        )
                     self._emit_level("assistant", audio_frame)
-                elif isinstance(host, InteractionOrchestrator) and host.media_interrupted(time.monotonic(), receiving_audio=True):
+                elif isinstance(host, InteractionOrchestrator) and host.media_interrupted(
+                    time.monotonic(), receiving_audio=True
+                ):
                     handler.interrupt_parcs_playback()
                     self._drain_output_queue()
                     await handler.stop_parcs_response()

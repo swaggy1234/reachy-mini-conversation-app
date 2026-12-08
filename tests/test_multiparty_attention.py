@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from reachy_mini_conversation_app.multiparty_attention import (
-    MultipartyAttentionPolicy,
     VisiblePerson,
+    MultipartyAttentionPolicy,
     build_speaker_evidence,
     multiparty_attention_enabled,
 )

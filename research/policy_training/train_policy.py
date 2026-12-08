@@ -16,16 +16,16 @@ Usage (from the repo root):
 """
 
 from __future__ import annotations
-
-import argparse
+import os
 import glob
 import json
 import math
-import os
-from collections import Counter
+import argparse
 from pathlib import Path
+from collections import Counter
 
 import numpy as np
+
 
 # The rule policy's reasons, grouped into the behaviours shown on the slides.
 GROUPS = {
@@ -51,17 +51,48 @@ TEST_EVERY = 5  # Every 5th 30-s block is held out (20% of the time, spread acro
 MIN_TEST_ROWS = 30  # Behaviours with fewer held-out frames are reported but flagged as too few to judge.
 
 OPERATOR_MODES = ["off", "face", "voice", "social", "shadow"]
-STATES = ["IDLE_LISTENING", "SPEAKER_ATTENTION", "CONVERSATIONAL_RESPONSE", "GROUP_ATTENTION", "FACE_ACQUIRE", "AUDIO_SEEK"]
+STATES = [
+    "IDLE_LISTENING",
+    "SPEAKER_ATTENTION",
+    "CONVERSATIONAL_RESPONSE",
+    "GROUP_ATTENTION",
+    "FACE_ACQUIRE",
+    "AUDIO_SEEK",
+]
 FEATURES = (
-    ["n_visible", "n_fresh", "n_known", "n_remembered", "big_area", "big_cx", "big_cy", "spread_cx",
-     "speaker_present", "speaker_in_view", "primary_present", "speech_heard", "speech_offset",
-     "responding", "head_yaw", "body_yaw", "group_enabled", "acquiring_face", "offscreen", "survey"]
-    + [f"mode_{m}" for m in OPERATOR_MODES] + [f"state_{s}" for s in STATES]
+    [
+        "n_visible",
+        "n_fresh",
+        "n_known",
+        "n_remembered",
+        "big_area",
+        "big_cx",
+        "big_cy",
+        "spread_cx",
+        "speaker_present",
+        "speaker_in_view",
+        "primary_present",
+        "speech_heard",
+        "speech_offset",
+        "responding",
+        "head_yaw",
+        "body_yaw",
+        "group_enabled",
+        "acquiring_face",
+        "offscreen",
+        "survey",
+    ]
+    + [f"mode_{m}" for m in OPERATOR_MODES]
+    + [f"state_{s}" for s in STATES]
 )
 
 
 def _num(value: object, default: float = 0.0) -> float:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else default
+    return (
+        float(value)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        else default
+    )
 
 
 def features(row: dict) -> list[float]:
@@ -74,14 +105,28 @@ def features(row: dict) -> list[float]:
     offset = abs(math.remainder(_num(speech) - head, math.tau)) if isinstance(speech, (int, float)) else 0.0
     xs = [_num(f.get("cx")) for f in faces]
     return (
-        [len(faces), len(fresh), sum(bool(f.get("known")) for f in faces), _num(row.get("n_remembered")),
-         _num(big.get("area")) if big else 0.0, _num(big.get("cx"), 0.5) if big else 0.5,
-         _num(big.get("cy"), 0.5) if big else 0.5, (max(xs) - min(xs)) if len(xs) > 1 else 0.0,
-         float(row.get("speaker_track") is not None), float(row.get("speaker_track") in ids),
-         float(row.get("primary_track") is not None), float(isinstance(speech, (int, float))), offset,
-         float(bool(row.get("responding"))), head, _num(row.get("body_yaw")),
-         float(bool(row.get("group_enabled"))), float(bool(row.get("acquiring_face"))),
-         float(bool(row.get("offscreen"))), float(bool(row.get("survey")))]
+        [
+            len(faces),
+            len(fresh),
+            sum(bool(f.get("known")) for f in faces),
+            _num(row.get("n_remembered")),
+            _num(big.get("area")) if big else 0.0,
+            _num(big.get("cx"), 0.5) if big else 0.5,
+            _num(big.get("cy"), 0.5) if big else 0.5,
+            (max(xs) - min(xs)) if len(xs) > 1 else 0.0,
+            float(row.get("speaker_track") is not None),
+            float(row.get("speaker_track") in ids),
+            float(row.get("primary_track") is not None),
+            float(isinstance(speech, (int, float))),
+            offset,
+            float(bool(row.get("responding"))),
+            head,
+            _num(row.get("body_yaw")),
+            float(bool(row.get("group_enabled"))),
+            float(bool(row.get("acquiring_face"))),
+            float(bool(row.get("offscreen"))),
+            float(bool(row.get("survey"))),
+        ]
         + [float(row.get("operator_mode") == m) for m in OPERATOR_MODES]
         + [float(row.get("interaction_state") == s) for s in STATES]
     )
@@ -114,8 +159,8 @@ def main() -> None:
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--out", default=str(Path(__file__).parent / "results"))
     args = parser.parse_args()
-    from sklearn.ensemble import RandomForestClassifier
     from sklearn.metrics import confusion_matrix
+    from sklearn.ensemble import RandomForestClassifier
 
     rows, corrections, files = load(args.logs)
     if len(rows) < 200:
@@ -127,7 +172,9 @@ def main() -> None:
     x_train, y_train = np.array([features(r) for r in train]), [r["_label"] for r in train]
     x_test, y_test = np.array([features(r) for r in test]), [r["_label"] for r in test]
 
-    model = RandomForestClassifier(n_estimators=200, min_samples_leaf=3, class_weight="balanced", random_state=0, n_jobs=-1)
+    model = RandomForestClassifier(
+        n_estimators=200, min_samples_leaf=3, class_weight="balanced", random_state=0, n_jobs=-1
+    )
     model.fit(x_train, y_train)
     predicted = model.predict(x_test)
     majority = Counter(y_train).most_common(1)[0][0]
@@ -137,7 +184,8 @@ def main() -> None:
     for label in labels:
         idx = [i for i, y in enumerate(y_test) if y == label]
         per[label] = {
-            "test_frames": len(idx), "train_frames": sum(y == label for y in y_train),
+            "test_frames": len(idx),
+            "train_frames": sum(y == label for y in y_train),
             "agreement": (sum(predicted[i] == label for i in idx) / len(idx)) if idx else None,
             "enough_data": len(idx) >= MIN_TEST_ROWS,
         }
@@ -150,19 +198,30 @@ def main() -> None:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     metrics = {
-        "log_files": [Path(f).name for f in files], "frames": len(rows),
+        "log_files": [Path(f).name for f in files],
+        "frames": len(rows),
         "minutes": round(sum(1 for _ in rows) / 18.0 / 60.0, 1),
-        "train_frames": len(train), "test_frames": len(test), "test_blocks": len(test_blocks), "block_s": BLOCK_S,
-        "overall_agreement": overall, "majority_baseline": baseline, "majority_label": majority,
-        "balanced_agreement": balanced, "per_behaviour": per,
+        "train_frames": len(train),
+        "test_frames": len(test),
+        "test_blocks": len(test_blocks),
+        "block_s": BLOCK_S,
+        "overall_agreement": overall,
+        "majority_baseline": baseline,
+        "majority_label": majority,
+        "balanced_agreement": balanced,
+        "per_behaviour": per,
         "top_features": [[name, round(float(v), 3)] for name, v in importance],
-        "corrections": [{"t": c.get("t"), "note": c.get("note"), "behaviour": c.get("behaviour")} for c in corrections],
+        "corrections": [
+            {"t": c.get("t"), "note": c.get("note"), "behaviour": c.get("behaviour")} for c in corrections
+        ],
         "confusion": {"labels": labels, "matrix": confusion_matrix(y_test, predicted, labels=labels).tolist()},
     }
     (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
     _charts(metrics, out)
 
-    print(f"{len(rows)} frames from {len(files)} logs; train {len(train)}, test {len(test)} ({len(test_blocks)} blocks of {BLOCK_S:.0f} s)")
+    print(
+        f"{len(rows)} frames from {len(files)} logs; train {len(train)}, test {len(test)} ({len(test_blocks)} blocks of {BLOCK_S:.0f} s)"
+    )
     print(f"Agreement with the rules: {overall:.1%}   (always guessing '{majority}': {baseline:.1%})")
     if balanced is not None:
         print(f"Average per-behaviour agreement: {balanced:.1%}")
@@ -187,12 +246,16 @@ def _charts(metrics: dict, out: Path) -> None:
     fig, ax = plt.subplots(figsize=(8, 4.5), dpi=150)
     ax.barh(names, values, color=colors)
     ax.axvline(metrics["majority_baseline"] * 100, color="#6B7A86", linestyle="--", linewidth=1)
-    ax.text(metrics["majority_baseline"] * 100 + 1, len(names) - 0.5, "always-guess baseline", color="#6B7A86", fontsize=8)
+    ax.text(
+        metrics["majority_baseline"] * 100 + 1, len(names) - 0.5, "always-guess baseline", color="#6B7A86", fontsize=8
+    )
     for i, v in enumerate(values):
         ax.text(v + 1, i, f"{v:.0f}%", va="center", fontsize=9)
     ax.set_xlim(0, 110)
     ax.set_xlabel("Held-out frames where the model chose the same behaviour as the rules (%)")
-    ax.set_title(f"Behaviour cloning: {metrics['overall_agreement']:.0%} overall agreement (grey = too few test frames)")
+    ax.set_title(
+        f"Behaviour cloning: {metrics['overall_agreement']:.0%} overall agreement (grey = too few test frames)"
+    )
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     fig.tight_layout()
@@ -210,8 +273,15 @@ def _charts(metrics: dict, out: Path) -> None:
     for i in range(len(labels)):
         for j in range(len(labels)):
             if matrix[i, j]:
-                ax.text(j, i, f"{norm[i, j]:.0%}", ha="center", va="center", fontsize=7,
-                        color="white" if norm[i, j] > 0.6 else "black")
+                ax.text(
+                    j,
+                    i,
+                    f"{norm[i, j]:.0%}",
+                    ha="center",
+                    va="center",
+                    fontsize=7,
+                    color="white" if norm[i, j] > 0.6 else "black",
+                )
     ax.set_title("Where the model and the rules disagree (rows sum to 100%)")
     fig.tight_layout()
     fig.savefig(out / "confusion.png")

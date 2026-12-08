@@ -15,20 +15,19 @@ Usage (from the repo root, while the app runs):
 """
 
 from __future__ import annotations
-
-import argparse
+import os
 import glob
 import json
-import os
 import time
-from collections import Counter, deque
+import argparse
 from pathlib import Path
+from collections import Counter, deque
 
 import numpy as np
-
 import arbiter as arb
-import independent_features as indf
 import train_policy as tp
+import independent_features as indf
+
 
 HERE = Path(__file__).parent
 
@@ -70,9 +69,14 @@ def load_models(model_dir: Path) -> dict:
         net = Net(saved["input_dim"], len(saved["classes"]))
         net.load_state_dict(saved["state_dict"])
         net.eval()
-        models["gru"] = {"net": net, "classes": np.array(saved["classes"]), "seq_len": saved["seq_len"],
-                         "mean": np.array(saved["scaler_mean"]), "scale": np.array(saved["scaler_scale"]),
-                         "temperature": float(saved.get("temperature", 1.0))}
+        models["gru"] = {
+            "net": net,
+            "classes": np.array(saved["classes"]),
+            "seq_len": saved["seq_len"],
+            "mean": np.array(saved["scaler_mean"]),
+            "scale": np.array(saved["scaler_scale"]),
+            "temperature": float(saved.get("temperature", 1.0)),
+        }
     if not models:
         raise SystemExit(f"No models in {model_dir}; run social_policy_experiment.py first")
     if len(versions) != 1:
@@ -148,8 +152,17 @@ class Shadow:
             except ValueError:
                 continue
             if row.get("event"):
-                self.out.write(json.dumps({"t": row.get("t"), "event": row["event"], "note": row.get("note"),
-                                           "desired": row.get("desired")}) + "\n")
+                self.out.write(
+                    json.dumps(
+                        {
+                            "t": row.get("t"),
+                            "event": row["event"],
+                            "note": row.get("note"),
+                            "desired": row.get("desired"),
+                        }
+                    )
+                    + "\n"
+                )
                 continue
             prev = self.stream.prev_t
             x = self.stream.push(row)
@@ -159,9 +172,19 @@ class Shadow:
             scored = self.predict(x)
             preds = {k: v[0] for k, v in scored.items()}
             would = self.arbiter.decide(row["t"], teacher, scored, row)
-            self.out.write(json.dumps({"t": row["t"], "teacher": teacher, "shadow": preds,
-                                       "confidence": {k: round(v[1], 4) for k, v in scored.items()},
-                                       "hybrid_would": would, "applied": False}) + "\n")
+            self.out.write(
+                json.dumps(
+                    {
+                        "t": row["t"],
+                        "teacher": teacher,
+                        "shadow": preds,
+                        "confidence": {k: round(v[1], 4) for k, v in scored.items()},
+                        "hybrid_would": would,
+                        "applied": False,
+                    }
+                )
+                + "\n"
+            )
             self.last = {"t": row["t"], "rule": teacher, "scored": scored, "arbiter": would}
             if teacher is None:
                 continue
@@ -183,34 +206,55 @@ class Shadow:
         models = {}
         for name, (label, conf) in self.last["scored"].items():
             rec = [(te, p[name]) for _, te, p in self.recent]
-            models[name] = {"label": label, "confidence": conf, "agrees": label == self.last["rule"],
-                            "agreement": sum(te == p for te, p in rec) / max(1, len(rec)),
-                            "ms": self.ms[name] / max(1, self.total[name])}
-        write_status(self.status, {
-            "written_at": time.time(), "frame_t": self.last["t"], "log": self.log.name,
-            "feature_version": self.feature_version, "rule": self.last["rule"], "models": models,
-            "arbiter": self.last["arbiter"], "arbiter_counts": self.arbiter.stats, "applied": False,
-            "window_s": self.window_s,
-        })
+            models[name] = {
+                "label": label,
+                "confidence": conf,
+                "agrees": label == self.last["rule"],
+                "agreement": sum(te == p for te, p in rec) / max(1, len(rec)),
+                "ms": self.ms[name] / max(1, self.total[name]),
+            }
+        write_status(
+            self.status,
+            {
+                "written_at": time.time(),
+                "frame_t": self.last["t"],
+                "log": self.log.name,
+                "feature_version": self.feature_version,
+                "rule": self.last["rule"],
+                "models": models,
+                "arbiter": self.last["arbiter"],
+                "arbiter_counts": self.arbiter.stats,
+                "applied": False,
+                "window_s": self.window_s,
+            },
+        )
 
     def report(self) -> str:
         lines = [f"shadow of {self.log.name} (features v{self.feature_version}): read-only, never commands motors"]
         for name in self.total:
             rec = [(te, p[name]) for _, te, p in self.recent]
             roll = sum(te == p for te, p in rec) / max(1, len(rec))
-            lines.append(f"  {name:4s} agrees with the rules {self.agree[name] / self.total[name]:6.1%} overall, "
-                         f"{roll:6.1%} last {self.window_s:.0f} s   ({self.ms[name] / self.total[name]:.2f} ms/frame)")
+            lines.append(
+                f"  {name:4s} agrees with the rules {self.agree[name] / self.total[name]:6.1%} overall, "
+                f"{roll:6.1%} last {self.window_s:.0f} s   ({self.ms[name] / self.total[name]:.2f} ms/frame)"
+            )
         if self.recent:
             t, teacher, preds = self.recent[-1]
             lines.append(f"  now: rules → {teacher};  shadow → " + ", ".join(f"{k}: {v}" for k, v in preds.items()))
-            disagree = Counter((te, p.get("rf", p.get("gru"))) for _, te, p in self.recent if p.get("rf", p.get("gru")) != te)
+            disagree = Counter(
+                (te, p.get("rf", p.get("gru"))) for _, te, p in self.recent if p.get("rf", p.get("gru")) != te
+            )
             if disagree:
-                lines.append("  disagreements in window: " + "; ".join(f"rules {a} vs shadow {b} ×{n}"
-                                                                      for (a, b), n in disagree.most_common(3)))
+                lines.append(
+                    "  disagreements in window: "
+                    + "; ".join(f"rules {a} vs shadow {b} ×{n}" for (a, b), n in disagree.most_common(3))
+                )
         if self.arbiter.stats:
             n = sum(self.arbiter.stats.values())
-            lines.append(f"  hybrid would use the learned label {self.arbiter.stats.get('learned', 0) / n:.1%} of frames "
-                         f"(simulation only; not applied)")
+            lines.append(
+                f"  hybrid would use the learned label {self.arbiter.stats.get('learned', 0) / n:.1%} of frames "
+                f"(simulation only; not applied)"
+            )
         return "\n".join(lines)
 
 
@@ -223,13 +267,17 @@ def main() -> None:
     parser.add_argument("--every", type=float, default=3.0)
     parser.add_argument("--window", type=float, default=60.0)
     parser.add_argument("--once", action="store_true")
-    parser.add_argument("--status", default=os.path.expanduser("~/reachy_policy_logs/neural_status.json"),
-                        help="dashboard status file (read-only panel); '' to disable")
+    parser.add_argument(
+        "--status",
+        default=os.path.expanduser("~/reachy_policy_logs/neural_status.json"),
+        help="dashboard status file (read-only panel); '' to disable",
+    )
     args = parser.parse_args()
     files = sorted(glob.glob(os.path.join(os.path.expanduser(args.logs), "policy-*.jsonl")))
     log = Path(args.file) if args.file else Path(files[-1])
-    shadow = Shadow(log, load_models(Path(args.models)), Path(args.out), args.window,
-                    Path(args.status) if args.status else None)
+    shadow = Shadow(
+        log, load_models(Path(args.models)), Path(args.out), args.window, Path(args.status) if args.status else None
+    )
     while True:
         shadow.poll()
         shadow.write_status()

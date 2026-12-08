@@ -183,19 +183,15 @@ class FacePreview:
                 if scored is not None:
                     tr["face_bearing_deg"] = round(math.degrees(scored.face_bearing_rad), 1)
                     tr["angular_error_deg"] = (
-                        None
-                        if scored.angular_error_rad is None
-                        else round(math.degrees(scored.angular_error_rad), 1)
+                        None if scored.angular_error_rad is None else round(math.degrees(scored.angular_error_rad), 1)
                     )
                     tr["decide_note"] = scored.decide_note
-            active_names = [
-                str(tr.get("name") or f"Person {tr['id']}")
-                for tr in overlay_tracks
-                if tr.get("speaking")
-            ]
+            active_names = [str(tr.get("name") or f"Person {tr['id']}") for tr in overlay_tracks if tr.get("speaking")]
             raw_speech = bool(hint.ok and hint.speech_detected)
             asd_overlay: dict[str, object] = {
-                "state": speaker.state.value if speaker is not None else ("unknown_speaker" if raw_speech else "silence"),
+                "state": speaker.state.value
+                if speaker is not None
+                else ("unknown_speaker" if raw_speech else "silence"),
                 "speech_detected_raw": raw_speech,
                 "vad_speech": self._vad_speech,
                 "assistant_speaking": getattr(self, "_assistant_speaking", False),
@@ -222,8 +218,12 @@ class FacePreview:
                 doa_diag = obs.diagnostics()
                 stamp = time.monotonic()
                 doa_diag["history"] = [
-                    {"age_s": round(stamp - sample.mono_ts, 3), "angle_rad": sample.angle_rad,
-                     "speech_detected": sample.speech_detected, "status": sample.status}
+                    {
+                        "age_s": round(stamp - sample.mono_ts, 3),
+                        "angle_rad": sample.angle_rad,
+                        "speech_detected": sample.speech_detected,
+                        "status": sample.status,
+                    }
                     for sample in get_doa_history().samples_in_window(stamp - 3, stamp)
                 ]
                 doa_diag["interval_shadow"] = getattr(self, "_doa_shadow", {})
@@ -444,13 +444,12 @@ class FacePreview:
             if sdk_preview
             else '<video id="live" autoplay playsinline muted disablepictureinpicture></video>'
         )
-        camera_description = (
-            "SDK camera · MJPEG preview"
-            if sdk_preview
-            else "Browser camera · H.264 preview"
-        )
+        camera_description = "SDK camera · MJPEG preview" if sdk_preview else "Browser camera · H.264 preview"
         browser_import = "" if sdk_preview else 'import GstWebRTCAPI from "/static/gstwebrtc-api.esm.js";'
-        browser_webrtc = "" if sdk_preview else """if (!SDK_PREVIEW) {
+        browser_webrtc = (
+            ""
+            if sdk_preview
+            else """if (!SDK_PREVIEW) {
   const api = new GstWebRTCAPI({
     signalingServerUrl: "ws://" + host + ":8443",
     meta: { name: "reachy-face-preview" },
@@ -464,6 +463,7 @@ class FacePreview:
   for (const producer of api.getAvailableProducers()) attachProducer(api, producer);
 }
 """
+        )
         host = json.dumps(self._camera_host)
         robot_audio = "true" if getattr(self, "_robot_audio_enabled", False) else "false"
         robot_audio_mode = json.dumps(getattr(self, "_robot_audio_mode", "off"))
@@ -1940,9 +1940,7 @@ document.getElementById("enroll").onclick = async () => {{
                             self.send_error(400, "laptop microphone not accepted as robot mic")
                             return
                         try:
-                            capture_rate = int(
-                                float(self.headers.get("X-Capture-Rate", "0") or 0)
-                            )
+                            capture_rate = int(float(self.headers.get("X-Capture-Rate", "0") or 0))
                         except (TypeError, ValueError):
                             capture_rate = 0
                         try:
@@ -2036,10 +2034,7 @@ document.getElementById("enroll").onclick = async () => {{
                             self.send_error(503, "dry-run log not attached")
                             return
                         if path.endswith(".jsonl"):
-                            lines = [
-                                json.dumps(event, separators=(",", ":"))
-                                for event in log.recent(log.max_events)
-                            ]
+                            lines = [json.dumps(event, separators=(",", ":")) for event in log.recent(log.max_events)]
                             body = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
                             ctype = "application/x-ndjson"
                         else:
@@ -2140,14 +2135,9 @@ document.getElementById("enroll").onclick = async () => {{
             f"Face preview at http://127.0.0.1:{port} — %s display; CV from %s (%s); "
             "Face Insight with DoA speaking overlay",
             "H.264" if self._preview_mode == "h264" else "MJPEG",
-            (
-                "browser-grabbed H.264 frames"
-                if self._preview_mode == "h264"
-                else "SDK get_frame"
-            ),
+            ("browser-grabbed H.264 frames" if self._preview_mode == "h264" else "SDK get_frame"),
             self._camera_host,
         )
-
 
     def stop(self) -> None:
         """Stop preview requests and release the shared direction subscription."""

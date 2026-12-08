@@ -342,7 +342,9 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
     """The gallery lists a person's samples and deletes one sample or a whole person (same-origin only)."""
     from reachy_mini_conversation_app.face_embeddings import FaceEncoder
 
-    monkeypatch.setattr(FaceEncoder, "encode", lambda self, image: np.eye(128, dtype=np.float32)[int(image.mean()) % 128])
+    monkeypatch.setattr(
+        FaceEncoder, "encode", lambda self, image: np.eye(128, dtype=np.float32)[int(image.mean()) % 128]
+    )
     obs = reset_observatory_for_tests()
     store = LocalIdentityStore(tmp_path)
     store.enroll("Sraghvi", np.full((160, 160, 3), 0, dtype=np.uint8))
@@ -350,13 +352,21 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
     store.enroll("Joe", np.full((160, 160, 3), 1, dtype=np.uint8))
     router = DashboardRouter(identity_store_provider=lambda: store)
     token = json.dumps({"token": obs.session_token}).encode()
-    login = _FakeHandler(path="/api/session/login", method="POST",
-                         headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(token))}, body=token)
+    login = _FakeHandler(
+        path="/api/session/login",
+        method="POST",
+        headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(token))},
+        body=token,
+    )
     router.handle(login)  # type: ignore[arg-type]
-    cookie = "reachy_dash_session=" + login.response_headers["Set-Cookie"].split("reachy_dash_session=")[1].split(";")[0]
+    cookie = (
+        "reachy_dash_session=" + login.response_headers["Set-Cookie"].split("reachy_dash_session=")[1].split(";")[0]
+    )
     me = store.profile_id("Sraghvi")
 
-    listing = _FakeHandler(path=f"/api/people/samples?profile_id={me}", headers={"Host": "127.0.0.1:8765", "Cookie": cookie})
+    listing = _FakeHandler(
+        path=f"/api/people/samples?profile_id={me}", headers={"Host": "127.0.0.1:8765", "Cookie": cookie}
+    )
     router.handle(listing)  # type: ignore[arg-type]
     samples = json.loads(listing.wfile.getvalue())["samples"]
     assert listing.status == 200 and len(samples) == 2
@@ -364,12 +374,18 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
 
     def post(path: str, payload: dict, origin: str = "http://127.0.0.1:8765") -> _FakeHandler:
         body = json.dumps(payload).encode()
-        h = _FakeHandler(path=path, method="POST", body=body, headers={
-            "Host": "127.0.0.1:8765", "Origin": origin, "Cookie": cookie, "Content-Length": str(len(body))})
+        h = _FakeHandler(
+            path=path,
+            method="POST",
+            body=body,
+            headers={"Host": "127.0.0.1:8765", "Origin": origin, "Cookie": cookie, "Content-Length": str(len(body))},
+        )
         router.handle(h)  # type: ignore[arg-type]
         return h
 
-    assert post("/api/people/delete-sample", {"sample_id": samples[0]["sample_id"]}, origin="http://evil").status == 403
+    assert (
+        post("/api/people/delete-sample", {"sample_id": samples[0]["sample_id"]}, origin="http://evil").status == 403
+    )
     assert post("/api/people/delete-sample", {"sample_id": samples[0]["sample_id"]}).status == 200
     assert len(store.list_face_samples(me)) == 1
     assert post("/api/people/forget", {"profile_id": store.profile_id("Joe")}).status == 200
@@ -378,7 +394,8 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
 
 def test_neural_attention_route_is_served_and_read_only(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """The Neural Attention panel's GET route is reachable (not swallowed by the /api/ dashboard) and reports
-    rule control even when hybrid is requested."""
+    rule control even when hybrid is requested.
+    """
     import json as _json
     import time as _time
 
@@ -389,8 +406,15 @@ def test_neural_attention_route_is_served_and_read_only(monkeypatch: pytest.Monk
             super().__init__((address[0], 0), handler)
 
     status = tmp_path / "neural_status.json"
-    status.write_text(_json.dumps({"written_at": _time.time(), "rule": "One person",
-                                   "models": {"gru": {"label": "One person", "confidence": 0.9}}}))
+    status.write_text(
+        _json.dumps(
+            {
+                "written_at": _time.time(),
+                "rule": "One person",
+                "models": {"gru": {"label": "One person", "confidence": 0.9}},
+            }
+        )
+    )
     monkeypatch.setenv("REACHY_MINI_NEURAL_STATUS", str(status))
     monkeypatch.setenv("REACHY_MINI_ATTENTION_POLICY", "hybrid")
     monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")

@@ -1,13 +1,13 @@
 """Launch the checkout with managed dependencies and persistent local storage."""
 
-import argparse
 import os
+import sys
 import shutil
 import sqlite3
+import argparse
 import subprocess
-import sys
-from pathlib import Path
 from typing import Any
+from pathlib import Path
 
 
 def main() -> None:
@@ -22,12 +22,17 @@ def main() -> None:
     args = parser.parse_args()
     arm_marker = os.getenv("REACHY_MINI_SUPERVISED_VOICE_ARM_MARKER")
     if arm_marker and (
-        not args.host or args.stationary or os.getenv("REACHY_MINI_SUPERVISED_SHADOW") == "1"
-        or os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER") or not Path(arm_marker).is_absolute()
+        not args.host
+        or args.stationary
+        or os.getenv("REACHY_MINI_SUPERVISED_SHADOW") == "1"
+        or os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER")
+        or not Path(arm_marker).is_absolute()
         or os.path.lexists(arm_marker)
         or os.getenv("REACHY_MINI_BROWSER_ONLY_VIDEO", "0").strip().lower() not in {"0", "off", "no", "false", ""}
     ):
-        parser.error("Supervised Follow Voice requires an explicit SDK host, a fresh absolute arm-marker path, and no stationary, shadow, browser-only or smoke-test launch lock")
+        parser.error(
+            "Supervised Follow Voice requires an explicit SDK host, a fresh absolute arm-marker path, and no stationary, shadow, browser-only or smoke-test launch lock"
+        )
     if args.stationary and not args.host:
         parser.error("--stationary requires an explicit robot host")
     if args.no_startup_motion and (not args.host or arm_marker or os.getenv("REACHY_MINI_SUPERVISED_SMOKE_MARKER")):
@@ -76,8 +81,15 @@ def main() -> None:
     from reachy_mini_conversation_app.main import run
 
     settings = argparse.Namespace(
-        command=None, ui=True, no_camera=False, debug=False, robot_name=None, voice_identification=args.voice,
-        stationary=args.stationary, no_startup_motion=args.no_startup_motion, supervised_voice_arm_marker=arm_marker,
+        command=None,
+        ui=True,
+        no_camera=False,
+        debug=False,
+        robot_name=None,
+        voice_identification=args.voice,
+        stationary=args.stationary,
+        no_startup_motion=args.no_startup_motion,
+        supervised_voice_arm_marker=arm_marker,
     )
     if args.host:
         # Wireless robots always stream camera over WebRTC from the daemon — never a local Mac webcam.
@@ -117,6 +129,7 @@ def main() -> None:
                 "Set REACHY_MINI_BROWSER_ONLY_VIDEO=0 for robot audio.",
                 flush=True,
             )
+
         # Signalling WS to :8443 is occasionally slow right after a prior client disconnects.
         class NoStartupMotionReachyMini(ReachyMini):
             def __init__(self, **kwargs: Any) -> None:
@@ -129,7 +142,9 @@ def main() -> None:
                 if not self._initializing and not args.stationary:
                     super().set_automatic_body_yaw(enabled)
 
-        robot_type = NoStartupMotionReachyMini if args.stationary or args.no_startup_motion or arm_marker else ReachyMini
+        robot_type = (
+            NoStartupMotionReachyMini if args.stationary or args.no_startup_motion or arm_marker else ReachyMini
+        )
         robot = None
         last_error: BaseException | None = None
         for attempt in range(1, 6):

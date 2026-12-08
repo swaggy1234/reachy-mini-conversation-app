@@ -995,7 +995,9 @@ async def test_parcs_tour_only_interrupts_on_a_leading_wake_phrase(
         (
             _FakeEvent("input_audio_buffer.speech_started", item_id="visitor"),
             _FakeEvent("input_audio_buffer.speech_stopped", item_id="visitor"),
-            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="visitor", transcript=transcript),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed", item_id="visitor", transcript=transcript
+            ),
         ),
     )
     host = handler.deps.parcs_host = InteractionOrchestrator()
@@ -1039,11 +1041,16 @@ async def test_parcs_voice_activation_generates_one_turn_for_a_duplicate_transcr
 async def test_parcs_accepts_an_ordinal_at_the_end_of_the_spoken_offer(monkeypatch: Any) -> None:
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 
-    handler = _session_handler(monkeypatch, (
-        _FakeEvent("input_audio_buffer.speech_started", item_id="choice"),
-        _FakeEvent("input_audio_buffer.speech_stopped", item_id="choice"),
-        _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="choice", transcript="The second one"),
-    ))
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started", item_id="choice"),
+            _FakeEvent("input_audio_buffer.speech_stopped", item_id="choice"),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed", item_id="choice", transcript="The second one"
+            ),
+        ),
+    )
     host = handler.deps.parcs_host = InteractionOrchestrator()
     host.control("short", 0)
     now = hf_mod.time.monotonic()
@@ -1078,16 +1085,19 @@ async def test_wake_observer_receives_original_transcript_before_parcs_filters(m
 @pytest.mark.asyncio
 async def test_wake_correlates_doa_to_pcm_before_delayed_vad_events(monkeypatch: Any) -> None:
     """A delayed VAD notification cannot clip earlier in-turn direction evidence."""
-    from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
-    from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
+    from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
+    from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
 
     spoken = "Hi Richie, can you hear me?"
-    handler = _session_handler(monkeypatch, (
-        _FakeEvent("input_audio_buffer.speech_started", item_id="wake", audio_start_ms=0),
-        _FakeEvent("input_audio_buffer.speech_stopped", item_id="wake", audio_end_ms=800),
-        _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="wake", transcript=spoken),
-    ))
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("input_audio_buffer.speech_started", item_id="wake", audio_start_ms=0),
+            _FakeEvent("input_audio_buffer.speech_stopped", item_id="wake", audio_end_ms=800),
+            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="wake", transcript=spoken),
+        ),
+    )
     host = handler.deps.parcs_host = InteractionOrchestrator()
     handler.deps.people = people = MagicMock()
     monkeypatch.setattr(host, "question", MagicMock(return_value=None))
@@ -1109,8 +1119,13 @@ async def test_wake_correlates_doa_to_pcm_before_delayed_vad_events(monkeypatch:
         history.push(angle_rad=0.5, speech_detected=flagged, status="LIVE", mono_ts=stamp)
 
     result = assess_interval(
-        history, start=start, end=end, now=11.1,
-        head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={},
+        history,
+        start=start,
+        end=end,
+        now=11.1,
+        head_at_start=np.eye(4),
+        head_at_end=np.eye(4),
+        bearings={},
     )
     assert result["speech_flag_count"] == 1
     assert result["direction_sample_count"] == 3

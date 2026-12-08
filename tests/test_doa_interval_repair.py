@@ -1,7 +1,6 @@
 """Synthetic DoA timing, spatial evidence, and safety regressions."""
 
 import math
-from io import BytesIO
 from types import SimpleNamespace
 
 import numpy as np
@@ -139,21 +138,40 @@ def test_single_speech_flag_seeds_consistent_vad_cluster():
 
 @pytest.mark.parametrize(
     ("raw_angles", "flagged_indices", "expected_side"),
-    [((15, 33, 60), (1,), -1), ((15, 33, 60), (0, 2), -1), ((120, 147, 165), (1,), 1),
-     ((15, 33, 125), (1,), None), ((15, 33, 85), (1,), None), ((15, 33, 60), (), -1),
-     ((15, 33, 85), (), None), ((15, 33, 125), (), None), ((165, 147, 120), (), 1),
-     ((25, 30, 32, 40, 83), (2,), -1), ((25, 30, 32, 40, 83), (4,), None),
-     ((25, 30, 32, 40, 91), (2,), None)],
+    [
+        ((15, 33, 60), (1,), -1),
+        ((15, 33, 60), (0, 2), -1),
+        ((120, 147, 165), (1,), 1),
+        ((15, 33, 125), (1,), None),
+        ((15, 33, 85), (1,), None),
+        ((15, 33, 60), (), -1),
+        ((15, 33, 85), (), None),
+        ((15, 33, 125), (), None),
+        ((165, 147, 120), (), 1),
+        ((25, 30, 32, 40, 83), (2,), -1),
+        ((25, 30, 32, 40, 83), (4,), None),
+        ((25, 30, 32, 40, 91), (2,), None),
+    ],
 )
 def test_wide_wake_interval_only_supplies_a_side_when_all_samples_agree(raw_angles, flagged_indices, expected_side):
     """Require same-side speech support even when a near-center poll abstains."""
     history = DoAHistoryBuffer()
     for index, raw in enumerate(raw_angles):
-        history.push(angle_rad=math.radians(raw), speech_detected=index in flagged_indices,
-                     status="LIVE", mono_ts=1.1 + index * .2)
+        history.push(
+            angle_rad=math.radians(raw),
+            speech_detected=index in flagged_indices,
+            status="LIVE",
+            mono_ts=1.1 + index * 0.2,
+        )
     result = assess_interval(
-        history, start=1.0, end=1.95, now=2.0, head_at_start=np.eye(4), head_at_end=np.eye(4),
-        bearings={}, reflect=True,
+        history,
+        start=1.0,
+        end=1.95,
+        now=2.0,
+        head_at_start=np.eye(4),
+        head_at_end=np.eye(4),
+        bearings={},
+        reflect=True,
     )
     assert result.get("wake_side") == expected_side
     assert result["reason"] == ("speech_side_supported" if expected_side is not None else "unstable_direction")
@@ -194,24 +212,33 @@ def test_recorded_wireless_side_readings_replay_through_reflection(raw_deg, head
 def test_a_majority_of_speech_flagged_polls_outvotes_a_stray_echo(polls, expected_deg):
     history = DoAHistoryBuffer()
     for index, (deg, flagged) in enumerate(polls):
-        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=1.1 + index * .2)
+        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=1.1 + index * 0.2)
     result = assess_interval(
-        history, start=1.0, end=1.1 + len(polls) * .2, now=2.5, head_at_start=np.eye(4), head_at_end=np.eye(4),
+        history,
+        start=1.0,
+        end=1.1 + len(polls) * 0.2,
+        now=2.5,
+        head_at_start=np.eye(4),
+        head_at_end=np.eye(4),
         bearings={},
     )
     if expected_deg is None:
         assert result["reason"] == "unstable_direction" and "world_yaw_rad" not in result
     else:
         assert result["direction_sample_count"] == 2
-        assert math.degrees(result["angle_rad"]) == pytest.approx(38.0) or math.degrees(result["angle_rad"]) == pytest.approx(35.0)
+        assert math.degrees(result["angle_rad"]) == pytest.approx(38.0) or math.degrees(
+            result["angle_rad"]
+        ) == pytest.approx(35.0)
         assert "world_yaw_rad" in result
 
 
 def test_speech_interval_correlation_drops_a_stray_echo_by_majority():
     history = DoAHistoryBuffer()
     for index, (deg, flagged) in enumerate([(110.0, False), (38.0, True), (35.0, True), (35.0, False), (108.0, True)]):
-        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=10.1 + index * .2)
-    result = correlate_doa_for_speech_interval(history, speech_start_mono=10.0, speech_end_mono=11.1, transcript_mono=11.3)
+        history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=10.1 + index * 0.2)
+    result = correlate_doa_for_speech_interval(
+        history, speech_start_mono=10.0, speech_end_mono=11.1, transcript_mono=11.3
+    )
     assert result["reason"] == "doa_matched_speech_interval" and result["speech_sample_count"] == 2
     assert result["angle_span_rad"] <= math.radians(10)  # Passes the 0.7 rad consistency gate.
 
@@ -220,7 +247,9 @@ def test_speech_interval_correlation_drops_a_stray_echo_by_majority():
 def test_held_angle_before_first_speech_flag_does_not_veto_a_clear_wake(stale_deg):
     """Live 12:33:55: the array held 75° from earlier sound, then flagged the caller at 130°."""
     import math
+
     import numpy as np
+
     from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
 
     history = DoAHistoryBuffer()
@@ -229,23 +258,27 @@ def test_held_angle_before_first_speech_flag_does_not_veto_a_clear_wake(stale_de
     polls = [(stale_deg, False), (130.0, True), (130.0, False), (130.0, False), (130.0, False), (130.0, False)]
     for i, (deg, flag) in enumerate(polls):
         history.push(angle_rad=math.radians(deg), speech_detected=flag, status="LIVE", mono_ts=100.116 + 0.25 * i)
-    result = assess_interval(history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4),
-                             head_at_end=np.eye(4), bearings={})
+    result = assess_interval(
+        history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={}
+    )
     assert result["reason"] != "unstable_direction"
     assert result["head_relative_yaw_rad"] == pytest.approx(math.radians(-40))
 
 
 def test_unflagged_angle_after_speech_still_counts_against_stability():
     import math
+
     import numpy as np
+
     from reachy_mini_conversation_app.attention.doa_shadow import assess_interval
 
     history = DoAHistoryBuffer()
     polls = [(130.0, True), (130.0, False), (40.0, False), (40.0, False), (130.0, False)]
     for i, (deg, flag) in enumerate(polls):
         history.push(angle_rad=math.radians(deg), speech_detected=flag, status="LIVE", mono_ts=100.1 + 0.25 * i)
-    result = assess_interval(history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4),
-                             head_at_end=np.eye(4), bearings={})
+    result = assess_interval(
+        history, start=100.0, end=101.5, now=101.6, head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={}
+    )
     assert result["reason"] == "unstable_direction"
 
 
@@ -256,6 +289,8 @@ def test_long_segment_is_narrowed_to_the_wake_phrase():
     text = "there are so many teams and Kansas City made a bunch of trades this year, hey, richie"
     a, b = _wake_phrase_window(text, 100.0, 110.6)
     assert 108.0 < a < b <= 110.6 and b - a <= 3.5
-    a, b = _wake_phrase_window("Hey Reachy, can you tell them about the PARCS lab and its projects please", 100.0, 106.0)
+    a, b = _wake_phrase_window(
+        "Hey Reachy, can you tell them about the PARCS lab and its projects please", 100.0, 106.0
+    )
     assert a == 100.0 and b < 102.5
     assert _wake_phrase_window("Hey Reachy", 100.0, 101.5) == (100.0, 101.5)

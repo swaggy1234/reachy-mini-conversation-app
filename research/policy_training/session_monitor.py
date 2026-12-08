@@ -14,30 +14,36 @@ Usage:
 """
 
 from __future__ import annotations
-
-import argparse
+import os
 import glob
 import json
-import os
 import time
-from collections import Counter
-from datetime import datetime
+import argparse
 from pathlib import Path
+from datetime import datetime
+from collections import Counter
 
 import train_policy as tp
 
-CLASSES = ["One person", "Waiting / listening", "Group turn-taking", "Co-host: audience", "Crowd pan",
-           "Holding on a talker"]
+
+CLASSES = [
+    "One person",
+    "Waiting / listening",
+    "Group turn-taking",
+    "Co-host: audience",
+    "Crowd pan",
+    "Holding on a talker",
+]
 TARGET = 1000  # Frames per behaviour worth aiming for in one session (about a minute of each at ~18 fps).
 HOW = {
     "One person": "Stand alone in front of Reachy and talk to it.",
     "Waiting / listening": "Step out of view, or say 'Hey Reachy' from off-camera and stay quiet.",
     "Group turn-taking": "Two or three people stand side by side in view, mostly quiet, for 30 s or more.",
     "Co-host: audience": "Set the gaze mode to Social, stand as co-host and ask Reachy to address the group "
-                         "(it must be answering to the whole audience) with others in front.",
+    "(it must be answering to the whole audience) with others in front.",
     "Crowd pan": "Four or more people (or faces spread across the room) in a row; stay quiet so it pans the row.",
     "Holding on a talker": "In a group, one person talks steadily for 2-10 s (at least 1 s of continuous "
-                           "speech); others stay quiet. Repeat with different talkers and positions.",
+    "speech); others stay quiet. Repeat with different talkers and positions.",
 }
 
 
@@ -85,14 +91,19 @@ class Session:
     def _save(self) -> None:
         if len(self.corrections) > self._seen_corr:
             with (self.dir / "corrections.jsonl").open("a", encoding="utf-8") as fh:
-                for row in self.corrections[self._seen_corr:]:
+                for row in self.corrections[self._seen_corr :]:
                     fh.write(json.dumps(row) + "\n")
             self._seen_corr = len(self.corrections)
         stamp = lambda t: datetime.fromtimestamp(t).isoformat(timespec="seconds") if t else None
         manifest = {
-            "session_id": self.id, "source_log": str(self.path), "started": stamp(self.first), "last_frame": stamp(self.last),
-            "labelled_frames": sum(self.counts.values()), "per_behaviour": {c: self.counts.get(c, 0) for c in CLASSES},
-            "unlabelled_reasons": dict(self.other), "bad_gaze_corrections": len(self.corrections),
+            "session_id": self.id,
+            "source_log": str(self.path),
+            "started": stamp(self.first),
+            "last_frame": stamp(self.last),
+            "labelled_frames": sum(self.counts.values()),
+            "per_behaviour": {c: self.counts.get(c, 0) for c in CLASSES},
+            "unlabelled_reasons": dict(self.other),
+            "bad_gaze_corrections": len(self.corrections),
             "features": len(tp.FEATURES),
         }
         (self.dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -100,8 +111,10 @@ class Session:
     def report(self) -> str:
         total = sum(self.counts.values())
         mins = (self.last - self.first) / 60 if self.first and self.last else 0.0
-        lines = [f"session {self.id}   {total:,} labelled frames over {mins:.1f} min   "
-                 f"Bad gaze corrections: {len(self.corrections)}"]
+        lines = [
+            f"session {self.id}   {total:,} labelled frames over {mins:.1f} min   "
+            f"Bad gaze corrections: {len(self.corrections)}"
+        ]
         for c in CLASSES:
             n = self.counts.get(c, 0)
             bar = "#" * min(40, round(40 * n / max(1, total)))

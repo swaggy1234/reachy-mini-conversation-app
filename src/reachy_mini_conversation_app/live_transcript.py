@@ -5,10 +5,10 @@ Display only: nothing here feeds wake, attention or motion decisions.
 """
 
 from __future__ import annotations
-
-import threading
 import time
+import threading
 from collections import deque
+
 
 _MAX_LINES = 8
 _lock = threading.Lock()

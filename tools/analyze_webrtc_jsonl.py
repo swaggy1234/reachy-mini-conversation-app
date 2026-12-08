@@ -2,13 +2,12 @@
 """Summarize webrtc_stats JSONL into freeze / FPS / bitrate metrics."""
 
 from __future__ import annotations
-
-import argparse
-import json
-import statistics
 import sys
-from pathlib import Path
+import json
+import argparse
+import statistics
 from typing import Any
+from pathlib import Path
 
 
 def _pct(vals: list[float], p: float) -> float:
@@ -95,11 +94,7 @@ def summarize(path: Path) -> dict[str, Any]:
         "decode_s_per_frame_avg": statistics.fmean(decode_per_frame) if decode_per_frame else float("nan"),
         "simultaneous_packet_vs_present": {
             "avg_recv_during_present_freeze": statistics.fmean(
-                [
-                    float(r["framesReceivedPerSec"])
-                    for r in freeze_samples
-                    if r.get("framesReceivedPerSec") is not None
-                ]
+                [float(r["framesReceivedPerSec"]) for r in freeze_samples if r.get("framesReceivedPerSec") is not None]
             )
             if any(r.get("framesReceivedPerSec") is not None for r in freeze_samples)
             else None,

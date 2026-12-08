@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from reachy_mini_conversation_app import face_embeddings, face_yolo
+from reachy_mini_conversation_app import face_yolo, face_embeddings
 
 
 @pytest.fixture(autouse=True)

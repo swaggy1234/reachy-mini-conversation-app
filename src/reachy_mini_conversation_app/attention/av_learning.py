@@ -36,7 +36,9 @@ class AVLearning:
                 offset += max(-2.0, min(2.0, 0.35 * (target - offset)))
         uncertainty = median(abs(v - median(errors[-15:])) for v in errors[-15:]) if len(errors) >= 3 else None
         return {
-            "offset_deg": offset, "verified_count": len(errors), "uncertainty_mad_deg": uncertainty,
+            "offset_deg": offset,
+            "verified_count": len(errors),
+            "uncertainty_mad_deg": uncertainty,
             "version": rows[-1][0] if rows else 0,
         }
 
@@ -46,11 +48,16 @@ class AVLearning:
             rows = db.execute(
                 "SELECT id, observation, confirmed, active FROM attempts ORDER BY id DESC LIMIT 24"
             ).fetchall()
-        recent = [dict(json.loads(raw), id=key, confirmed=bool(confirmed), active=bool(active))
-                  for key, raw, confirmed, active in rows]
+        recent = [
+            dict(json.loads(raw), id=key, confirmed=bool(confirmed), active=bool(active))
+            for key, raw, confirmed, active in rows
+        ]
         verified = [abs(item["angular_error_deg"]) for item in recent if item["confirmed"]]
-        return {"model": model, "attempts": recent,
-                "recent_confirmed_median_error_deg": median(verified) if verified else None}
+        return {
+            "model": model,
+            "attempts": recent,
+            "recent_confirmed_median_error_deg": median(verified) if verified else None,
+        }
 
     def control(self, action: str, attempt_id: int | None = None) -> bool:
         with self._connect() as db:
@@ -70,12 +77,16 @@ class AVLearning:
             error = sample.get("baseline_error_deg")
             if (
                 sample.get("outcome") != "face_candidate"
-                or not isinstance(error, (int, float)) or not math.isfinite(error) or abs(error) > 25
+                or not isinstance(error, (int, float))
+                or not math.isfinite(error)
+                or abs(error) > 25
             ):
                 return False
             db.execute("UPDATE attempts SET confirmed=1, active=1 WHERE id=?", (attempt_id,))
             model = self._model(db)
             sample["model_version_after"] = model["version"]
             sample["offset_after_deg"] = model["offset_deg"]
-            db.execute("UPDATE attempts SET observation=? WHERE id=?", (json.dumps(sample, allow_nan=False), attempt_id))
+            db.execute(
+                "UPDATE attempts SET observation=? WHERE id=?", (json.dumps(sample, allow_nan=False), attempt_id)
+            )
             return True

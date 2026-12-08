@@ -16,12 +16,11 @@ Policy
 """
 
 from __future__ import annotations
-
 import math
 import time
-from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+from dataclasses import field, dataclass
 
 from calibration import Calibration
 
@@ -132,10 +131,7 @@ class SpeakerAttributionManager:
         speech_raw = bool(speech_detected)
         if speech_raw:
             self._last_speech_true_at = now
-        speech_held = (
-            self._last_speech_true_at is not None
-            and (now - self._last_speech_true_at) <= cfg.speech_hold_s
-        )
+        speech_held = self._last_speech_true_at is not None and (now - self._last_speech_true_at) <= cfg.speech_hold_s
 
         visible = []
         for tr in tracks:
@@ -169,11 +165,7 @@ class SpeakerAttributionManager:
                 reason = "no_lrasd_score"
             else:
                 m = 0.0 if mm is None else float(mm)
-                combined = (
-                    cfg.w_lrasd * float(lr)
-                    + cfg.w_mouth * m
-                    + cfg.w_doa * doa_s
-                )
+                combined = cfg.w_lrasd * float(lr) + cfg.w_mouth * m + cfg.w_doa * doa_s
                 reason = f"lrasd={float(lr):.2f} mouth={m:.2f} doa={doa_s:.2f}"
 
             scored.append(
@@ -251,9 +243,7 @@ class SpeakerAttributionManager:
             reason=decide_reason,
             backend=backend,
             neural_asd_available=neural_available,
-            neural_asd_reason=neural_reason
-            if not neural_available
-            else "lrasd_scores_ok",
+            neural_asd_reason=neural_reason if not neural_available else "lrasd_scores_ok",
             speech_detected_raw=speech_raw,
             speech_detected_held=speech_held,
             doa_angle_rad=doa_angle,
@@ -295,8 +285,7 @@ class SpeakerAttributionManager:
                 return (
                     AttrState.UNKNOWN_SPEAKER,
                     [],
-                    "multi_face_without_neural_asd — refuse DoA-only pick "
-                    "(silent listener must not win by mic angle)",
+                    "multi_face_without_neural_asd — refuse DoA-only pick (silent listener must not win by mic angle)",
                     "neural_asd_unavailable",
                 )
             ranked = sorted(

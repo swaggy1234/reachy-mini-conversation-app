@@ -25,19 +25,25 @@ at best as good as the rules. Only operator corrections (Bad Gaze with a desired
 """
 
 from __future__ import annotations
-
-import argparse
 import json
 import pickle
+import argparse
 from pathlib import Path
 
 import numpy as np
 
+
 HERE = Path(__file__).parent
 CANDIDATES = ["One person", "Waiting / listening", "Group turn-taking", "Holding on a talker", "Crowd pan"]
 PROTECTED_RAW = {"presenting_to_audience", "audio_first_orientation", "group_voice_seek", "group_survey"}
-CRITERIA = {"C1_agreement": 0.97, "C2_switch_ratio": 1.25, "C3_class_precision": 0.95, "C3_min_frames": 200,
-            "C5_latency_s": 0.5, "C6_coverage": 0.20}
+CRITERIA = {
+    "C1_agreement": 0.97,
+    "C2_switch_ratio": 1.25,
+    "C3_class_precision": 0.95,
+    "C3_min_frames": 200,
+    "C5_latency_s": 0.5,
+    "C6_coverage": 0.20,
+}
 TAUS = [0.6, 0.7, 0.8, 0.85, 0.9, 0.95, 0.97, 0.99]
 PERSISTS = [0.0, 0.25, 0.5, 0.75, 1.0]
 
@@ -86,8 +92,17 @@ def simulate(frames: list[dict], allowed: set[str], tau: float, persist_s: float
                 why = "abstain: low confidence"
             elif t - since < persist_s:
                 why = "abstain: not persistent"
-        out.append({"t": t, "rule": f["teacher"], "proposal": g, "conf": conf,
-                    "accepted": why is None, "executed": g if why is None else f["teacher"], "reason": why or "accepted"})
+        out.append(
+            {
+                "t": t,
+                "rule": f["teacher"],
+                "proposal": g,
+                "conf": conf,
+                "accepted": why is None,
+                "executed": g if why is None else f["teacher"],
+                "reason": why or "accepted",
+            }
+        )
     return metrics(out, allowed)
 
 
@@ -107,8 +122,10 @@ def metrics(rows: list[dict], allowed: set[str]) -> dict:
     per_class = {}
     for c in sorted(allowed):
         m = [r for r in acc if r["proposal"] == c]
-        per_class[c] = {"accepted_frames": len(m),
-                        "precision": float(np.mean([r["rule"] == c for r in m])) if m else None}
+        per_class[c] = {
+            "accepted_frames": len(m),
+            "precision": float(np.mean([r["rule"] == c for r in m])) if m else None,
+        }
     # False switches: executed changes the rule did not make at that frame.
     false_sw = sum(1 for a, b in zip(rows, rows[1:]) if a["executed"] != b["executed"] and a["rule"] == b["rule"])
     # Latency: for each rule transition into an allowed class, delay until the executed behaviour (if learned) matches.
@@ -119,30 +136,46 @@ def metrics(rows: list[dict], allowed: set[str]) -> dict:
                 if rows[j]["executed"] == rows[i]["rule"]:
                     delays.append(rows[j]["t"] - rows[i]["t"])
                     break
-    rare = [r for r in acc if r["rule"] in {"Holding on a talker", "Crowd pan", "Co-host: audience"} and r["proposal"] != r["rule"]]
+    rare = [
+        r
+        for r in acc
+        if r["rule"] in {"Holding on a talker", "Crowd pan", "Co-host: audience"} and r["proposal"] != r["rule"]
+    ]
     reasons: dict[str, int] = {}
     for r in rows:
         key = r["reason"].split(":")[0]
         reasons[key] = reasons.get(key, 0) + 1
     protected_accepts = sum(1 for r in acc if r["reason"].startswith("protected"))
     return {
-        "frames": len(rows), "eligible": len(eligible), "accepted": len(acc),
+        "frames": len(rows),
+        "eligible": len(eligible),
+        "accepted": len(acc),
         "coverage": len(acc) / max(1, len(eligible)),
         "agreement_when_accepted": float(np.mean([r["proposal"] == r["rule"] for r in acc])) if acc else None,
         "executed_agreement_overall": float(np.mean([r["executed"] == r["rule"] for r in rows])) if rows else None,
-        "rule_switches_per_min": rule_sw, "executed_switches_per_min": exe_sw,
+        "rule_switches_per_min": rule_sw,
+        "executed_switches_per_min": exe_sw,
         "switch_ratio": exe_sw / rule_sw if rule_sw else None,
         "false_switches": false_sw,
         "latency_median_s": float(np.median(delays)) if delays else None,
         "latency_p90_s": float(np.percentile(delays, 90)) if delays else None,
         "rare_behaviour_errors": len(rare),
-        "per_class": per_class, "reasons": reasons, "protected_accepts": protected_accepts,
+        "per_class": per_class,
+        "reasons": reasons,
+        "protected_accepts": protected_accepts,
     }
 
 
 def check(m: dict, allowed: set[str]) -> dict:
-    c3 = all((m["per_class"][c]["precision"] or 0) >= CRITERIA["C3_class_precision"]
-             and m["per_class"][c]["accepted_frames"] >= CRITERIA["C3_min_frames"] for c in allowed) if allowed else False
+    c3 = (
+        all(
+            (m["per_class"][c]["precision"] or 0) >= CRITERIA["C3_class_precision"]
+            and m["per_class"][c]["accepted_frames"] >= CRITERIA["C3_min_frames"]
+            for c in allowed
+        )
+        if allowed
+        else False
+    )
     return {
         "C1": m["agreement_when_accepted"] is not None and m["agreement_when_accepted"] >= CRITERIA["C1_agreement"],
         "C2": m["switch_ratio"] is not None and m["switch_ratio"] <= CRITERIA["C2_switch_ratio"],
@@ -155,14 +188,18 @@ def check(m: dict, allowed: set[str]) -> dict:
 
 def choose(val: list[dict], temperature: float) -> dict:
     """On validation only: per-class reliability -> allowed set, then the (tau, persist) that passes most criteria
-    with the highest coverage."""
+    with the highest coverage.
+    """
     allowed = set()
     per_class = {}
     for c in CANDIDATES:
         base = simulate(val, {c}, 0.9, 0.5, temperature)["per_class"][c]
         per_class[c] = base
-        if base["precision"] is not None and base["precision"] >= CRITERIA["C3_class_precision"] \
-                and base["accepted_frames"] >= CRITERIA["C3_min_frames"]:
+        if (
+            base["precision"] is not None
+            and base["precision"] >= CRITERIA["C3_class_precision"]
+            and base["accepted_frames"] >= CRITERIA["C3_min_frames"]
+        ):
             allowed.add(c)
     best = None
     grid = []
@@ -171,12 +208,27 @@ def choose(val: list[dict], temperature: float) -> dict:
             m = simulate(val, allowed, tau, persist, temperature)
             ok = check(m, allowed)
             score = (sum(ok.values()), m["coverage"])
-            grid.append({"tau": tau, "persist_s": persist, "passed": sum(ok.values()), "coverage": m["coverage"],
-                         "agreement": m["agreement_when_accepted"], "switch_ratio": m["switch_ratio"]})
+            grid.append(
+                {
+                    "tau": tau,
+                    "persist_s": persist,
+                    "passed": sum(ok.values()),
+                    "coverage": m["coverage"],
+                    "agreement": m["agreement_when_accepted"],
+                    "switch_ratio": m["switch_ratio"],
+                }
+            )
             if best is None or score > best[0]:
                 best = (score, tau, persist, m, ok)
-    return {"allowed": sorted(allowed), "class_screen": per_class, "tau": best[1], "persist_s": best[2],
-            "validation": best[3], "validation_checks": best[4], "grid": grid}
+    return {
+        "allowed": sorted(allowed),
+        "class_screen": per_class,
+        "tau": best[1],
+        "persist_s": best[2],
+        "validation": best[3],
+        "validation_checks": best[4],
+        "grid": grid,
+    }
 
 
 def main() -> None:
@@ -206,15 +258,21 @@ def main() -> None:
     result["test"]["all test"] = {"metrics": m, "checks": check(m, allowed)}
     result["passes"] = bool(allowed) and all(result["test"]["all test"]["checks"].values())
     (out / "hybrid_report.json").write_text(json.dumps(result, indent=2, default=float))
-    print(f"allowed (validation screen): {chosen['allowed'] or 'none'}; tau {chosen['tau']}, persist {chosen['persist_s']} s, T {temperature:.2f}")
+    print(
+        f"allowed (validation screen): {chosen['allowed'] or 'none'}; tau {chosen['tau']}, persist {chosen['persist_s']} s, T {temperature:.2f}"
+    )
     for c, v in chosen["class_screen"].items():
-        print(f"  screen {c:22s} accepted {v['accepted_frames']:6d}  precision {v['precision'] if v['precision'] is None else round(v['precision'], 3)}")
+        print(
+            f"  screen {c:22s} accepted {v['accepted_frames']:6d}  precision {v['precision'] if v['precision'] is None else round(v['precision'], 3)}"
+        )
     for name, r in result["test"].items():
         mm = r["metrics"]
-        print(f"[{name}] coverage {mm['coverage']:.1%} agree {mm['agreement_when_accepted']} "
-              f"switch/min {mm['executed_switches_per_min']:.2f} vs rule {mm['rule_switches_per_min']:.2f} "
-              f"false sw {mm['false_switches']} latency {mm['latency_median_s']} rare err {mm['rare_behaviour_errors']} "
-              f"checks {r['checks']}")
+        print(
+            f"[{name}] coverage {mm['coverage']:.1%} agree {mm['agreement_when_accepted']} "
+            f"switch/min {mm['executed_switches_per_min']:.2f} vs rule {mm['rule_switches_per_min']:.2f} "
+            f"false sw {mm['false_switches']} latency {mm['latency_median_s']} rare err {mm['rare_behaviour_errors']} "
+            f"checks {r['checks']}"
+        )
     print("PASSES" if result["passes"] else "DOES NOT PASS: keep shadow deployment")
 
 

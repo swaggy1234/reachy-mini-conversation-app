@@ -8,8 +8,7 @@ MediaPipe Face Landmarker is optional; this default path needs no extra deps.
 """
 
 from __future__ import annotations
-
-from collections import defaultdict, deque
+from collections import deque, defaultdict
 from dataclasses import dataclass
 
 import cv2
@@ -30,9 +29,7 @@ class MouthMotionTracker:
         self._motion: dict[int, deque[float]] = defaultdict(lambda: deque(maxlen=history))
         self._aspect: dict[int, deque[float]] = defaultdict(lambda: deque(maxlen=history))
 
-    def update(
-        self, track_id: int, frame_bgr: NDArray[np.uint8], box: list[int]
-    ) -> MouthSample | None:
+    def update(self, track_id: int, frame_bgr: NDArray[np.uint8], box: list[int]) -> MouthSample | None:
         x, y, w, h = [int(v) for v in box[:4]]
         if w < 12 or h < 12:
             return None

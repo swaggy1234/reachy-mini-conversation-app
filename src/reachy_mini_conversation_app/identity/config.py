@@ -8,7 +8,6 @@ claiming accuracy improvements. Candidate threshold never auto-confirms.
 """
 
 from __future__ import annotations
-
 from dataclasses import dataclass
 
 
@@ -34,9 +33,7 @@ class RecognitionThresholds:
         if not (1 <= self.required_votes <= 20):
             raise ValueError(f"required_votes must be 1..20, got {self.required_votes}")
         if not (0.0 <= self.keep_alive < self.candidate):
-            raise ValueError(
-                f"keep_alive must be in [0, candidate), got {self.keep_alive}"
-            )
+            raise ValueError(f"keep_alive must be in [0, candidate), got {self.keep_alive}")
 
 
 # Module-level defaults (mutable via IdentityManager.set_thresholds).

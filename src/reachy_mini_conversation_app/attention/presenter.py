@@ -7,9 +7,8 @@ Planning only: MovementManager executes the bearings through the existing face-t
 """
 
 from __future__ import annotations
-
 import math
-from dataclasses import dataclass, field
+from dataclasses import field, dataclass
 
 
 def _circular_mean(angles: list[float]) -> float:
@@ -49,8 +48,10 @@ class PresenterSweep:
     def audience(self, now: float) -> list[float]:
         """Bearings of remembered audience clusters (excluding the co-host), ordered by bearing."""
         points = sorted(
-            bearing for track, (bearing, seen) in self._seen.items()
-            if track != self._partner and now - seen <= self.memory_s
+            bearing
+            for track, (bearing, seen) in self._seen.items()
+            if track != self._partner
+            and now - seen <= self.memory_s
             and (self._partner_bearing is None or _gap(bearing, self._partner_bearing) >= self.partner_exclusion_rad)
         )
         clusters: list[list[float]] = []

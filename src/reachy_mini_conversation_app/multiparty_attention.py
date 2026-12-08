@@ -7,15 +7,15 @@ DoA-only face association is uncertain and must not force gaze switches.
 """
 
 from __future__ import annotations
-
-import json
 import os
-import threading
+import json
 import time
-from collections import deque
-from dataclasses import dataclass, field
-from pathlib import Path
+import threading
 from typing import Any, Literal
+from pathlib import Path
+from collections import deque
+from dataclasses import field, dataclass
+
 
 ConversationState = Literal[
     "IDLE",
@@ -129,9 +129,7 @@ class MultipartyAttentionPolicy:
         """Select a physical gaze track. Never commands motors."""
         stamp = time.monotonic() if now is None else now
         cfg = self.config
-        fresh_people = [
-            p for p in people if p.observation_age_s <= cfg.stale_observation_s
-        ]
+        fresh_people = [p for p in people if p.observation_age_s <= cfg.stale_observation_s]
         visible = fresh_people if fresh_people else list(people)
         ids = [p.track_id for p in visible]
         n = len(ids)
@@ -245,11 +243,7 @@ class MultipartyAttentionPolicy:
                     and addressee_id is not None
                     and desired == addressee_id
                 )
-                min_dwell = (
-                    cfg.speaker_switch_dwell_s
-                    if (verified_switch or addressee_switch)
-                    else cfg.min_dwell_s
-                )
+                min_dwell = cfg.speaker_switch_dwell_s if (verified_switch or addressee_switch) else cfg.min_dwell_s
                 if dwell < min_dwell:
                     desired = current
                     hold = True
@@ -300,9 +294,7 @@ class MultipartyAttentionPolicy:
             reason = "acknowledge_glance"
             desired = self._gaze_id
 
-        per_person = tuple(
-            self._person_row(p, desired, speaker, addressee_id) for p in visible
-        )
+        per_person = tuple(self._person_row(p, desired, speaker, addressee_id) for p in visible)
         decision = MultipartyDecision(
             gaze_track_id=desired,
             reason=reason,

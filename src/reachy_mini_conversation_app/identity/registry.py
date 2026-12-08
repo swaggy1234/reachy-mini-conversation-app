@@ -5,10 +5,10 @@ names independently.
 """
 
 from __future__ import annotations
-
 import logging
 import threading
 from dataclasses import dataclass
+
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +50,7 @@ class IdentityRegistry:
                 )
             self._owner[profile_id] = track_id
             self._track_profiles.setdefault(track_id, set()).add(profile_id)
-            logger.debug(
-                "registry.claim profile=%s track=%s", profile_id, track_id
-            )
+            logger.debug("registry.claim profile=%s track=%s", profile_id, track_id)
             return ClaimResult(ok=True, owner_track_id=track_id, reason="claimed")
 
     def release(self, profile_id: int, track_id: int | None = None) -> bool:
@@ -69,9 +67,7 @@ class IdentityRegistry:
                 owned.discard(profile_id)
                 if not owned:
                     del self._track_profiles[current]
-            logger.debug(
-                "registry.release profile=%s was_track=%s", profile_id, current
-            )
+            logger.debug("registry.release profile=%s was_track=%s", profile_id, current)
             return True
 
     def release_track(self, track_id: int) -> list[int]:
@@ -82,9 +78,7 @@ class IdentityRegistry:
                 if self._owner.get(pid) == track_id:
                     del self._owner[pid]
             if owned:
-                logger.debug(
-                    "registry.release_track track=%s profiles=%s", track_id, owned
-                )
+                logger.debug("registry.release_track track=%s profiles=%s", track_id, owned)
             return owned
 
     def snapshot(self) -> dict[int, int]:

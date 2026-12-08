@@ -13,18 +13,18 @@ At production ~5 Hz JPEG, T grows slowly — scores are exploratory, not AVA-gra
 """
 
 from __future__ import annotations
-
-import importlib.util
-import math
 import sys
+import math
 import time
-from collections import defaultdict, deque
-from pathlib import Path
+import importlib.util
 from typing import Any
+from pathlib import Path
+from collections import deque, defaultdict
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+
 
 ROOT = Path(__file__).resolve().parent
 VENDOR = ROOT / "vendor" / "lrasd"
@@ -52,9 +52,7 @@ class LRASDStreamer:
         self.torch = torch
         self.window = max(8, int(window_frames))
         self.device = device or ("mps" if torch.backends.mps.is_available() else "cpu")
-        self._faces: dict[int, deque[NDArray[np.uint8]]] = defaultdict(
-            lambda: deque(maxlen=self.window)
-        )
+        self._faces: dict[int, deque[NDArray[np.uint8]]] = defaultdict(lambda: deque(maxlen=self.window))
         self._audio = deque(maxlen=self.window * 640)  # ~16kHz / 25fps ≈ 640 samples/frame
         self._model = None
         self._fc = None
@@ -134,8 +132,8 @@ class LRASDStreamer:
         return out, (time.perf_counter() - t0) * 1000.0
 
     def _infer_one(self, faces: NDArray[np.uint8], audio: NDArray[np.int16], T: int) -> float:
-        import python_speech_features  # type: ignore
         import torch
+        import python_speech_features  # type: ignore
 
         # Scale MFCC windows as TalkNet/LR-ASD: assume nominal 25 FPS timeline.
         fps = 25.0

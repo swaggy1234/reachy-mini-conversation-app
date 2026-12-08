@@ -4,9 +4,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.parcs.host import HostState, InteractionOrchestrator
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 
 
 def observe(host, start, faces, count=5):
@@ -50,7 +50,9 @@ def test_visible_visitor_has_to_accept_after_the_invitation_plays(reply):
     assert host.question(reply, 3.72)
     state = host.snapshot()
     assert (state["state"], state["topic"], state["planned_options"]) == (
-        HostState.INTRO, "overview", ["multi-robot", "aging-in-place"]
+        HostState.INTRO,
+        "overview",
+        ["multi-robot", "aging-in-place"],
     )
     assert state["addressee"] is None
 
@@ -191,8 +193,8 @@ async def test_realtime_greeting_uses_existing_say_path_only_with_fresh_sdk_pcm(
 def test_present_but_turned_away_visitor_does_not_trigger_greeting():
     host = InteractionOrchestrator()
     for i in range(5):
-        stamp = 1 + i * .4
-        host.observe_faces(stamp, stamp + .02, {1: None}, eligible=set())
+        stamp = 1 + i * 0.4
+        host.observe_faces(stamp, stamp + 0.02, {1: None}, eligible=set())
     assert host.reserve_greeting(2.65, audio_ready=True, conversation_idle=True) is None
     observe(host, 2.8, {1: None})
     assert host.reserve_greeting(4.45, audio_ready=True, conversation_idle=True) is not None

@@ -150,7 +150,9 @@ def test_presenting_to_the_group_sweeps_silent_audience_and_returns_to_the_co_ho
         _step(policy, tick, ids=(1, 2, 3, 4), speaker=1)  # The co-host speaks and becomes the partner.
     looks, targets = [], []
     for tick in range(21, 101):  # 16 s of Reachy speaking to the group.
-        decision = _step(policy, tick, ids=(1, 2, 3, 4), responding=True, conversation_state="SPEAKING", group_addressed=True)
+        decision = _step(
+            policy, tick, ids=(1, 2, 3, 4), responding=True, conversation_state="SPEAKING", group_addressed=True
+        )
         looks.append(decision.glance)
         selection = select_group_gaze(decision, {1, 2, 3, 4}, {1, 2, 3, 4}, now=tick / 5, enabled=True)
         targets.append(selection.target)

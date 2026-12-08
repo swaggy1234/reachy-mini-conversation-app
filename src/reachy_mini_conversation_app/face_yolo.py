@@ -120,8 +120,10 @@ def detect_face_boxes_yolo(frame: NDArray[np.uint8]) -> list[tuple[int, int, int
     new_w = max(1, int(round(width / scale)))
     new_h = max(1, int(round(height / scale)))
     try:
-        resized = image if (new_w == width and new_h == height) else cv2.resize(
-            image, (new_w, new_h), interpolation=cv2.INTER_LINEAR
+        resized = (
+            image
+            if (new_w == width and new_h == height)
+            else cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         )
         padded = np.zeros((YOLO_INPUT_SIZE, YOLO_INPUT_SIZE, 3), dtype=np.uint8)
         padded[0:new_h, 0:new_w] = resized

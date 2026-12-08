@@ -11,19 +11,19 @@ verified speaker identity.
 """
 
 from __future__ import annotations
-
-import http.client
+import os
 import json
 import math
-import os
-import threading
 import time
+import threading
+import http.client
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, replace
 from typing import Literal
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib.request import Request
+
 
 DoAStatus = Literal["LIVE", "STALE", "UNAVAILABLE"]
 COORDINATE_FRAME = "robot_head_relative_respeaker"
@@ -69,9 +69,7 @@ class DoAObservation:
         )
 
         total = self.poll_success_count + self.poll_failure_count
-        timeout_rate = (
-            round(self.poll_timeout_count / total, 3) if total else 0.0
-        )
+        timeout_rate = round(self.poll_timeout_count / total, 3) if total else 0.0
         live = self.status == "LIVE"
         speech = bool(self.speech_detected) if live else False
         fresh = self.angle_rad if live else None
@@ -99,8 +97,7 @@ class DoAObservation:
             "convention": "0=left, pi/2=front, pi=right (SDK /api/state/doa)",
             "localization_confidence": None,  # not exposed by daemon DoAInfo
             "localization_algorithm": (
-                "XMOS XVF3800 on-chip adaptive beamforming / beam selection; "
-                "host reads DOA_VALUE_RADIANS"
+                "XMOS XVF3800 on-chip adaptive beamforming / beam selection; host reads DOA_VALUE_RADIANS"
             ),
             "observation_age_s": round(self.age_s, 3),
             "observation_age_ms": int(round(self.age_s * 1000.0)),

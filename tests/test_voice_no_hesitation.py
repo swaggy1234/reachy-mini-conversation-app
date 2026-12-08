@@ -8,9 +8,15 @@ from reachy_mini_conversation_app.attention.voice_orient_policy import evaluate_
 
 def _weak_event():
     return SimpleNamespace(
-        target_kind="offscreen_voice", reason="weak_interval_doa", correlation_reason="without_speech_flag",
-        doa_fresh_for_speech=False, speech_detected_doa=False, doa_angle_rad=math.radians(40),
-        doa_sample_count=1, speech_sample_count=0, doa_angle_span_rad=1.2,
+        target_kind="offscreen_voice",
+        reason="weak_interval_doa",
+        correlation_reason="without_speech_flag",
+        doa_fresh_for_speech=False,
+        speech_detected_doa=False,
+        doa_angle_rad=math.radians(40),
+        doa_sample_count=1,
+        speech_sample_count=0,
+        doa_angle_span_rad=1.2,
     )
 
 

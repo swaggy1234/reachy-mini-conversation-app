@@ -93,8 +93,14 @@ def test_stationary_launch_runs_worker_without_any_motion_writes() -> None:
     assert all(
         getattr(robot, method).call_count == 0
         for method in (
-            "set_target", "goto_target", "goto_sleep", "wake_up", "enable_motors",
-            "disable_wobbling", "stop_head_tracking", "set_automatic_body_yaw",
+            "set_target",
+            "goto_target",
+            "goto_sleep",
+            "wake_up",
+            "enable_motors",
+            "disable_wobbling",
+            "stop_head_tracking",
+            "set_automatic_body_yaw",
         )
     )
 
@@ -159,21 +165,24 @@ def test_head_tracking_uses_app_controller_while_speaking() -> None:
     assert robot.stop_head_tracking.call_count == 2
 
 
-@pytest.mark.parametrize(("fault", "expected"), (
-    (None, "settled_candidate"),
-    ("no_robot_hold", "robot_side_hold_unavailable"),
-    ("no_pose", "preflight_rejected"),
-    ("stale", "stale_head_feedback"),
-    ("different_epoch", "stale_head_feedback"),
-    ("camera", "stale_sdk_camera"),
-    ("undertracking", "tracking_error"),
-    ("not_settled", "settle_timeout"),
-    ("reverse", "unexpected_head_yaw"),
-    ("tilt", "unexpected_head_tilt"),
-    ("body", "unexpected_body_yaw"),
-    ("write", "control_or_feedback_error"),
-    ("operator_stop", "stop_motion"),
-))
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    (
+        (None, "settled_candidate"),
+        ("no_robot_hold", "robot_side_hold_unavailable"),
+        ("no_pose", "preflight_rejected"),
+        ("stale", "stale_head_feedback"),
+        ("different_epoch", "stale_head_feedback"),
+        ("camera", "stale_sdk_camera"),
+        ("undertracking", "tracking_error"),
+        ("not_settled", "settle_timeout"),
+        ("reverse", "unexpected_head_yaw"),
+        ("tilt", "unexpected_head_tilt"),
+        ("body", "unexpected_body_yaw"),
+        ("write", "control_or_feedback_error"),
+        ("operator_stop", "stop_motion"),
+    ),
+)
 def test_supervised_head_test_holds_on_abort_and_never_repeats(monkeypatch, fault, expected) -> None:
     """Exercise submission, measured feedback, emergency stop, and the one-test latch."""
     from reachy_mini.io.protocol import MotorControlMode
@@ -185,9 +194,15 @@ def test_supervised_head_test_holds_on_abort_and_never_repeats(monkeypatch, faul
     robot.client.get_status.return_value.state = "running"
     robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
     robot.client.get_status.return_value.backend_status.control_loop_stats = (
-        {} if fault == "no_robot_hold" else {"sdk_target_lease": {
-            "protocol": 2, "state": "CONTROL_HEALTHY", "manual_recovery_required": False,
-        }}
+        {}
+        if fault == "no_robot_hold"
+        else {
+            "sdk_target_lease": {
+                "protocol": 2,
+                "state": "CONTROL_HEALTHY",
+                "manual_recovery_required": False,
+            }
+        }
     )
     manager = MovementManager(robot, supervised_head_test=True)
     people = PeopleGaze(robot=robot, movement_manager=manager)
@@ -231,6 +246,7 @@ def test_supervised_head_test_holds_on_abort_and_never_repeats(monkeypatch, faul
             elif fault == "write":
                 robot.set_target.side_effect = ConnectionError("lost SDK control")
             elif fault == "operator_stop":
+
                 class LocalTestServer(ThreadingHTTPServer):
                     def __init__(self, address, handler):
                         super().__init__((address[0], 0), handler)
@@ -249,7 +265,8 @@ def test_supervised_head_test_holds_on_abort_and_never_repeats(monkeypatch, faul
                     people._preview.stop()
         if elapsed <= 0.4 or fault != "stale":
             feedback.observe(
-                clock[0], create_head_pose(yaw=measured_yaw, pitch=pitch, degrees=False),
+                clock[0],
+                create_head_pose(yaw=measured_yaw, pitch=pitch, degrees=False),
                 epoch=10.4 if elapsed > 0.4 and fault == "different_epoch" else None,
             )
         manager._poll_signals(clock[0])
@@ -738,8 +755,13 @@ def test_supervised_shadow_rejects_tracking_and_idle_motion() -> None:
 
 @pytest.mark.parametrize(
     "mode,active,exclusive",
-    [("off", False, False), ("shadow", False, False), ("face", True, False),
-     ("voice", True, True), ("social", True, True)],
+    [
+        ("off", False, False),
+        ("shadow", False, False),
+        ("face", True, False),
+        ("voice", True, True),
+        ("social", True, True),
+    ],
 )
 def test_operator_mode_sets_exactly_one_worker_owner(mode, active, exclusive):
     from reachy_mini.io.protocol import MotorControlMode
@@ -800,7 +822,9 @@ def test_operator_offscreen_turn_shares_voice_owner_and_expires_before_write():
     assert manager.publish_world_gaze(0.7, offscreen_frame_at=now)["decision"] == "reject_offscreen_gate_closed"
     manager.request_gaze_mode("voice", offscreen=True)
     manager._poll_signals(now)
-    assert manager.publish_world_gaze(0.7, offscreen_frame_at=now - 0.7)["decision"] == "reject_stale_camera_or_gesture"
+    assert (
+        manager.publish_world_gaze(0.7, offscreen_frame_at=now - 0.7)["decision"] == "reject_stale_camera_or_gesture"
+    )
     assert manager.publish_world_gaze(0.7, offscreen_frame_at=now)["decision"] == "reject_stale_head_feedback"
     assert manager.publish_world_gaze(0.7, offscreen_frame_at=now, offscreen_measured_yaw=lambda: 0.0)["published"]
     manager.clear_tracking_aim(preserve_offscreen=True)
@@ -873,7 +897,7 @@ def test_offscreen_turn_cancels_if_feedback_expires_before_motor_write(mode):
 @pytest.mark.parametrize("loss", ("stale", "epoch_changed", "sdk_write_failed"))
 def test_voice_feedback_loss_discards_motion_and_requires_explicit_rearm(loss):
     """Preserve the latch through feedback recovery and never replay the submitted target."""
-    from reachy_mini.io.protocol import MotorControlMode, StopMoveCmd
+    from reachy_mini.io.protocol import StopMoveCmd, MotorControlMode
 
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
@@ -886,7 +910,9 @@ def test_voice_feedback_loss_discards_motion_and_requires_explicit_rearm(loss):
     manager.set_motion_feedback_source(lambda _now: sample[0])
     manager.request_gaze_mode("voice", offscreen=True)
     manager._poll_signals(clock[0])
-    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)["published"]
+    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)[
+        "published"
+    ]
     old_pose = (create_head_pose(yaw=4).astype(np.float32), (0.0, 0.0), 0.0)
     manager._issue_control_command(*old_pose)
     move = GotoQueueMove(target_head_pose=create_head_pose(yaw=15))
@@ -931,7 +957,9 @@ def test_voice_feedback_loss_discards_motion_and_requires_explicit_rearm(loss):
     manager._poll_signals(clock[0])
     assert manager.get_status()["motion_fault"] is None
     assert manager._tracking_observation is None
-    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)["published"]
+    assert manager.publish_world_gaze(0.3, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: 0.0)[
+        "published"
+    ]
 
 
 def test_motor_sample_requires_new_joint_and_pose_messages():
@@ -968,8 +996,9 @@ def test_sdk_feedback_retains_received_pairs_and_invalidates_a_joint_gap(monkeyp
     sdk = MagicMock()
     feedback = HeadPoseFeedback()
     unsubscribe = feedback.subscribe_sdk(sdk)
-    joints = JointPositionsMsg(type="joint_positions", head_joint_positions=[0.15] + [0.0] * 6,
-                               antennas_joint_positions=[0.1, -0.2])
+    joints = JointPositionsMsg(
+        type="joint_positions", head_joint_positions=[0.15] + [0.0] * 6, antennas_joint_positions=[0.1, -0.2]
+    )
     pose = HeadPoseMsg(type="head_pose", head_pose=np.eye(4).tolist())
 
     sdk._dispatch(joints)
@@ -1012,9 +1041,16 @@ def test_feedback_gap_is_logged_when_epoch_advances(caplog: pytest.LogCaptureFix
 @pytest.mark.parametrize(
     "outcome",
     (
-        "handoff", "left_handoff", "outside_envelope", "left_outside_envelope", "timeout",
-        "moved_during_gap", "gap_before_wake", "stale_after_wake",
-        "camera_gap_before_wake", "camera_stale_after_wake",
+        "handoff",
+        "left_handoff",
+        "outside_envelope",
+        "left_outside_envelope",
+        "timeout",
+        "moved_during_gap",
+        "gap_before_wake",
+        "stale_after_wake",
+        "camera_gap_before_wake",
+        "camera_stale_after_wake",
     ),
 )
 def test_supervised_voice_trial_arms_with_pcm_and_limits_one_wake_and_handoff(outcome):
@@ -1084,15 +1120,20 @@ def test_supervised_voice_trial_arms_with_pcm_and_limits_one_wake_and_handoff(ou
         camera[0] = True
         tick()
         assert worker.get_status()["voice_trial_result"] == "armed"
-    path = "handoff" if outcome in {"gap_before_wake", "stale_after_wake", "camera_gap_before_wake",
-                                    "camera_stale_after_wake"} else outcome
+    path = (
+        "handoff"
+        if outcome in {"gap_before_wake", "stale_after_wake", "camera_gap_before_wake", "camera_stale_after_wake"}
+        else outcome
+    )
 
     speech_at = clock[0]
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert not worker.trial_accepts_wake(clock[0], reserve=True)
     result = worker.publish_world_gaze(
-        math.radians(45 * side), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(45 * side),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured[0][1, 0], measured[0][0, 0]),
     )
     assert result["published"] and result["commanded_yaw_deg"] == pytest.approx(2.0 + 5.0 * side)
@@ -1139,16 +1180,26 @@ def test_supervised_voice_trial_arms_with_pcm_and_limits_one_wake_and_handoff(ou
         worker.update_tracking_faces(faces, clock[0], preferred_person=7, group_selected=True, operator_mode="voice")
         assert worker.get_status()["voice_trial_result"] == "seeking"
         worker.update_tracking_faces(
-            faces, clock[0], preferred_person=7, group_selected=True, operator_mode="voice", matched_wake_caller=True,
+            faces,
+            clock[0],
+            preferred_person=7,
+            group_selected=True,
+            operator_mode="voice",
+            matched_wake_caller=True,
         )
         if path == "handoff":
             assert worker.get_status()["voice_trial_result"] == "face_handoff"
     for _ in range(125):
         worker.refresh_offscreen_camera(clock[0])
         tick()
-    assert worker.get_status()["voice_trial_result"] == {
-        "handoff": "face_handoff_settled", "outside_envelope": "caller_outside_trial_envelope", "timeout": "no_face_within_trial_envelope",
-    }[path]
+    assert (
+        worker.get_status()["voice_trial_result"]
+        == {
+            "handoff": "face_handoff_settled",
+            "outside_envelope": "caller_outside_trial_envelope",
+            "timeout": "no_face_within_trial_envelope",
+        }[path]
+    )
     for call in robot.set_target.call_args_list:
         command = call.kwargs["head"]
         yaw = math.degrees(math.atan2(command[1, 0], command[0, 0]))
@@ -1194,7 +1245,10 @@ def test_voice_orientation_completion_requires_measured_settling(monkeypatch):
     manager.request_gaze_mode("voice", offscreen=True)
     manager._poll_signals(clock[0])
     assert manager.publish_world_gaze(
-        math.radians(-5), hold_s=4, offscreen_frame_at=clock[0], offscreen_measured_yaw=lambda: measured[0],
+        math.radians(-5),
+        hold_s=4,
+        offscreen_frame_at=clock[0],
+        offscreen_measured_yaw=lambda: measured[0],
     )["published"]
     assert not manager.get_status()["voice_orientation_reached"]
     for tick in range(145):
@@ -1264,7 +1318,9 @@ def test_offscreen_trajectory_uses_fresh_camera_without_retargeting(monkeypatch,
         assert manager.get_status()["gaze_rejection"] == "offscreen_tracking_error"
 
 
-def _coordinated_orient_worker(orient_deg, *, start_yaw_deg=44.7, start_body_deg=30.6, step_deg=15.0, body_follows=True):
+def _coordinated_orient_worker(
+    orient_deg, *, start_yaw_deg=44.7, start_body_deg=30.6, step_deg=15.0, body_follows=True
+):
     """Build a supervised coordinated worker whose measured pose follows its own commands."""
     from reachy_mini.io.protocol import MotorControlMode
 
@@ -1276,12 +1332,18 @@ def _coordinated_orient_worker(orient_deg, *, start_yaw_deg=44.7, start_body_deg
     clock = [10.0]
     measured = {"head": base, "body": math.radians(start_body_deg)}
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
-        trial_step_rad=math.radians(step_deg), orient_test_rad=math.radians(orient_deg),
+        robot,
+        TrackingSettings(settle_time=0),
+        supervised_voice_trial=True,
+        coordinated_body=True,
+        trial_step_rad=math.radians(step_deg),
+        orient_test_rad=math.radians(orient_deg),
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
-        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
+        lambda now: MeasuredHeadPose(
+            now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2))
+        )
     )
 
     def tick():
@@ -1344,7 +1406,10 @@ def test_coordinated_orient_test_rejects_out_of_reach_target_without_motion():
 
     body_limit = math.degrees(_BODY_YAW_LIMIT_RAD)
     worker, robot, tick, _measured, _base = _coordinated_orient_worker(
-        15.0, start_yaw_deg=body_limit + 48.0, start_body_deg=body_limit, step_deg=15.0,
+        15.0,
+        start_yaw_deg=body_limit + 48.0,
+        start_body_deg=body_limit,
+        step_deg=15.0,
     )
     for _ in range(5):
         tick()
@@ -1393,13 +1458,19 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     measured = {"head": base, "body": math.radians(start_body)}
     feedback_on = [True]
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        robot,
+        TrackingSettings(settle_time=0.35),
+        supervised_voice_trial=True,
+        coordinated_body=True,
         trial_step_rad=math.radians(90),
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
-        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
-        if feedback_on[0] else None
+        lambda now: (
+            MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
+            if feedback_on[0]
+            else None
+        )
     )
 
     def tick():
@@ -1445,7 +1516,9 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     result = worker.publish_world_gaze(
-        math.radians(bearing), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(bearing),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )
     assert result["published"] and result["commanded_yaw_deg"] == pytest.approx(gaze)
@@ -1489,7 +1562,11 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     face_yaw = [gaze + side * 6.0]
     robot.look_at_image.side_effect = lambda *_a, **_k: create_head_pose(yaw=face_yaw[0])
     worker.update_tracking_faces(
-        [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="voice",
+        [(7, 400, 200)],
+        clock[0],
+        preferred_person=7,
+        group_selected=True,
+        operator_mode="voice",
         matched_wake_caller=True,
     )
     status = worker.get_status()
@@ -1500,7 +1577,11 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     for step in range(300):
         face_yaw[0] = gaze + side * (6.0 + min(15.0, step * 0.1))
         worker.update_tracking_faces(
-            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+            [(7, 400, 200)],
+            clock[0],
+            preferred_person=7,
+            group_selected=True,
+            operator_mode="social",
         )
         tick()
     assert worker.get_status()["motion_fault"] is None
@@ -1511,14 +1592,22 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     calls, stall = robot.set_target.call_count, clock[0]
     while clock[0] - stall < 5.0:
         worker.update_tracking_faces(
-            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+            [(7, 400, 200)],
+            clock[0],
+            preferred_person=7,
+            group_selected=True,
+            operator_mode="social",
         )
         tick()
     assert worker.get_status()["motion_fault"] is None and robot.set_target.call_count == calls
     feedback_on[0] = True
     for _ in range(20):
         worker.update_tracking_faces(
-            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+            [(7, 400, 200)],
+            clock[0],
+            preferred_person=7,
+            group_selected=True,
+            operator_mode="social",
         )
         tick()
     assert worker.get_status()["motion_fault"] is None
@@ -1578,12 +1667,19 @@ def test_audio_oriented_turn_during_camera_stall_still_stops_on_motor_feedback(f
     clock, camera, feedback = [10.0], [True], [True]
     measured = {"head": base, "body": 0.0}
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        robot,
+        TrackingSettings(settle_time=0.35),
+        supervised_voice_trial=True,
+        coordinated_body=True,
         trial_step_rad=math.radians(90),
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
-        lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2))) if feedback[0] else None
+        lambda now: (
+            MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
+            if feedback[0]
+            else None
+        )
     )
 
     def tick():
@@ -1607,7 +1703,9 @@ def test_audio_oriented_turn_during_camera_stall_still_stops_on_motor_feedback(f
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(70), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(70),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     for _ in range(50):
@@ -1641,13 +1739,19 @@ def _armed_coordinated_listener():
     measured = {"head": base, "body": 0.0}
     epoch = [1.0]
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
+        robot,
+        TrackingSettings(settle_time=0.35),
+        supervised_voice_trial=True,
+        coordinated_body=True,
         trial_step_rad=math.radians(90),
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
-        lambda now: MeasuredHeadPose(now, measured["head"], epoch[0], measured["body"], measured.get("antennas", (0.1, -0.2)))
-        if feedback[0] else None
+        lambda now: (
+            MeasuredHeadPose(now, measured["head"], epoch[0], measured["body"], measured.get("antennas", (0.1, -0.2)))
+            if feedback[0]
+            else None
+        )
     )
 
     def tick():
@@ -1683,7 +1787,9 @@ def test_feedback_gap_during_pending_wake_holds_then_turns_after_reverified_feed
     assert robot.set_target.call_count == calls
     # A wake cannot move the robot without fresh feedback.
     assert not worker.publish_world_gaze(
-        math.radians(60), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(60),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: None,
     )["published"]
     assert robot.set_target.call_count == calls
@@ -1692,7 +1798,9 @@ def test_feedback_gap_during_pending_wake_holds_then_turns_after_reverified_feed
     tick()
     assert worker.get_status()["voice_trial_result"] == "armed"
     result = worker.publish_world_gaze(
-        math.radians(60), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(60),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )
     assert result["published"]
@@ -1791,8 +1899,12 @@ def test_continuous_follow_voice_never_clears_a_motion_fault_without_operator_an
     clock = [10.0]
     feedback = [True]
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
-        trial_step_rad=math.radians(45), continuous_follow_voice=True,
+        robot,
+        TrackingSettings(settle_time=0),
+        supervised_voice_trial=True,
+        coordinated_body=True,
+        trial_step_rad=math.radians(45),
+        continuous_follow_voice=True,
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
@@ -1837,8 +1949,12 @@ def test_only_a_lost_connection_fault_clears_itself_after_verified_recovery():
     clock = [10.0]
     feedback = [True]
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
-        trial_step_rad=math.radians(45), continuous_follow_voice=True,
+        robot,
+        TrackingSettings(settle_time=0),
+        supervised_voice_trial=True,
+        coordinated_body=True,
+        trial_step_rad=math.radians(45),
+        continuous_follow_voice=True,
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
@@ -1896,12 +2012,18 @@ def _continuous_worker(start_yaw_deg: float, start_body_deg: float, camera_fresh
     clock = [10.0]
     measured = {"head": base, "body": math.radians(start_body_deg)}
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
-        trial_step_rad=math.radians(90), continuous_follow_voice=True,
+        robot,
+        TrackingSettings(settle_time=0.35),
+        supervised_voice_trial=True,
+        coordinated_body=True,
+        trial_step_rad=math.radians(90),
+        continuous_follow_voice=True,
     )
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
-        lambda now: MeasuredHeadPose(now, measured["head"], 1.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
+        lambda now: MeasuredHeadPose(
+            now, measured["head"], 1.0, measured["body"], measured.get("antennas", (0.1, -0.2))
+        )
     )
 
     def tick(n=1):
@@ -1958,7 +2080,9 @@ def test_continuous_no_face_timeout_is_not_a_fault_and_listens_again():
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(40),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     seen = set()
@@ -2015,7 +2139,9 @@ def _woken_from_sunk_head(target_deg=40.0):
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(target_deg), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(target_deg),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     return worker, robot, clock, measured, tick
@@ -2060,8 +2186,11 @@ def test_unexpected_head_tilt_still_stops_a_woken_turn(monkeypatch, curious):
     # The head drifts 5° in roll away from every recent command: the envelope stops the turn.
     worker.set_motion_feedback_source(
         lambda now: MeasuredHeadPose(
-            now, robot.set_target.call_args.kwargs["head"] @ create_head_pose(roll=5, degrees=True), 1.0,
-            robot.set_target.call_args.kwargs["body_yaw"], (0.1, -0.2),
+            now,
+            robot.set_target.call_args.kwargs["head"] @ create_head_pose(roll=5, degrees=True),
+            1.0,
+            robot.set_target.call_args.kwargs["body_yaw"],
+            (0.1, -0.2),
         )
     )
     tick(5)
@@ -2104,7 +2233,9 @@ def test_turn_recentres_a_head_left_off_to_the_side(monkeypatch):
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(40),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     tick(200)  # 4 s
@@ -2121,8 +2252,13 @@ def _auto_arm_worker(**kwargs):
     robot.client.get_status.return_value.state = "running"
     robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
     worker = MovementManager(
-        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
-        trial_step_rad=math.radians(90), continuous_follow_voice=True, **kwargs,
+        robot,
+        TrackingSettings(settle_time=0),
+        supervised_voice_trial=True,
+        coordinated_body=True,
+        trial_step_rad=math.radians(90),
+        continuous_follow_voice=True,
+        **kwargs,
     )
     worker._now = lambda: 10.0
     worker.set_motion_feedback_source(lambda now: MeasuredHeadPose(now, create_head_pose(), 0.0, 0.0, (0.0, 0.0)))
@@ -2210,7 +2346,9 @@ def test_world_aim_moves_toward_a_remembered_bearing_only_after_the_handoff():
     # During an unfinished voice turn the remembered-audience aim is refused.
     assert not worker.update_tracking_world(-100, math.radians(-30), 10.0, group_selected=True, operator_mode="social")
     worker._voice_trial_graduated = True
-    assert not worker.update_tracking_world(-100, math.radians(-30), 10.0, group_selected=False, operator_mode="social")
+    assert not worker.update_tracking_world(
+        -100, math.radians(-30), 10.0, group_selected=False, operator_mode="social"
+    )
     assert worker.update_tracking_world(-100, math.radians(-30), 10.0, group_selected=True, operator_mode="social")
     assert worker._tracking_observation[:3] == (-100, pytest.approx(math.radians(-30)), 0.0)
     worker._motion_fault = "feedback_lost"
@@ -2224,7 +2362,9 @@ def test_feedback_gap_resume_still_stops_if_the_returned_pose_is_wrong():
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(60), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(60),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     for _ in range(30):
@@ -2272,8 +2412,14 @@ def test_recentre_from_a_steeply_pitched_head_levels_it_and_tolerates_sag():
     measured["head"] = base
     robot.get_current_head_pose.return_value = base
     worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
-    sag = np.array(((math.cos(math.radians(-2.5)), 0, math.sin(math.radians(-2.5)), 0), (0, 1, 0, 0),
-                    (-math.sin(math.radians(-2.5)), 0, math.cos(math.radians(-2.5)), 0), (0, 0, 0, 1)))
+    sag = np.array(
+        (
+            (math.cos(math.radians(-2.5)), 0, math.sin(math.radians(-2.5)), 0),
+            (0, 1, 0, 0),
+            (-math.sin(math.radians(-2.5)), 0, math.cos(math.radians(-2.5)), 0),
+            (0, 0, 0, 1),
+        )
+    )
     pitches = []
     for _ in range(3000):
         before = robot.set_target.call_count
@@ -2303,7 +2449,9 @@ def test_turn_measured_yaw_blip_after_a_gap_holds_then_resumes_without_a_fault()
     clock[0] += 0.02
     blip = [False]
     assert worker.publish_world_gaze(
-        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(40),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: None if blip[0] else math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     for _ in range(30):
@@ -2327,7 +2475,9 @@ def test_turn_that_stalls_short_of_the_bearing_still_looks_around():
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(65), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(65),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     c, s = math.cos(math.radians(-4.5)), math.sin(math.radians(-4.5))  # Parks past the 4° "arrived" band.
@@ -2350,14 +2500,19 @@ def test_turn_that_stalls_short_of_the_bearing_still_looks_around():
         if trial is not None and trial.scan_started is not None:
             break
     trial = worker._voice_trial
-    assert trial is not None and trial.scan_started is not None, (yaws[-1], worker.get_status()["voice_trial_result"], worker.get_status()["motion_fault"])
+    assert trial is not None and trial.scan_started is not None, (
+        yaws[-1],
+        worker.get_status()["voice_trial_result"],
+        worker.get_status()["motion_fault"],
+    )
     assert worker.get_status()["motion_fault"] is None
 
 
 def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
     """The array reads 0-180°: a voice 150° behind-left reads as 30° front-left. After one full look-around
     at 30° with nobody there, the turn re-aims at the mirror (150°) without a fault, keeping the body within
-    90° (live 2026-12-07: the base stalled near the 110° limit) and letting the head cover the rest."""
+    90° (live 2026-12-07: the base stalled near the 110° limit) and letting the head cover the rest.
+    """
     from reachy_mini_conversation_app.moves import _MIRROR_BODY_LIMIT_RAD
 
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
@@ -2366,7 +2521,9 @@ def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(30), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(30),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     mirrored_at, peak_body = None, 0.0
@@ -2389,7 +2546,8 @@ def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
 
 def test_wake_straight_ahead_with_nobody_in_view_turns_around():
     """Live 2026-12-07 14:00: "Hey Reachy" read as straight ahead (the array cannot tell front from back) with no
-    face in view, and the wake ended without a turn. It now turns around, the body staying within 90°."""
+    face in view, and the wake ended without a turn. It now turns around, the body staying within 90°.
+    """
     from reachy_mini_conversation_app.moves import _MIRROR_BODY_LIMIT_RAD
 
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
@@ -2399,7 +2557,9 @@ def test_wake_straight_ahead_with_nobody_in_view_turns_around():
     clock[0] += 0.02
     current = math.atan2(measured["head"][1, 0], measured["head"][0, 0])
     result = worker.publish_world_gaze(
-        current + math.radians(1), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        current + math.radians(1),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
         nobody_in_view=True,
     )
@@ -2423,7 +2583,9 @@ def test_wake_straight_ahead_with_someone_in_view_does_not_turn_around():
     clock[0] += 0.02
     current = math.atan2(measured["head"][1, 0], measured["head"][0, 0])
     result = worker.publish_world_gaze(
-        current + math.radians(1), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        current + math.radians(1),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )
     trial = worker._voice_trial
@@ -2447,6 +2609,7 @@ def _sagging_worker(start_z_m: float = -0.0044):
             if robot.set_target.call_count > before:
                 measured["head"] = measured["head"].copy()
                 measured["head"][2, 3] = float(robot.set_target.call_args.kwargs["head"][2, 3]) - _SAG_M
+
     sagging_tick()
     assert worker.get_status()["voice_trial_result"] == "armed"
     return worker, robot, clock, measured, sagging_tick
@@ -2457,7 +2620,9 @@ def _wake_cycle(worker, clock, measured, tick):
     assert worker.trial_accepts_wake(speech_at, reserve=True)
     clock[0] += 0.02
     assert worker.publish_world_gaze(
-        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        math.radians(40),
+        offscreen_frame_at=clock[0],
+        offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
     seen = set()
@@ -2495,12 +2660,15 @@ def test_without_the_fix_the_sagging_head_ratchets_down(monkeypatch):
     assert all(b < a - 0.001 for a, b in zip(heights, heights[1:]))
 
 
-@pytest.mark.parametrize(("measured_z", "expected"), [
-    (-0.0060, -0.0044),  # Sagged 1.6 mm: keep the held height.
-    (-0.0044, -0.0044),  # No sag.
-    (-0.0200, -0.0200),  # Dropped far more than sag: the posture changed; adopt the measured height.
-    (0.0000, 0.0000),    # Rose (wake_up, a hand lift): adopt the measured height.
-])
+@pytest.mark.parametrize(
+    ("measured_z", "expected"),
+    [
+        (-0.0060, -0.0044),  # Sagged 1.6 mm: keep the held height.
+        (-0.0044, -0.0044),  # No sag.
+        (-0.0200, -0.0200),  # Dropped far more than sag: the posture changed; adopt the measured height.
+        (0.0000, 0.0000),  # Rose (wake_up, a hand lift): adopt the measured height.
+    ],
+)
 def test_arm_start_height_only_corrects_sag(measured_z, expected):
     worker = MovementManager(MagicMock(), TrackingSettings(), supervised_voice_trial=True)
     worker._arm_height_m = -0.0044
