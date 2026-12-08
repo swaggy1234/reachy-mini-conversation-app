@@ -2428,3 +2428,129 @@ def test_wake_straight_ahead_with_someone_in_view_does_not_turn_around():
     )
     trial = worker._voice_trial
     assert not result["published"] or (trial is not None and abs(math.degrees(trial.target_yaw - current)) < 12)
+
+
+# --- Neck-height ratchet (live 2026-12-08: commanded z -4.4 → -8.8 → -15.0 → -16.9 mm in one session) ---
+
+_SAG_M = 0.0016  # The robot's head sits ~1.6 mm below the commanded height under load.
+
+
+def _sagging_worker(start_z_m: float = -0.0044):
+    worker, robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
+    measured["head"] = measured["head"].copy()
+    measured["head"][2, 3] = start_z_m
+
+    def sagging_tick(n=1):
+        for _ in range(n):
+            before = robot.set_target.call_count
+            tick()
+            if robot.set_target.call_count > before:
+                measured["head"] = measured["head"].copy()
+                measured["head"][2, 3] = float(robot.set_target.call_args.kwargs["head"][2, 3]) - _SAG_M
+    sagging_tick()
+    assert worker.get_status()["voice_trial_result"] == "armed"
+    return worker, robot, clock, measured, sagging_tick
+
+
+def _wake_cycle(worker, clock, measured, tick):
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    assert worker.publish_world_gaze(
+        math.radians(40), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )["published"]
+    seen = set()
+    for _ in range(3000):
+        tick()
+        seen.add(worker.get_status()["voice_trial_result"])
+        if "no_face_within_trial_envelope" in seen and worker.get_status()["voice_trial_result"] == "armed":
+            return
+    raise AssertionError(f"cycle did not re-arm: {seen}")
+
+
+def test_follow_voice_keeps_its_commanded_height_across_repeated_wakes():
+    """Repeated wakes with a sagging head: every ARM holds the first ARM's height instead of ratcheting down."""
+    worker, robot, clock, measured, tick = _sagging_worker()
+    first = worker._arm_height_m
+    assert first is not None and math.isclose(first, -0.0044, abs_tol=1e-6)
+    for _ in range(4):
+        _wake_cycle(worker, clock, measured, tick)
+        assert math.isclose(worker._arm_height_m, first, abs_tol=1e-6)
+        tick(5)
+        assert math.isclose(float(robot.set_target.call_args.kwargs["head"][2, 3]), first, abs_tol=1e-6)
+    assert worker.get_status()["motion_fault"] is None
+
+
+def test_without_the_fix_the_sagging_head_ratchets_down(monkeypatch):
+    """Regression guard: with the held height disabled the old behaviour (adopt the measured height) returns."""
+    import reachy_mini_conversation_app.moves as moves
+
+    monkeypatch.setattr(moves, "_ARM_HEIGHT_SAG_TOLERANCE_M", -1.0)
+    worker, _robot, clock, measured, tick = _sagging_worker()
+    heights = [worker._arm_height_m]
+    for _ in range(3):
+        _wake_cycle(worker, clock, measured, tick)
+        heights.append(worker._arm_height_m)
+    assert all(b < a - 0.001 for a, b in zip(heights, heights[1:]))
+
+
+@pytest.mark.parametrize(("measured_z", "expected"), [
+    (-0.0060, -0.0044),  # Sagged 1.6 mm: keep the held height.
+    (-0.0044, -0.0044),  # No sag.
+    (-0.0200, -0.0200),  # Dropped far more than sag: the posture changed; adopt the measured height.
+    (0.0000, 0.0000),    # Rose (wake_up, a hand lift): adopt the measured height.
+])
+def test_arm_start_height_only_corrects_sag(measured_z, expected):
+    worker = MovementManager(MagicMock(), TrackingSettings(), supervised_voice_trial=True)
+    worker._arm_height_m = -0.0044
+    pose = create_head_pose(yaw=20.0, pitch=-7.0, roll=3.0, mm=True)
+    pose[2, 3] = measured_z
+    start = worker._arm_start_head(pose)
+    assert math.isclose(float(start[2, 3]), expected, abs_tol=1e-6)
+    np.testing.assert_allclose(start[:3, :3], pose[:3, :3], atol=1e-6)  # Rotation stays measured.
+    np.testing.assert_allclose(start[:2, 3], pose[:2, 3], atol=1e-6)
+
+
+def test_first_arm_and_nonfinite_height_use_the_measured_pose():
+    worker = MovementManager(MagicMock(), TrackingSettings(), supervised_voice_trial=True)
+    pose = create_head_pose(yaw=0.0, mm=True)
+    pose[2, 3] = -0.007
+    assert math.isclose(float(worker._arm_start_head(pose)[2, 3]), -0.007, abs_tol=1e-6)
+    worker._arm_height_m = -0.004
+    pose[2, 3] = math.nan
+    assert math.isnan(float(worker._arm_start_head(pose)[2, 3]))
+
+
+def test_motion_fault_clears_the_held_height():
+    worker, _robot, clock, _measured, _tick = _sagging_worker()
+    assert worker._arm_height_m is not None
+    with worker._status_lock:
+        worker._latch_motion_fault("unexpected_trial_pose", clock[0])
+    assert worker._arm_height_m is None and worker.get_status()["motion_fault"] == "unexpected_trial_pose"
+
+
+def test_stale_feedback_rejects_the_arm_without_touching_the_held_height():
+    worker, robot, clock, measured, tick = _sagging_worker()
+    held = worker._arm_height_m
+    worker.set_motion_feedback_source(lambda now: None)
+    with worker._status_lock:
+        worker._voice_trial = None
+        worker._voice_trial_result = "idle"
+    calls = robot.set_target.call_count
+    worker._handle_command("voice_trial_arm", (lambda _n: True, lambda _n: True), clock[0])
+    assert worker.get_status()["voice_trial_result"] != "armed"
+    assert worker._arm_height_m == held and robot.set_target.call_count == calls
+
+
+def test_operator_stop_clears_the_held_height():
+    """STOP (gaze mode off) ends the trial with a fault; the next ARM starts from the measured posture."""
+    worker, _robot, clock, measured, tick = _sagging_worker()
+    assert math.isclose(worker._arm_height_m, -0.0044, abs_tol=1e-6)
+    measured["head"] = measured["head"].copy()
+    measured["head"][2, 3] = -0.0060  # Sagged by 1.6 mm: a plain re-ARM would keep -4.4 mm.
+    worker.request_gaze_mode("off")
+    worker._handle_command(*worker._command_queue.get_nowait(), clock[0])
+    assert worker._arm_height_m is None and worker.get_status()["voice_trial_result"] == "operator_stop"
+    tick()  # Continuous mode re-ARMs from the measured posture.
+    assert math.isclose(worker._arm_height_m, -0.0060, abs_tol=1e-6)

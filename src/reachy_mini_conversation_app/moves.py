@@ -135,6 +135,13 @@ _SCAN_STALL_S = 0.8  # The head made no progress for this long near the bearing:
 _SCAN_STALL_RAD = math.radians(10)
 # While parked and listening the head settles ~2-3° under load (live 13:06:35 reset the listener twice).
 _LISTEN_POSE_TOLERANCE_RAD = math.radians(4)
+# Neck-height ratchet (live 2026-12-08: commanded z -4.4 → -8.8 → -15.0 → -16.9 mm over one session): each ARM
+# took the *measured* height, which sags under load, as the height to hold. ARM now keeps the height it last
+# commanded while the measured head is only sagging below it by at most this much; a larger drop, any rise
+# (wake_up, a hand lift), a fault or a mode change re-adopts the measured height. Height is not part of the
+# tilt check, and only height is restored (rotation stays measured so every existing pose check is unchanged).
+_ARM_HEIGHT_SAG_TOLERANCE_M = 0.006
+_ARM_HEIGHT_RISE_TOLERANCE_M = 0.0015
 _WAKE_WINDOW_S = 6.0  # A wake must be submitted within this time of its speech start (doa_shadow lookback).
 _FACE_LOST_SEEN_S = 3.0  # Fresh detection frames without the face before tracking ends.
 _FACE_LOST_CAP_S = 15.0  # Camera stall cap: end tracking even without frames.
@@ -426,6 +433,7 @@ class MovementManager:
         self._detection_run_start = float("-inf")  # First frame of the current gap-free run of frames.
         self._redirect_speech_at: float | None = None  # A wake heard during gaze tracking re-arms for it.
         self._skip_recenter_once = False  # A failed re-centre listens from where it stopped instead.
+        self._arm_height_m: float | None = None  # Height the last Follow Voice ARM held (see the ratchet note).
         self._voice_trial_generation = 0
         self._fault_clear_probe: tuple[float, float, float] | None = None
         self._auto_clear_at = float("-inf")  # Last automatic recovery check after a lost connection.
@@ -906,6 +914,8 @@ class MovementManager:
         """Disarm permanently for this launch. Caller holds the status lock."""
         trial, self._voice_trial = self._voice_trial, None
         self._voice_trial_result = result
+        if result == "operator_stop":
+            self._arm_height_m = None  # STOP: the next ARM starts from the measured posture.
         if (
             trial is not None and trial.recenter and self._continuous and request_hold
             and not result.startswith(("daemon_motors", "sdk_set_target_failed", "movement_worker_stopped"))
@@ -1046,10 +1056,29 @@ class MovementManager:
         else:
             self._daemon_stop_submitted = True
 
+    def _arm_start_head(self, measured: NDArray[np.float64]) -> NDArray[np.float32]:
+        """ARM start pose: the measured pose, with the previously held height while the head only sagged."""
+        head = np.asarray(measured, dtype=np.float32).copy()
+        held = self._arm_height_m
+        z = float(head[2, 3])
+        if held is None or not math.isfinite(z):
+            return head
+        sag = held - z
+        if -_ARM_HEIGHT_RISE_TOLERANCE_M <= sag <= _ARM_HEIGHT_SAG_TOLERANCE_M:
+            if abs(sag) > 1e-4:
+                logger.info("Follow Voice ARM keeps the held height %.1f mm (measured %.1f mm, sag %.1f mm)",
+                            held * 1000, z * 1000, sag * 1000)
+            head[2, 3] = held
+        else:
+            logger.info("Follow Voice ARM adopts the measured height %.1f mm (held %.1f mm: posture changed)",
+                        z * 1000, held * 1000)
+        return head
+
     def _latch_motion_fault(self, reason: str, now: float) -> None:
         """Invalidate the active movement session. Caller holds the status lock."""
         self._motion_fault = self._gaze_rejection = reason
         self._motion_fault_at = now
+        self._arm_height_m = None  # After a fault the next ARM starts from the measured posture.
         self._motion_hold = "waiting_for_verified_feedback"
         self._daemon_stop_submitted = False
         self._tracking_generation += 1
@@ -1644,11 +1673,13 @@ class MovementManager:
             if not recenter and not room(self._trial_endpoint_ok(feedback, endpoint) for endpoint in endpoints):
                 self._voice_trial_result = "trial_envelope_outside_limits"
                 return
-            self._handle_command("trial_tracking", feedback.matrix, current_time)
+            start_head = self._arm_start_head(feedback.matrix)
+            self._handle_command("trial_tracking", start_head, current_time)
             if not self._head_tracking:
                 return
             self._handle_command("operator_exclusive", True, current_time)
-            start = (feedback.matrix.astype(np.float32), feedback.antennas, feedback.body_yaw)
+            start = (start_head, feedback.antennas, feedback.body_yaw)
+            self._arm_height_m = float(start_head[2, 3])
             with self._status_lock:
                 self._last_commanded_pose = self.state.last_primary_pose = start
                 self._motion_feedback_epoch = feedback.feedback_epoch
@@ -1838,6 +1869,7 @@ class MovementManager:
                 return
             self._handle_command("operator_exclusive", mode in {"voice", "social"}, current_time)
             self._operator_mode = mode
+            self._arm_height_m = None  # An operator mode change re-adopts the measured posture.
             self._operator_offscreen = physical and offscreen
             self._motion_feedback_epoch = feedback.feedback_epoch if feedback is not None else None
             if physical:
