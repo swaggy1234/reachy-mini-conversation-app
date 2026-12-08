@@ -31,6 +31,7 @@ ENDPOINTS = (
 
 
 def fetch(host: str, path: str, timeout: float = 5.0) -> tuple[int, Any]:
+    """GET a daemon endpoint and return its status code and decoded body."""
     url = f"http://{host}:8000{path}"
     req = urllib.request.Request(url, method="GET")
     try:
@@ -48,6 +49,7 @@ def fetch(host: str, path: str, timeout: float = 5.0) -> tuple[int, Any]:
 
 
 def main() -> None:
+    """Probe the robot daemon's health endpoints and print a report."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
     parser.add_argument("--json", action="store_true")

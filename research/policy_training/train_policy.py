@@ -96,6 +96,7 @@ def _num(value: object, default: float = 0.0) -> float:
 
 
 def features(row: dict) -> list[float]:
+    """Return the 31-value feature vector for one log row (faces, speech, motion, mode and state)."""
     faces = row.get("faces") or []
     fresh = [f for f in faces if f.get("fresh")]
     big = max(faces, key=lambda f: _num(f.get("area")), default=None)
@@ -133,6 +134,7 @@ def features(row: dict) -> list[float]:
 
 
 def load(log_dir: str) -> tuple[list[dict], list[dict], list[str]]:
+    """Load labelled rows with 30-s block ids, plus corrections and the log file list."""
     rows, corrections, files = [], [], sorted(glob.glob(os.path.join(os.path.expanduser(log_dir), "*.jsonl")))
     for path in files:
         start = None
@@ -155,6 +157,7 @@ def load(log_dir: str) -> tuple[list[dict], list[dict], list[str]]:
 
 
 def main() -> None:
+    """Train and test the random-forest policy baseline on a temporal block split and write metrics and charts."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--out", default=str(Path(__file__).parent / "results"))

@@ -16,6 +16,8 @@ from numpy.typing import NDArray
 
 @dataclass
 class DoASample:
+    """One DoA poll result from the daemon."""
+
     angle_rad: float | None
     speech_detected: bool
     ok: bool
@@ -27,6 +29,8 @@ class DoASample:
 
 @dataclass
 class VisionSample:
+    """One production-vision frame and overlay fetch result."""
+
     frame_bgr: NDArray[np.uint8] | None
     overlay: dict[str, Any]
     ok: bool
@@ -38,10 +42,12 @@ class DoAClient:
     """Poll Wireless daemon ``/api/state/doa`` (no SDK media session)."""
 
     def __init__(self, url: str, timeout_s: float = 0.8) -> None:
+        """Store the DoA endpoint URL and request timeout."""
         self.url = url.rstrip("/")
         self.timeout_s = timeout_s
 
     def sample(self) -> DoASample:
+        """Fetch and validate one DoA reading; return a failed sample on any error."""
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(self.url, method="GET")
@@ -68,10 +74,12 @@ class ProductionVisionBridge:
     """
 
     def __init__(self, base_url: str = "http://127.0.0.1:8765", timeout_s: float = 1.0) -> None:
+        """Store the production app base URL and request timeout."""
         self.base = base_url.rstrip("/")
         self.timeout_s = timeout_s
 
     def sample(self) -> VisionSample:
+        """Fetch the current overlay and raw frame; return a failed sample on any error."""
         t0 = time.perf_counter()
         try:
             overlay = self._get_json("/overlay.json")

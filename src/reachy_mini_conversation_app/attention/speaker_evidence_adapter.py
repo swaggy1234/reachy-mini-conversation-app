@@ -107,6 +107,7 @@ class SpeakerFaceEvidence:
     extras: dict[str, Any] = field(default_factory=dict)
 
     def to_policy_evidence(self) -> SpeakerEvidence:
+        """Return the policy ``SpeakerEvidence``; stale evidence becomes an empty, zero-confidence claim."""
         return SpeakerEvidence(
             track_id=self.track_id if self.fresh else None,
             source=self.source if self.fresh else "none",
@@ -116,6 +117,7 @@ class SpeakerFaceEvidence:
         )
 
     def as_log_dict(self) -> dict[str, Any]:
+        """Return the fields as a dict plus ``people_ids`` taken from ``extras["visible_ids"]``."""
         row = asdict(self)
         row["people_ids"] = list(self.extras.get("visible_ids", []))
         return row
@@ -318,7 +320,7 @@ class SpeakerEvidenceAdapter:
         offscreen: bool = False,
         audio_delay_s: float = 0.0,
     ) -> SpeakerFaceEvidence:
-        """Simulator entry: noisy claims only — never receives ground-truth speaker ids."""
+        """Build evidence from simulator claims (noisy only; never ground-truth speaker ids)."""
         visual = VisualObservation(
             people=tuple(people),
             timestamp_mono=now,

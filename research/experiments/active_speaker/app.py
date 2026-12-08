@@ -70,6 +70,8 @@ def _build_face_detector():
 
 
 class ASDExperiment:
+    """Run the DoA/face speaker-attribution loop and hold its latest state."""
+
     def __init__(
         self,
         *,
@@ -79,6 +81,7 @@ class ASDExperiment:
         enable_lrasd: bool,
         calibration: Calibration | None = None,
     ) -> None:
+        """Set up the DoA client, vision bridge, attribution, mouth tracking and optional LR-ASD."""
         self.host = host
         self.mode = mode
         self.doa = DoAClient(f"http://{host}:8000/api/state/doa")
@@ -101,20 +104,25 @@ class ASDExperiment:
         self._detect_faces = _build_face_detector()
 
     def start(self) -> None:
+        """Start the background attribution loop thread."""
         threading.Thread(target=self._loop, name="asd-loop", daemon=True).start()
 
     def stop(self) -> None:
+        """Signal the background loop to stop."""
         self._stop.set()
 
     def snapshot(self) -> dict[str, Any]:
+        """Return a copy of the latest state."""
         with self._lock:
             return dict(self._latest)
 
     def jpeg(self) -> bytes:
+        """Return the latest annotated JPEG frame."""
         with self._lock:
             return self._jpeg
 
     def ingest_audio_pcm16(self, pcm: bytes) -> None:
+        """Push 16-bit PCM audio into LR-ASD, if it is loaded."""
         if self.lrasd is None or not pcm:
             return
         arr = np.frombuffer(pcm, dtype=np.int16).copy()
@@ -123,6 +131,7 @@ class ASDExperiment:
             self._audio_posts += 1
 
     def ingest_jpeg(self, data: bytes) -> None:
+        """Decode a posted frame, detect faces and feed them to LR-ASD and mouth tracking."""
         arr = np.frombuffer(data, dtype=np.uint8)
         frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if frame is None:
@@ -375,6 +384,7 @@ tr.speaking td{color:var(--ok);font-weight:600}
 
 
 def page_bridge(host: str) -> bytes:
+    """Render the bridge-mode debug page."""
     return f"""<!doctype html><html><head><meta charset=utf-8>
 <title>ASD debug · bridge</title><style>{PAGE_CSS}</style></head><body>
 <div id=wrap>
@@ -465,6 +475,7 @@ tick();
 
 
 def page_live_av(host: str) -> bytes:
+    """Render the live-AV debug page."""
     # offerToReceiveAudio:true — production Face Insight currently requests VIDEO ONLY.
     return f"""<!doctype html><html><head><meta charset=utf-8>
 <title>ASD live-av · LR-ASD</title><style>{PAGE_CSS}
@@ -607,6 +618,8 @@ tick();
 
 
 def make_handler(exp: ASDExperiment, robot_host: str):
+    """Build the HTTP handler class serving the dashboard and ingest endpoints for ``exp``."""
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -671,6 +684,7 @@ def make_handler(exp: ASDExperiment, robot_host: str):
 
 
 def main() -> int:
+    """Parse arguments and run the ASD debug server."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="192.168.1.141")
     parser.add_argument("--port", type=int, default=8767)

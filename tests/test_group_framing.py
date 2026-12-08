@@ -6,6 +6,7 @@ from reachy_mini_conversation_app.attention.group_framing import GroupFraming
 
 
 def test_three_people_in_view_take_turns_1_2_3_then_back() -> None:
+    """Three people in view take turns in order 1, 2, 3 and then back."""
     # Operator request 2026-12-07: even when everyone fits on screen, look at each person in turn.
     framing = GroupFraming(dwell_s=2.0, glide_rad_s=math.radians(10))
     where = {1: math.radians(-20), 2: math.radians(0), 3: math.radians(20)}
@@ -23,6 +24,7 @@ def test_three_people_in_view_take_turns_1_2_3_then_back() -> None:
 
 
 def test_crowd_is_panned_end_to_end_without_stopping_on_each_face() -> None:
+    """A crowd is panned end to end without stopping on each face."""
     framing = GroupFraming(glide_rad_s=math.radians(10), crowd_dwell_s=1.0)
     crowd = {i: math.radians(-30 + 15 * i) for i in range(5)}  # Five people from -30° to +30°.
     framing.observe({0: crowd[0]}, 0.0)
@@ -44,12 +46,14 @@ def test_crowd_is_panned_end_to_end_without_stopping_on_each_face() -> None:
 
 
 def test_packed_crowd_still_counts_as_a_crowd() -> None:
+    """Closely packed people still count as a crowd."""
     framing = GroupFraming()
     framing.observe({i: math.radians(-15 + 5 * i) for i in range(7)}, 0.0)  # Seven people 5° apart.
     assert framing.people(0.0) >= framing.crowd_min
 
 
 def test_one_empty_look_does_not_forget_a_person() -> None:
+    """A single empty look does not make the framing forget a person."""
     # Live 10:21: a single miss (head lag, edge of reach) dropped the others and the back-and-forth stopped.
     framing = GroupFraming(dwell_s=1.0, glide_rad_s=math.radians(20))
     framing.observe({1: math.radians(-30), 2: math.radians(30)}, 0.0)
@@ -65,6 +69,7 @@ def test_one_empty_look_does_not_forget_a_person() -> None:
 
 
 def test_resting_on_a_person_in_view_tracks_their_face() -> None:
+    """Resting on a person in view tracks their face rather than a bearing."""
     framing = GroupFraming(dwell_s=3.0)
     framing.observe({1: math.radians(-20), 2: math.radians(20)}, 0.0)
     framing.observe({1: math.radians(-20)}, 0.1)
@@ -74,6 +79,7 @@ def test_resting_on_a_person_in_view_tracks_their_face() -> None:
 
 
 def test_resting_centres_the_face_in_view_even_under_a_new_track_id() -> None:
+    """Resting centres the face in view even when it has a new track id."""
     framing = GroupFraming(dwell_s=3.0)
     framing.observe({1: math.radians(-20), 2: math.radians(20)}, 0.0)
     framing.observe({1: math.radians(-20)}, 0.1)
@@ -84,6 +90,7 @@ def test_resting_centres_the_face_in_view_even_under_a_new_track_id() -> None:
 
 
 def test_locks_onto_the_next_persons_face_as_soon_as_it_is_in_view() -> None:
+    """The glide locks onto the next person's face as soon as it is in view."""
     # Live 2026-12-07 14:44:03: it kept gliding level to a remembered angle with the person already in view.
     framing = GroupFraming(dwell_s=3.0)
     framing.observe({1: math.radians(-20), 2: math.radians(20)}, 0.0)
@@ -95,12 +102,14 @@ def test_locks_onto_the_next_persons_face_as_soon_as_it_is_in_view() -> None:
 
 
 def test_single_face_leaves_individual_tracking() -> None:
+    """A single face is left to individual tracking."""
     framing = GroupFraming()
     framing.observe({1: 0.1}, 10.0)
     assert framing.plan({1: (1, 300.0, 240.0)}, 640, 10.0) is None
 
 
 def test_wide_group_glides_slowly_back_and_forth() -> None:
+    """A wide group is glided slowly back and forth."""
     framing = GroupFraming(dwell_s=3.0, glide_rad_s=math.radians(10))
     framing.observe({1: math.radians(-50), 2: math.radians(50)}, 10.0)
     yaws = []
@@ -122,6 +131,7 @@ def test_wide_group_glides_slowly_back_and_forth() -> None:
 
 
 def test_turn_taking_keeps_going_when_everyone_is_briefly_in_view_mid_glide() -> None:
+    """Turn-taking continues when everyone is briefly in view mid-glide."""
     # Live 2026-12-07: passing the middle, all three faces showed at once and the sweep restarted.
     framing = GroupFraming(dwell_s=1.0)
     wide = {1: math.radians(-40), 2: math.radians(0), 3: math.radians(40)}
@@ -136,6 +146,7 @@ def test_turn_taking_keeps_going_when_everyone_is_briefly_in_view_mid_glide() ->
 
 
 def test_slow_sweep_remembers_the_far_person_and_forgets_an_empty_spot() -> None:
+    """A slow sweep remembers the far person and forgets an empty spot."""
     framing = GroupFraming()  # Defaults: very slow glide, long memory.
     framing.observe({1: math.radians(-45), 2: math.radians(45)}, 0.0)
     t, visits = 0.0, []
@@ -154,6 +165,7 @@ def test_slow_sweep_remembers_the_far_person_and_forgets_an_empty_spot() -> None
 
 
 def test_departed_person_leaves_the_group() -> None:
+    """A person who has left drops out of the group."""
     framing = GroupFraming(memory_s=10.0)
     framing.observe({1: 0.0, 2: math.radians(60)}, 10.0)
     framing.observe({1: 0.0}, 21.0)
@@ -161,6 +173,7 @@ def test_departed_person_leaves_the_group() -> None:
 
 
 def test_survey_pans_near_extreme_then_far_extreme_slowly() -> None:
+    """The survey pans slowly to the near extreme and then the far extreme."""
     from reachy_mini_conversation_app.attention.group_framing import SurveySweep
 
     sweep = SurveySweep(reach_rad=math.radians(148), rate_rad_s=math.radians(15))
@@ -179,6 +192,7 @@ def test_survey_pans_near_extreme_then_far_extreme_slowly() -> None:
 
 
 def test_people_found_by_a_survey_are_remembered_after_it() -> None:
+    """People found during a survey are remembered afterwards."""
     framing = GroupFraming(memory_s=10.0, survey_memory_s=90.0)
     framing.observe({1: math.radians(-120)}, 0.0, surveying=True)
     framing.observe({2: math.radians(120)}, 20.0, surveying=True)
@@ -207,6 +221,7 @@ def _wide_pair():
 
 
 def test_a_remembered_person_talking_for_a_second_gets_the_gaze() -> None:
+    """A remembered person talking for about a second gets the gaze."""
     framing = _wide_pair()
     aims = _talk(framing, {}, 0.1, 1.5, math.radians(48))
     assert all(a.kind != "speaker" for t, a in aims if t < 1.0)  # A word or a cough does not turn it.
@@ -214,6 +229,7 @@ def test_a_remembered_person_talking_for_a_second_gets_the_gaze() -> None:
 
 
 def test_the_talker_is_held_through_pauses_and_released_after_2_5_s_of_quiet() -> None:
+    """The talker is held through pauses and released after 2.5 s of quiet."""
     framing = _wide_pair()
     _talk(framing, {}, 0.1, 2.0, math.radians(48))
     assert framing.plan({}, 1280, 3.5).kind == "speaker"  # 1.5 s pause between sentences: still on them.
@@ -223,6 +239,7 @@ def test_the_talker_is_held_through_pauses_and_released_after_2_5_s_of_quiet() -
 
 
 def test_the_robot_answering_keeps_the_gaze_on_the_talker() -> None:
+    """The gaze stays on the talker while the robot answers."""
     framing = _wide_pair()
     _talk(framing, {}, 0.1, 2.0, math.radians(48))
     for t in (3.0, 5.0, 7.0):
@@ -231,6 +248,7 @@ def test_the_robot_answering_keeps_the_gaze_on_the_talker() -> None:
 
 
 def test_whoever_talks_longest_wins() -> None:
+    """Whoever talks longest wins the gaze."""
     framing = _wide_pair()
     _talk(framing, {}, 0.1, 5.0, math.radians(-48))  # Person 1 has been talking for ~5 s.
     aims = _talk(framing, {}, 5.0, 7.0, math.radians(48))  # Person 2 interrupts for 2 s, person 1 quiet.
@@ -245,6 +263,7 @@ def test_whoever_talks_longest_wins() -> None:
 
 
 def test_an_unseen_voice_is_turned_to_and_its_face_remembered() -> None:
+    """An unseen voice is turned to and its face remembered once seen."""
     framing = _wide_pair()
     aims = _talk(framing, {}, 0.1, 1.2, math.radians(-110))
     assert all(a.kind != "voice_seek" for _, a in aims)  # Unseen direction needs 1.5 s.
@@ -260,6 +279,7 @@ def test_an_unseen_voice_is_turned_to_and_its_face_remembered() -> None:
 
 
 def test_an_unseen_voice_with_no_face_tries_the_mirror_then_is_ignored() -> None:
+    """An unseen voice with no face is checked at the mirror bearing and then ignored."""
     framing = _wide_pair()
     t = 0.1
     kinds = []

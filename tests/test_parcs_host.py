@@ -137,6 +137,7 @@ async def test_console_feeds_host_on_real_player_submission() -> None:
     ],
 )
 def test_voice_activation_routes_from_idle(text, intent, topic):
+    """Voice activation from idle routes to the expected intent, topic and addressee."""
     host = InteractionOrchestrator()
     host.user_started(1)
     host.attention(SpeakerEvidence(1, "verified", 0.9, True), now=1.2, speech_active=True)
@@ -157,6 +158,7 @@ def _finish_tour_segment(host, now, query):
 
 
 def test_guided_choices_remember_topic_and_allow_natural_switches():
+    """Guided choices remember the topic and allow natural topic switches."""
     host = InteractionOrchestrator()
     assert host.question("Can you give me a tour?", 1)
     _finish_tour_segment(host, 2, "overview mission")
@@ -181,6 +183,7 @@ def test_guided_choices_remember_topic_and_allow_natural_switches():
 
 @pytest.mark.parametrize("decline", ["No thanks", "Thanks, that’s enough", "Thanks for the tour", "Stop"])
 def test_tour_waits_during_silence_and_decline_wraps_up(decline):
+    """The tour waits through silence and a decline wraps it up."""
     host = InteractionOrchestrator()
     assert host.question("Hi Reachy", 1)
     _finish_tour_segment(host, 2, "overview mission")
@@ -197,6 +200,7 @@ def test_tour_waits_during_silence_and_decline_wraps_up(decline):
 
 
 def test_turn_at_end_of_intro_uses_choices_once_the_player_drains():
+    """A turn at the end of the intro uses the choices once the player drains."""
     host = InteractionOrchestrator()
     host.question("What is PARCS Lab?", 1)
     host.retrieve("overview mission", 1.1)
@@ -210,6 +214,7 @@ def test_turn_at_end_of_intro_uses_choices_once_the_player_drains():
 
 
 def test_media_interruption_does_not_complete_a_partial_segment():
+    """A media interruption does not complete a partially played segment."""
     from reachy_mini_conversation_app.parcs.host import host_instructions
 
     host = InteractionOrchestrator()
@@ -232,6 +237,7 @@ def test_media_interruption_does_not_complete_a_partial_segment():
 
 @pytest.mark.asyncio
 async def test_sdk_player_replacement_drops_partial_tour_and_allows_resume():
+    """Replacing the SDK player drops the partial tour segment and allows a resume."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -271,6 +277,7 @@ async def test_sdk_player_replacement_drops_partial_tour_and_allows_resume():
 
 
 def test_realtime_tool_can_activate_a_grounded_unfamiliar_request():
+    """The realtime tool can activate the tour for a grounded unfamiliar request."""
     host = InteractionOrchestrator()
     assert not host.question("Could you show us around?", 1)
     assert host.retrieve("overview mission", 1.1)["status"] == "host_inactive"
@@ -279,6 +286,7 @@ def test_realtime_tool_can_activate_a_grounded_unfamiliar_request():
 
 
 def test_three_visitor_topics_and_addressee_are_independent():
+    """Topics and addressees of three visitors are tracked independently."""
     host = InteractionOrchestrator()
     for t, track, text, topic in (
         (1, 1, "Tell me about robot handoffs", "multi-robot"),
@@ -300,6 +308,7 @@ def test_three_visitor_topics_and_addressee_are_independent():
 
 
 def test_continue_returns_to_topic_interrupted_before_a_new_visitor_question():
+    """Continue returns to the topic interrupted before a new visitor's question."""
     host = InteractionOrchestrator()
     host.question("Tell me about robot handoffs", 1)
     host.retrieve("multi robot coordination handoffs", 1.1)
@@ -315,6 +324,7 @@ def test_continue_returns_to_topic_interrupted_before_a_new_visitor_question():
 
 
 def test_cohost_request_addresses_the_group_not_the_person_who_asked() -> None:
+    """A co-host request addresses the group, not the person who asked."""
     from reachy_mini_conversation_app.parcs.host import host_instructions
     from reachy_mini_conversation_app.parcs.tour_intent import addresses_audience
 
@@ -331,6 +341,7 @@ def test_cohost_request_addresses_the_group_not_the_person_who_asked() -> None:
 
 
 def test_misheard_lab_name_routes_as_parcs() -> None:
+    """Misheard lab names route as PARCS."""
     from reachy_mini_conversation_app.parcs.tour_intent import words, addresses_audience
 
     assert "parcs lab" in words("Hey Richie, what's the park slide?")

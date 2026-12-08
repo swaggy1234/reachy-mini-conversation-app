@@ -52,7 +52,7 @@ class KnowledgeIndex:
             matches = self.postings.get(term, set())
             for source_id in sorted(matches):
                 counts[source_id] += 1
-                scores[source_id] += 1 / len(matches)
+                scores[source_id] += 1 / len(matches)  # type: ignore[assignment]  # Counter holds float scores at runtime; only used for ranking
         if not counts:
             return ()
         # A lone incidental keyword in a longer question is weak evidence.

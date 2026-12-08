@@ -58,6 +58,7 @@ def _parse_hud(hud: list[str]) -> dict:
 
 
 def main() -> int:
+    """Poll the overlay for multiparty dry-run decisions and append them to a JSONL file."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8765/overlay.json")
     parser.add_argument("--seconds", type=float, default=60.0)

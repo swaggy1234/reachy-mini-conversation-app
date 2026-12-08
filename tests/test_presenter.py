@@ -8,6 +8,7 @@ from reachy_mini_conversation_app.attention.presenter import PresenterSweep
 
 
 def test_presents_to_remembered_audience_out_of_view_and_returns_to_the_co_host():
+    """Presenting sweeps the remembered audience out of view and returns to the co-host."""
     sweep = PresenterSweep()
     # Before the wake: Reachy faced the audience (two people near 0°, one at -20°).
     sweep.observe({7: math.radians(2), 8: math.radians(-3), 9: math.radians(-22)}, now=0.0)
@@ -32,6 +33,7 @@ def test_presents_to_remembered_audience_out_of_view_and_returns_to_the_co_host(
 
 
 def test_no_audience_or_stale_memory_leaves_the_gaze_alone():
+    """With no audience or only stale memory, the presenter leaves the gaze alone."""
     sweep = PresenterSweep()
     sweep.observe({1: 0.5}, now=0.0)  # Only the co-host was ever seen.
     assert sweep.target(1.0, presenting=True, partner=1) is None

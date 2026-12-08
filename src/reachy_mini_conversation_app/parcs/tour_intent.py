@@ -47,6 +47,7 @@ _PARCS_MISHEARD = re.compile(r"\b(?:parks? ?lab|park slide|parts lab|parcs lab|p
 
 
 def words(text: str) -> str:
+    """Return casefolded alphanumeric words without apostrophes, with misheard lab names mapped to "parcs lab"."""
     normalized = " ".join(re.findall(r"[a-z0-9]+", text.casefold().replace("'", "").replace("’", "")))
     return _PARCS_MISHEARD.sub("parcs lab", normalized)
 
@@ -60,7 +61,7 @@ _AUDIENCE = re.compile(
 
 
 def addresses_audience(text: str) -> bool:
-    """A co-host asking Reachy to speak to the others ("can you tell them about the PARCS lab")."""
+    """Return True when a co-host asks Reachy to speak to the others ("can you tell them about the PARCS lab")."""
     return bool(_AUDIENCE.search(words(text)))
 
 

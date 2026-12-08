@@ -4,25 +4,29 @@ import os
 import re
 import time
 import threading
+from typing import Any
 from collections import deque
+from collections.abc import Iterable
 
 
-def _fields(structure):
+def _fields(structure: Any) -> dict[str, Any]:
+    """Return a GStreamer structure's fields as a name-to-value dict."""
     return {
         structure.nth_field_name(i): structure.get_value(structure.nth_field_name(i))
         for i in range(structure.n_fields())
     }
 
 
-def _enum(value):
+def _enum(value: Any) -> Any:
+    """Return a GLib enum's short nick, the value itself if it has none, or None."""
     return getattr(value, "value_nick", value) if value is not None else None
 
 
-def h264_nal_types(data, length_size):
+def h264_nal_types(data: bytes, length_size: int | None) -> set[int]:
     """Read NAL headers from a complete AVC or Annex B access unit."""
     if length_size is None:
         return {match.group(1)[0] & 31 for match in re.finditer(b"\x00\x00(?:\x00)?\x01(.)", data, re.S)}
-    types = set()
+    types: set[int] = set()
     at = 0
     while at + length_size < len(data):
         size = int.from_bytes(data[at : at + length_size], "big")
@@ -34,13 +38,20 @@ def h264_nal_types(data, length_size):
     return types if at == len(data) else set()
 
 
-def read_stats(reply):
+def read_stats(reply: Any) -> dict[str, dict[str, dict[str, Any]]]:
     """Keep numeric counters per RTP stream. Missing fields stay unavailable."""
-    rows = {key: _fields(value) for key, value in _fields(reply).items() if hasattr(value, "n_fields")}
+    rows: dict[Any, dict[str, Any]] = {
+        key: _fields(value) for key, value in _fields(reply).items() if hasattr(value, "n_fields")
+    }
+    video: dict[str, dict[str, Any]]
+    audio: dict[str, dict[str, Any]]
+    candidates: dict[str, dict[str, Any]]
     video, audio, candidates = {}, {}, {}
     selected = {
         row.get("selected-candidate-pair-id") for row in rows.values() if _enum(row.get("type")) == "transport"
     }
+    target: dict[str, dict[str, Any]]
+    fields: tuple[str, ...]
     for key, row in rows.items():
         kind = _enum(row.get("kind")) or _enum(row.get("media-type"))
         if not kind:
@@ -84,16 +95,16 @@ def read_stats(reply):
 class VideoBoundaries:
     """Observe existing video pads without consuming samples or changing flow."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Start with no monitored pipeline."""
-        self.pipeline = None
-        self.pads = {}
-        self.queues = {}
-        self.elements = {}
-        self.messages = deque(maxlen=8)
-        self.bus_watch = None
+        self.pipeline: Any = None
+        self.pads: dict[str, tuple[Any, Any, dict[str, Any]]] = {}
+        self.queues: dict[str, Any] = {}
+        self.elements: dict[str, Any] = {}
+        self.messages: deque[tuple[float, Any, Any, Any]] = deque(maxlen=8)
+        self.bus_watch: tuple[Any, Any] | None = None
 
-    def close(self):
+    def close(self) -> None:
         """Remove probes and release the observed pipeline."""
         if self.bus_watch is not None:
             bus, handler = self.bus_watch
@@ -108,9 +119,9 @@ class VideoBoundaries:
         self.elements.clear()
         self.messages.clear()
 
-    def sample(self, camera, gst, rtp):
+    def sample(self, camera: Any, gst: Any, rtp: Any) -> dict[str, Any]:
         """Snapshot video delivery counters on the current SDK pipeline."""
-        pipeline = getattr(camera, "_pipeline_record", None)
+        pipeline: Any = getattr(camera, "_pipeline_record", None)
         if pipeline is None:
             return {}
         if pipeline is not self.pipeline:
@@ -119,7 +130,7 @@ class VideoBoundaries:
             bus = pipeline.get_bus()
             if bus is not None:
 
-                def observe_message(_bus, message):
+                def observe_message(_bus: Any, message: Any) -> None:
                     if message.type in {gst.MessageType.WARNING, gst.MessageType.ERROR}:
                         error, debug = (
                             message.parse_error() if message.type == gst.MessageType.ERROR else message.parse_warning()
@@ -133,8 +144,8 @@ class VideoBoundaries:
                 bus.enable_sync_message_emission()
                 self.bus_watch = bus, bus.connect("sync-message", observe_message)
         iterator = pipeline.iterate_recurse()
-        video_jitter = {}
-        video_rate = {}
+        video_jitter: dict[str, dict[str, Any]] = {}
+        video_rate: dict[str, dict[str, Any]] = {}
         while True:
             status, element = iterator.next()
             if status != gst.IteratorResult.OK:
@@ -174,7 +185,7 @@ class VideoBoundaries:
             for name in ("sink", "src"):
                 pad = element.get_static_pad(name)
                 caps = pad.get_current_caps() if pad is not None else None
-                fields = caps.get_structure(0) if caps is not None and caps.get_size() else None
+                fields: Any = caps.get_structure(0) if caps is not None and caps.get_size() else None
                 caps_name = fields.get_name() if fields is not None else ""
                 video_rtp = caps_name == "application/x-rtp" and fields.get_value("media") == "video"
                 if not (caps_name.startswith("video/") or video_rtp):
@@ -182,13 +193,13 @@ class VideoBoundaries:
                 key = f"{element.get_path_string()}:{name}"
                 if key in self.pads:
                     continue
-                counter = {"buffers": 0, "last_mono": None, "pts_ns": None}
+                counter: dict[str, Any] = {"buffers": 0, "last_mono": None, "pts_ns": None}
                 observe_key_requests = kind == "rtph264depay" and name == "src"
                 if observe_key_requests:
                     for prop in ("request-keyframe", "wait-for-keyframe"):
                         counter[prop] = element.get_property(prop) if element.find_property(prop) else None
                 inspect_au = kind == "h264parse" and name == "src" and fields.get_value("alignment") == "au"
-                length_size = None
+                length_size: int | None = None
                 if inspect_au:
                     stream_format = fields.get_value("stream-format")
                     codec = fields.get_value("codec_data") if fields.has_field("codec_data") else None
@@ -200,7 +211,14 @@ class VideoBoundaries:
                     if inspect_au:
                         counter.update(idr=0, sps=0, pps=0)
 
-                def observe_buffer(_pad, info, counts=counter, is_rtp=video_rtp, au=inspect_au, prefix=length_size):
+                def observe_buffer(
+                    _pad: Any,
+                    info: Any,
+                    counts: dict[str, Any] = counter,
+                    is_rtp: bool = video_rtp,
+                    au: bool = inspect_au,
+                    prefix: int | None = length_size,
+                ) -> Any:
                     if info.type & gst.PadProbeType.EVENT_UPSTREAM:
                         event = info.get_event()
                         structure = event.get_structure() if event is not None else None
@@ -208,6 +226,7 @@ class VideoBoundaries:
                             counts["key_requests"] = counts.get("key_requests", 0) + 1
                             counts["last_key_request_mono"] = time.monotonic()
                         return gst.PadProbeReturn.OK
+                    buffers: Iterable[Any]
                     if info.type & gst.PadProbeType.BUFFER_LIST:
                         listing = info.get_buffer_list()
                         buffers = (listing.get(index) for index in range(listing.length())) if listing else ()
@@ -274,16 +293,16 @@ class VideoBoundaries:
 class PeerHealth:
     """Sample at most once a second, without waiting on the camera or GLib thread."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize the bounded receiver history."""
         self._lock = threading.Lock()
-        self._peer = None
+        self._peer: Any = None
         self._requested = float("-inf")
-        self._samples = deque(maxlen=4)
-        self._state = {}
+        self._samples: deque[dict[str, Any]] = deque(maxlen=4)
+        self._state: dict[str, Any] = {}
         self.video = VideoBoundaries() if os.getenv("REACHY_MINI_TRACE_VIDEO") == "1" else None
 
-    def sample(self, camera, now, frame_id, last_frame_at):
+    def sample(self, camera: Any, now: float, frame_id: Any, last_frame_at: Any) -> None:
         """Request current WebRTC stats without blocking the camera reader."""
         peer = getattr(camera, "_webrtcbin", None)
         if peer is self._peer and now - self._requested < 1.0:
@@ -324,7 +343,7 @@ class PeerHealth:
             except (AttributeError, TypeError, ValueError, RuntimeError):
                 pass
 
-            def done(promise, *_args):
+            def done(promise: Any, *_args: Any) -> None:
                 try:
                     reply = promise.get_reply()
                     if reply is None:
@@ -342,12 +361,12 @@ class PeerHealth:
             # SDK/GStreamer versions can omit the peer or individual metrics.
             return
 
-    def snapshot(self):
+    def snapshot(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Copy the current state and recent completed stats samples."""
         with self._lock:
             return dict(self._state), list(self._samples)
 
-    def close(self):
+    def close(self) -> None:
         """Detach diagnostic state and probes before its media peer is closed."""
         with self._lock:
             self._peer = None
@@ -356,7 +375,7 @@ class PeerHealth:
         if self.video is not None:
             self.video.close()
 
-    def outgoing_audio_active(self, now):
+    def outgoing_audio_active(self, now: float) -> bool:
         """Check recent peer stats for ongoing outgoing audio."""
         state, samples = self.snapshot()
         if (
@@ -376,7 +395,7 @@ class PeerHealth:
             if (previous := before["audio_outbound"].get(stream)) is not None
         )
 
-    def incoming_video_active(self, now):
+    def incoming_video_active(self, now: float) -> bool:
         """Check whether the connected peer still receives packets during a frame gap."""
         state, samples = self.snapshot()
         if (

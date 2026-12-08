@@ -19,10 +19,14 @@ import threading
 import http.client
 import urllib.error
 import urllib.request
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib.request import Request
+
+
+if TYPE_CHECKING:
+    from reachy_mini_conversation_app.active_speaker_doa import DoAHint
 
 
 DoAStatus = Literal["LIVE", "STALE", "UNAVAILABLE"]
@@ -142,6 +146,7 @@ class SharedDoAService:
         timeout_s: float | None = None,
         stale_after_s: float | None = None,
     ) -> None:
+        """Configure polling of ``url``; unset rates/timeouts fall back to env vars, then defaults, with floors."""
         self.url = url.rstrip("/")
         # Default 4 Hz: synthetic short-phrase study showed 2 Hz misses ~60% of
         # 0.25s bursts ("Hi"); 4 Hz caught all trials with ~100 ms p90 latency.
@@ -169,6 +174,7 @@ class SharedDoAService:
 
     @property
     def is_running(self) -> bool:
+        """Return True while the poller thread is alive."""
         thread = self._thread
         return thread is not None and thread.is_alive()
 
@@ -299,7 +305,7 @@ class SharedDoAService:
         t0 = time.perf_counter()
         error: str | None = None
         timed_out = False
-        payload: dict | None = None
+        payload: dict[str, Any] | None = None
         try:
             raw = json.loads(self._fetch().decode("utf-8"))
             if isinstance(raw, dict):
@@ -334,7 +340,7 @@ class SharedDoAService:
                 if type(payload.get("speech_detected")) is not bool:
                     error = "doa_bad_speech_flag"
                 if error is None:
-                    angle_f = min(math.pi, angle_f)
+                    angle_f = min(math.pi, cast(float, angle_f))
                     speech = payload["speech_detected"]
                     # Daemon does not currently expose a source timestamp.
                     source_ts = payload.get("timestamp")
@@ -399,7 +405,7 @@ class SharedDoAService:
         if parts.scheme != "http" or not parts.hostname:
             req = Request(self.url, method="GET")
             with self._opener.open(req, timeout=self.timeout_s) as resp:
-                return resp.read()
+                return cast(bytes, resp.read())
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
         try:
             if self._conn is None:
@@ -447,7 +453,7 @@ def reset_shared_doa_services_for_tests() -> None:
         service._thread = None
 
 
-def observation_to_hint(obs: DoAObservation):
+def observation_to_hint(obs: DoAObservation) -> DoAHint:
     """Map a shared observation to the legacy ``DoAHint`` shape."""
     from reachy_mini_conversation_app.active_speaker_doa import DoAHint
 

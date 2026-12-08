@@ -17,11 +17,13 @@ import websockets
 
 
 def read_overlay(url):
+    """Fetch and decode the overlay JSON from the preview server."""
     with urlopen(url, timeout=1) as response:
         return json.load(response)
 
 
 def live_shadow(overlay):
+    """Return whether the overlay shows SDK-fed PARCS diagnostics in dry-run shadow mode."""
     attention = overlay.get("multiparty") or {}
     return (
         overlay.get("source") == "sdk_get_frame"
@@ -38,6 +40,7 @@ def live_shadow(overlay):
 
 
 def observation(overlay, actual, now, frame_still_s):
+    """Build one labelled observation row from the overlay's attention diagnostics."""
     asd = overlay.get("asd") or {}
     direction = asd.get("doa") or {}
     attention = overlay["multiparty"]
@@ -141,6 +144,7 @@ async def monitor_audio(url, stop, queue):
 
 
 def main():
+    """Record live PARCS shadow observations with operator labels to a JSONL file."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8765/overlay.json")
     parser.add_argument("--rpc-url", default="ws://127.0.0.1:7860/rpc")

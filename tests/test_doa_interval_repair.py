@@ -124,10 +124,18 @@ def test_invalid_daemon_payload_does_not_refresh_cache(payload: bytes, monkeypat
 
 
 def test_single_speech_flag_seeds_consistent_vad_cluster():
+    """A single speech flag seeds a consistent VAD cluster, and an outlier makes it unstable."""
     history = DoAHistoryBuffer()
     for stamp, angle, flagged in [(1.1, 1.19, False), (1.3, 1.20, True), (1.5, 1.21, False)]:
         history.push(angle_rad=angle, speech_detected=flagged, status="LIVE", mono_ts=stamp)
-    options = dict(start=1, end=1.6, now=1.7, head_at_start=np.eye(4), head_at_end=np.eye(4), bearings={})
+    options = {
+        "start": 1,
+        "end": 1.6,
+        "now": 1.7,
+        "head_at_start": np.eye(4),
+        "head_at_end": np.eye(4),
+        "bearings": {},
+    }
     result = assess_interval(history, **options)
     assert result["speech_flag_count"] == 1
     assert result["direction_sample_count"] == 3
@@ -183,14 +191,14 @@ def test_wide_wake_interval_only_supplies_a_side_when_all_samples_agree(raw_angl
 def test_recorded_wireless_side_readings_replay_through_reflection(raw_deg, head_yaw_deg, expected_deg) -> None:
     """The stationary left and right readings reverse exactly once under reflection."""
     pose = create_head_pose(yaw=head_yaw_deg, degrees=True).astype(np.float64)
-    observation = dict(
-        start=10.0,
-        end=10.5,
-        now=10.6,
-        head_at_start=pose,
-        head_at_end=pose,
-        bearings={1: math.radians(expected_deg)},
-    )
+    observation = {
+        "start": 10.0,
+        "end": 10.5,
+        "now": 10.6,
+        "head_at_start": pose,
+        "head_at_end": pose,
+        "bearings": {1: math.radians(expected_deg)},
+    }
     history = _history(math.radians(raw_deg), flagged=True)
     raw = assess_interval(history, **observation)
     reflected = assess_interval(history, reflect=True, **observation)
@@ -210,6 +218,7 @@ def test_recorded_wireless_side_readings_replay_through_reflection(raw_deg, head
     ],
 )
 def test_a_majority_of_speech_flagged_polls_outvotes_a_stray_echo(polls, expected_deg):
+    """A majority of speech-flagged polls outvotes a stray echo."""
     history = DoAHistoryBuffer()
     for index, (deg, flagged) in enumerate(polls):
         history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=1.1 + index * 0.2)
@@ -233,6 +242,7 @@ def test_a_majority_of_speech_flagged_polls_outvotes_a_stray_echo(polls, expecte
 
 
 def test_speech_interval_correlation_drops_a_stray_echo_by_majority():
+    """Speech interval correlation drops a stray echo by majority."""
     history = DoAHistoryBuffer()
     for index, (deg, flagged) in enumerate([(110.0, False), (38.0, True), (35.0, True), (35.0, False), (108.0, True)]):
         history.push(angle_rad=math.radians(deg), speech_detected=flagged, status="LIVE", mono_ts=10.1 + index * 0.2)
@@ -266,6 +276,7 @@ def test_held_angle_before_first_speech_flag_does_not_veto_a_clear_wake(stale_de
 
 
 def test_unflagged_angle_after_speech_still_counts_against_stability():
+    """An unflagged angle after speech still counts against direction stability."""
     import math
 
     import numpy as np

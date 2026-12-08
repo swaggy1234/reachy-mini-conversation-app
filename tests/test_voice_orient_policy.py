@@ -15,11 +15,13 @@ from reachy_mini_conversation_app.attention.voice_orient_policy import (
 
 
 def test_supervised_step_cap_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The supervised voice-orient step cap is off unless configured."""
     monkeypatch.delenv("REACHY_MINI_VOICE_ORIENT_MAX_STEP_DEG", raising=False)
     assert voice_orient_max_step_rad() is None
 
 
 def test_reject_weak_interval_doa() -> None:
+    """Weak interval DoA without a speech flag is rejected."""
     event = SimpleNamespace(
         target_kind="offscreen_voice",
         reason="wake_phrase+weak_interval_doa",
@@ -38,6 +40,7 @@ def test_reject_weak_interval_doa() -> None:
 
 
 def test_accept_speech_correlated_fresh() -> None:
+    """Fresh speech-correlated DoA is accepted."""
     event = SimpleNamespace(
         target_kind="offscreen_voice",
         reason="wake_phrase+speech_interval_doa+offscreen",
@@ -55,6 +58,7 @@ def test_accept_speech_correlated_fresh() -> None:
 
 
 def test_reject_visible_face_uses_face_follow() -> None:
+    """A visible-face target is rejected in favour of face follow."""
     event = SimpleNamespace(
         target_kind="visible_face",
         reason="wake_phrase+speech_interval_doa+visible_face",
@@ -70,6 +74,7 @@ def test_reject_visible_face_uses_face_follow() -> None:
 
 
 def test_reject_inconsistent_span() -> None:
+    """An inconsistent DoA angle span is rejected."""
     event = SimpleNamespace(
         target_kind="offscreen_voice",
         reason="wake_phrase+speech_interval_doa+offscreen",
@@ -85,6 +90,7 @@ def test_reject_inconsistent_span() -> None:
 
 
 def test_right_90_proposed_clamps_to_15_step_from_center() -> None:
+    """A proposed 90° right turn is clamped to a 15° step from centre."""
     plan = plan_clamped_voice_yaw(
         current_yaw_rad=0.0,
         proposed_world_yaw_rad=-math.pi / 2,
@@ -100,6 +106,7 @@ def test_right_90_proposed_clamps_to_15_step_from_center() -> None:
 
 
 def test_yaw_limit_still_enforced_after_step() -> None:
+    """The yaw limit is still enforced after the step clamp."""
     # Current already near limit; proposed further right must not exceed 0.85.
     plan = plan_clamped_voice_yaw(
         current_yaw_rad=-0.80,
@@ -112,6 +119,7 @@ def test_yaw_limit_still_enforced_after_step() -> None:
 
 
 def test_wrap_pi_signed() -> None:
+    """Angles just past pi wrap to the signed range."""
     assert wrap_pi(math.pi + 0.1) == pytest.approx(-math.pi + 0.1, abs=1e-6)
 
 

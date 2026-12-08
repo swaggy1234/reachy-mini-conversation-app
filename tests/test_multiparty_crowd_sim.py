@@ -12,6 +12,7 @@ from reachy_mini_conversation_app.multiparty_crowd_sim import (
 
 
 def test_adapter_does_not_import_production_pipelines() -> None:
+    """The crowd simulator adapter does not import production pipelines."""
     import ast
 
     import reachy_mini_conversation_app.multiparty_crowd_sim as mod
@@ -30,6 +31,7 @@ def test_adapter_does_not_import_production_pipelines() -> None:
 
 
 def test_catalog_covers_requested_behaviors() -> None:
+    """The scenario catalog covers every requested behaviour."""
     names = set(scenario_catalog())
     for required in {
         "n2_natural_alt",
@@ -55,6 +57,7 @@ def test_catalog_covers_requested_behaviors() -> None:
 
 
 def test_deterministic_replay_fixed_seed() -> None:
+    """Replays with a fixed seed are deterministic."""
     a = CrowdSimulator(dt=0.1, seed=7)
     b = CrowdSimulator(dt=0.1, seed=7)
     a.load("tracking_loss_delay", seed=7)
@@ -67,6 +70,7 @@ def test_deterministic_replay_fixed_seed() -> None:
 
 
 def test_pause_and_step() -> None:
+    """A paused simulator advances only when stepped."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("n2_turns", seed=7)
     sim.paused = True
@@ -77,6 +81,7 @@ def test_pause_and_step() -> None:
 
 
 def test_role_fields_separated() -> None:
+    """Frames keep ground truth, detected, verified, proposed and addressee roles in separate fields."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("n2_natural_alt", seed=7)
     sim.run_all()
@@ -93,6 +98,7 @@ def test_role_fields_separated() -> None:
 
 
 def test_silent_closer_does_not_steal_verified_primary() -> None:
+    """A silent person moving closer does not steal the verified primary."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("silent_closer", seed=7)
     sim.run_all()
@@ -102,6 +108,7 @@ def test_silent_closer_does_not_steal_verified_primary() -> None:
 
 
 def test_doa_uncertain_does_not_force_incorrect_switch() -> None:
+    """Uncertain DoA does not force an incorrect switch."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("no_evidence", seed=7)
     sim.run_all()
@@ -113,6 +120,7 @@ def test_doa_uncertain_does_not_force_incorrect_switch() -> None:
 
 
 def test_unknown_speaker_holds_without_verified_evidence() -> None:
+    """An unknown speaker holds the gaze without verified evidence."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("unknown_speaker", seed=7)
     sim.run_all()
@@ -128,6 +136,7 @@ def test_unknown_speaker_holds_without_verified_evidence() -> None:
 
 
 def test_noisy_doa_avoids_incorrect_attention_switches() -> None:
+    """Noisy DoA causes no incorrect attention switches."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("noisy_doa", seed=7)
     sim.run_all()
@@ -137,6 +146,7 @@ def test_noisy_doa_avoids_incorrect_attention_switches() -> None:
 
 
 def test_long_silence_no_unnecessary_switches() -> None:
+    """A long silence causes no unnecessary switches."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("long_silence", seed=7)
     sim.run_all()
@@ -145,6 +155,7 @@ def test_long_silence_no_unnecessary_switches() -> None:
 
 
 def test_track_reassign_continues_on_new_id() -> None:
+    """After a track is reassigned, the gaze continues on the new id."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("track_reassign", seed=7)
     sim.run_all()
@@ -155,6 +166,7 @@ def test_track_reassign_continues_on_new_id() -> None:
 
 
 def test_speaker_walk_keeps_verified_speaker() -> None:
+    """A walking speaker keeps the verified-speaker gaze."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("speaker_walk", seed=7)
     sim.run_all()
@@ -164,6 +176,7 @@ def test_speaker_walk_keeps_verified_speaker() -> None:
 
 
 def test_cross_keeps_track_id_not_position() -> None:
+    """When people cross, the gaze follows the track id, not the position."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("cross", seed=7)
     sim.run_all()
@@ -173,6 +186,7 @@ def test_cross_keeps_track_id_not_position() -> None:
 
 
 def test_timeline_includes_turns_and_switches() -> None:
+    """The timeline includes speaker turns and gaze switches."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("n2_natural_alt", seed=7)
     sim.run_all()
@@ -183,6 +197,7 @@ def test_timeline_includes_turns_and_switches() -> None:
 
 
 def test_run_all_scenarios_seeded_metrics_report() -> None:
+    """Running all scenarios with a seed gives a reproducible metrics report."""
     report = run_all_scenarios(dt=0.1, seed=7)
     assert report["totals"]["seed"] == 7
     assert report["totals"]["scenarios"] >= 15
@@ -197,6 +212,7 @@ def test_run_all_scenarios_seeded_metrics_report() -> None:
 
 
 def test_isolated_adapter_reset() -> None:
+    """Resetting the isolated adapter clears its last gaze."""
     adapter = IsolatedAttentionAdapter()
     adapter._last_gaze = 9
     adapter.reset()
@@ -204,6 +220,7 @@ def test_isolated_adapter_reset() -> None:
 
 
 def test_departed_speaker_claim_expires_without_removing_social_loss_grace() -> None:
+    """A departed speaker's claim expires without removing the social loss grace."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("enter_leave")
     sim.run_all()
@@ -215,6 +232,7 @@ def test_departed_speaker_claim_expires_without_removing_social_loss_grace() -> 
 
 
 def test_temporary_occlusion_keeps_speech_ground_truth_but_hides_claim() -> None:
+    """A temporary occlusion keeps speech ground truth but hides the speaker claim."""
     sim = CrowdSimulator(dt=0.1, seed=7)
     sim.load("speaker_dropout")
     sim.run_all()

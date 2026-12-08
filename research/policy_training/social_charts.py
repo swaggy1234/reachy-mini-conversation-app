@@ -26,6 +26,7 @@ def _pct(ax, lim=1.12):
 
 
 def render(report: dict, out: Path) -> None:
+    """Write the social-policy experiment charts for ``report`` into ``out``."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -121,7 +122,7 @@ def render(report: dict, out: Path) -> None:
     plt.close(fig)
 
     # 4. Per-class precision and recall for the three independent models.
-    classes = [c for c in pool["Random forest"]["per_class"]]
+    classes = list(pool["Random forest"]["per_class"])
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.8), dpi=160, sharey=True)
     for ax, metric in zip(axes, ("precision", "recall")):
         _grouped_h(

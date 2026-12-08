@@ -31,13 +31,16 @@ class DashboardRouter:
         identity_store_provider: Callable[[], Any] | None = None,
         people_provider: Callable[[], Any] | None = None,
     ) -> None:
+        """Store optional providers for the identity store and the current people list."""
         self._identity_store_provider = identity_store_provider
         self._people_provider = people_provider
 
     def handles(self, path: str) -> bool:
+        """Return True for paths under ``/api/``."""
         return path.startswith("/api/")
 
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
+        """Serve one ``/api/`` request, rejecting non-localhost clients and bad Host headers."""
         parsed = urlparse(handler.path)
         path = parsed.path
         if not self._localhost_ok(handler):

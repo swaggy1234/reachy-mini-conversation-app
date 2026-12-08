@@ -101,6 +101,7 @@ def acquire_daemon_media(host: str) -> None:
 
 
 def python_bin() -> Path:
+    """Return the repo virtualenv's Python, falling back to the current interpreter."""
     venv = ROOT / ".venv" / "bin" / "python"
     if venv.is_file():
         return venv
@@ -108,6 +109,7 @@ def python_bin() -> Path:
 
 
 def main() -> int:
+    """Parse launch options, set up the environment and start the app."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.environ.get("REACHY_MINI_HOST", DEFAULT_HOST))
     mode = parser.add_mutually_exclusive_group()

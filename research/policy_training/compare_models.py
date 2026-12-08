@@ -53,6 +53,7 @@ DECISION_FEATURES = ["speaker_present", "speaker_in_view", "primary_present", "a
 
 
 def load_sessions(log_dir: str) -> dict[str, list[dict]]:
+    """Load labelled frames grouped by session name."""
     rows, _, _ = tp.load(log_dir)
     out: dict[str, list[dict]] = {}
     for r in rows:
@@ -61,6 +62,7 @@ def load_sessions(log_dir: str) -> dict[str, list[dict]]:
 
 
 def corrections(log_dir: str) -> list[dict]:
+    """Return the operator corrections from the logs."""
     return tp.load(log_dir)[1]
 
 
@@ -72,17 +74,20 @@ def temporal_split(rows: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 def val_split(train: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Hold out every ``VAL_EVERY``-th training block as the MLP validation set."""
     blocks = sorted({r["_block"] for r in train})
     val_blocks = {b for i, b in enumerate(blocks) if i % VAL_EVERY == VAL_EVERY - 1}
     return [r for r in train if r["_block"] not in val_blocks], [r for r in train if r["_block"] in val_blocks]
 
 
 def xy(rows: list[dict], keep: list[int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return the feature matrix (optionally only columns ``keep``) and labels for ``rows``."""
     x = np.array([tp.features(r) for r in rows], dtype=float).reshape(len(rows), len(tp.FEATURES))
     return (x if keep is None else x[:, keep]), np.array([r["_label"] for r in rows])
 
 
 def train_rf(x: np.ndarray, y: np.ndarray):
+    """Fit the balanced 200-tree random forest baseline."""
     from sklearn.ensemble import RandomForestClassifier
 
     model = RandomForestClassifier(
@@ -95,17 +100,21 @@ class ScaledMLP:
     """StandardScaler (fit on the MLP's training subset only) + MLP(64, 32), early-stopped on validation blocks."""
 
     def __init__(self, scaler, mlp, history: list[dict], best_epoch: int) -> None:
+        """Wrap a fitted scaler and MLP with its training history and best epoch."""
         self.scaler, self.mlp, self.history, self.best_epoch = scaler, mlp, history, best_epoch
         self.classes_ = mlp.classes_
 
     def predict(self, x: np.ndarray) -> np.ndarray:
+        """Predict labels for unscaled features."""
         return self.mlp.predict(self.scaler.transform(x))
 
     def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        """Predict class probabilities for unscaled features."""
         return self.mlp.predict_proba(self.scaler.transform(x))
 
 
 def train_mlp(x_fit: np.ndarray, y_fit: np.ndarray, x_val: np.ndarray, y_val: np.ndarray, seed: int = 0) -> ScaledMLP:
+    """Train the MLP one epoch at a time, keeping the best validation macro-F1 epoch."""
     from sklearn.metrics import f1_score
     from sklearn.preprocessing import StandardScaler
     from sklearn.neural_network import MLPClassifier
@@ -149,6 +158,7 @@ def train_mlp(x_fit: np.ndarray, y_fit: np.ndarray, x_val: np.ndarray, y_val: np
 
 
 def scores(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    """Return accuracy, balanced accuracy, macro F1, per-class recall and the confusion matrix."""
     from sklearn.metrics import f1_score, recall_score, accuracy_score, confusion_matrix
 
     present = [c for c in CLASSES if c in set(y_true)]
@@ -190,6 +200,7 @@ def latency(model, x: np.ndarray) -> dict:
 
 
 def fit_both(train: list[dict], keep: list[int] | None = None) -> dict:
+    """Fit the RF on all training rows and the MLP on its fit/validation split."""
     x_train, y_train = xy(train, keep)
     fit, val = val_split(train)
     (x_fit, y_fit), (x_val, y_val) = xy(fit, keep), xy(val, keep)
@@ -201,6 +212,7 @@ def fit_both(train: list[dict], keep: list[int] | None = None) -> dict:
 
 
 def leakage(rows: list[dict], train: list[dict], test: list[dict]) -> dict:
+    """Run split-hygiene, purged-split, single-feature and decision-feature ablation leakage checks."""
     from sklearn.tree import DecisionTreeClassifier
     from sklearn.metrics import balanced_accuracy_score
 
@@ -259,7 +271,7 @@ def leakage(rows: list[dict], train: list[dict], test: list[dict]) -> dict:
 
 
 def split_original(sessions: dict[str, list[dict]], names: list[str], n_rows: int) -> tuple[list[dict], list[dict]]:
-    """The first ``n_rows`` labelled frames of the original files (what train_policy.py saw), and the rest."""
+    """Return the first ``n_rows`` labelled frames of the original files (what train_policy.py saw), and the rest."""
     rows = [r for s in names for r in sessions.get(s, [])]
     return rows[:n_rows], sorted(rows[n_rows:], key=lambda r: r["t"])
 
@@ -274,6 +286,7 @@ def split_by_time(rows: list[dict], frac: float, gap_s: float) -> tuple[list[dic
 
 
 def both_scores(models: dict, rows: list[dict]) -> dict:
+    """Score both models on ``rows``."""
     x, y = xy(rows)
     return {"rf": scores(y, models["rf"].predict(x)), "mlp": scores(y, models["mlp"].predict(x))}
 
@@ -286,6 +299,7 @@ def _line(name: str, s: dict) -> str:
 
 
 def main() -> None:
+    """Compare RF and MLP on the original and later data and write the report and charts."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--original", nargs="+", default=ORIGINAL)
@@ -307,7 +321,10 @@ def main() -> None:
     original, later = split_original(sessions, args.original, args.original_rows)
     later_train, later_eval = split_by_time(later, args.later_train_frac, gap_s=30.0)
     new_sessions = sorted(s for s in sessions if s not in args.original)
-    label_counts = lambda rows: dict(Counter(r["_label"] for r in rows))
+
+    def label_counts(rows):
+        return dict(Counter(r["_label"] for r in rows))
+
     report: dict = {
         "features": tp.FEATURES,
         "n_features": len(tp.FEATURES),

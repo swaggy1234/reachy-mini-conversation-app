@@ -21,17 +21,20 @@ def _weak_event():
 
 
 def test_weak_bearing_is_rejected_by_default(monkeypatch):
+    """A weak bearing is rejected by default."""
     monkeypatch.delenv("REACHY_MINI_VOICE_NO_HESITATION", raising=False)
     assert not evaluate_motor_evidence(_weak_event())["accepted"]
 
 
 def test_no_hesitation_takes_the_best_guess(monkeypatch):
+    """No-hesitation mode accepts the best-guess bearing."""
     monkeypatch.setenv("REACHY_MINI_VOICE_NO_HESITATION", "1")
     verdict = evaluate_motor_evidence(_weak_event())
     assert verdict["accepted"] and verdict["decision"] == "accept_best_guess_no_hesitation"
 
 
 def test_no_hesitation_still_needs_some_direction(monkeypatch):
+    """No-hesitation mode still needs some direction."""
     monkeypatch.setenv("REACHY_MINI_VOICE_NO_HESITATION", "1")
     event = _weak_event()
     event.doa_angle_rad = None

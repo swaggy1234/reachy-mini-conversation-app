@@ -11,6 +11,7 @@ from scripts import live_parcs_shadow as monitor
 
 @pytest.fixture
 def sdk_shadow():
+    """Return an overlay payload in SDK-fed PARCS shadow mode."""
     return {
         "source": "sdk_get_frame",
         "frame_id": 9,
@@ -32,6 +33,7 @@ def sdk_shadow():
 
 
 def test_logger_accepts_idle_arrival_and_cooldown_but_rejects_motion(sdk_shadow):
+    """The logger accepts idle, arrival and cooldown phases but rejects motion-owning gaze modes."""
     assert monitor.live_shadow(sdk_shadow)
     sdk_shadow["multiparty"]["parcs_host"]["visit_phase"] = "cooldown"
     assert monitor.live_shadow(sdk_shadow)
@@ -40,6 +42,7 @@ def test_logger_accepts_idle_arrival_and_cooldown_but_rejects_motion(sdk_shadow)
 
 
 def test_stalled_samples_keep_proposal_but_are_excluded_from_attribution(sdk_shadow):
+    """Stalled camera samples keep the proposal but are excluded from attribution."""
     fresh = monitor.observation(sdk_shadow, [1], 10.1, 0.02)
     assert fresh["detector_agreement"] == "match"
     assert fresh["proposed_gaze"] == 1
@@ -51,6 +54,7 @@ def test_stalled_samples_keep_proposal_but_are_excluded_from_attribution(sdk_sha
 
 @pytest.mark.asyncio
 async def test_audio_observer_keeps_final_transcript_and_one_nonzero_level(monkeypatch):
+    """The audio observer keeps the final transcript and one non-zero level."""
     stop = Event()
     queue = SimpleQueue()
     messages = iter(

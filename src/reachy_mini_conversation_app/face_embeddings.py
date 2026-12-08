@@ -9,7 +9,7 @@ import os
 import atexit
 import logging
 import threading
-from typing import Any
+from typing import Any, cast
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
 
@@ -27,11 +27,11 @@ for _thread_env, _thread_default in (
 ):
     os.environ.setdefault(_thread_env, _thread_default)
 
-import cv2
-import numpy as np
-from numpy.typing import NDArray
+import cv2  # noqa: E402  # needs thread env vars set first
+import numpy as np  # noqa: E402  # needs thread env vars set first
+from numpy.typing import NDArray  # noqa: E402  # needs thread env vars set first
 
-from reachy_mini_conversation_app import face_yolo
+from reachy_mini_conversation_app import face_yolo  # noqa: E402  # needs thread env vars set first
 
 
 logger = logging.getLogger(__name__)
@@ -229,7 +229,7 @@ def _detect_face_boxes_deepface(frame: NDArray[np.uint8]) -> list[tuple[int, int
     height, width = image.shape[:2]
     scale = min(1.0, 640.0 / max(height, width))
     small = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))))
-    faces = _extract_faces(small)
+    faces = _extract_faces(cast("NDArray[np.uint8]", small))
     scale_x, scale_y = width / small.shape[1], height / small.shape[0]
     found: list[tuple[int, int, int, int, float]] = []
     for face in faces:
@@ -361,7 +361,11 @@ class FaceEncoder:
         try:
             raw = (
                 _get_arcface_pool()
-                .submit(_arcface_encode_bytes, tuple(int(v) for v in arr.shape), arr.tobytes())
+                .submit(
+                    _arcface_encode_bytes,
+                    cast("tuple[int, int, int]", tuple(int(v) for v in arr.shape)),
+                    arr.tobytes(),
+                )
                 .result(timeout=120)
             )
         except Exception as exc:

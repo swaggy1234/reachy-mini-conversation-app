@@ -32,6 +32,7 @@ WEIGHT_DEFAULT = ROOT / "weights" / "pretrain_AVA.model"
 
 
 def torch_available() -> bool:
+    """Return whether torch is importable."""
     return importlib.util.find_spec("torch") is not None
 
 
@@ -45,6 +46,7 @@ class LRASDStreamer:
         window_frames: int = 25,
         device: str | None = None,
     ) -> None:
+        """Load LR-ASD weights and set up per-track face and shared audio buffers."""
         if not torch_available():
             raise RuntimeError("torch not installed — create experiments/active_speaker/.venv")
         import torch
@@ -90,11 +92,13 @@ class LRASDStreamer:
         self._F = F
 
     def push_audio(self, pcm16_mono_16k: NDArray[np.int16]) -> None:
+        """Append 16 kHz mono PCM16 samples to the rolling audio buffer."""
         if pcm16_mono_16k.size == 0:
             return
         self._audio.extend(pcm16_mono_16k.astype(np.int16).tolist())
 
     def push_face(self, track_id: int, frame_bgr: NDArray[np.uint8], box: list[int]) -> None:
+        """Crop, grayscale and resize a face box to 112x112 and append it to the track buffer."""
         x, y, w, h = [int(v) for v in box[:4]]
         if w < 8 or h < 8:
             return
@@ -166,6 +170,7 @@ class LRASDStreamer:
 
 
 def try_create_lrasd(**kwargs: Any) -> LRASDStreamer | None:
+    """Return an LR-ASD streamer, or None if torch, the weights or loading are unavailable."""
     if not torch_available():
         return None
     if not WEIGHT_DEFAULT.is_file():

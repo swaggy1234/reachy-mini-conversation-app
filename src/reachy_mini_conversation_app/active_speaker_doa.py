@@ -31,6 +31,8 @@ _HFOV_HALF = math.atan(_CX / _FX)  # ~0.76 rad
 
 
 class SceneState(str, Enum):
+    """Scene-level speaker classification produced by the fuser."""
+
     SILENCE = "silence"
     UNKNOWN = "unknown_speaker"
     VISIBLE = "visible_speaker"
@@ -40,6 +42,8 @@ class SceneState(str, Enum):
 
 @dataclass
 class TrackScore:
+    """Per-face DoA/ASD scores and the speaking decision for one fuse step."""
+
     track_id: int
     name: str
     box: list[int]
@@ -57,6 +61,8 @@ class TrackScore:
 
 @dataclass
 class FuseResult:
+    """Output of one fuse step: scene state, per-track scores and DoA calibration."""
+
     state: SceneState
     tracks: list[TrackScore]
     doa_angle: float | None
@@ -74,6 +80,8 @@ class FuseResult:
 
 @dataclass
 class FuseConfig:
+    """Tunable thresholds and weights for DoA/ASD fusion and offset calibration."""
+
     # Matching uses angular *error* after offset calibration — not a looser score cut.
     max_match_error_rad: float = 0.40  # ~23°; inside FOV, outside = reject
     ambiguous_margin_rad: float = 0.12  # if top-two errors within this → unknown/overlap
@@ -88,6 +96,7 @@ class ActiveSpeakerFuser:
     """Rolling causal fusion — current + past only."""
 
     def __init__(self, config: FuseConfig | None = None) -> None:
+        """Initialise with ``config`` (or defaults) and the seeded DoA-to-camera offset."""
         self.config = config or FuseConfig()
         self._last_active: set[int] = set()
         self._last_switch_latency_ms: float | None = None
@@ -100,6 +109,7 @@ class ActiveSpeakerFuser:
 
     @property
     def doa_offset_rad(self) -> float:
+        """Return the current DoA-to-camera yaw offset in radians."""
         return self._doa_offset_rad
 
     def fuse(
@@ -115,6 +125,7 @@ class ActiveSpeakerFuser:
         now: float | None = None,
         camera_mirrored: bool = False,
     ) -> FuseResult:
+        """Fuse face tracks, DoA and optional ASD scores into one speaker decision."""
         t0 = time.perf_counter()
         now = time.monotonic() if now is None else now
         cfg = self.config
@@ -374,6 +385,7 @@ class DoAHintPoller:
         interval_s: float | None = None,
         timeout_s: float | None = None,
     ) -> None:
+        """Attach to the shared DoA service for ``url``, passing optional poll overrides."""
         from reachy_mini_conversation_app.attention.doa_observation_service import (
             get_shared_doa_service,
         )
@@ -391,18 +403,21 @@ class DoAHintPoller:
         self._acquired = False
 
     def start(self) -> None:
+        """Acquire a ref on the shared DoA service (idempotent)."""
         if self._acquired:
             return
         self._service.acquire()
         self._acquired = True
 
     def stop(self) -> None:
+        """Release the ref on the shared DoA service if held."""
         if not self._acquired:
             return
         self._service.release()
         self._acquired = False
 
     def snapshot(self) -> DoAHint:
+        """Return the latest shared observation as a legacy ``DoAHint``."""
         from reachy_mini_conversation_app.attention.doa_observation_service import (
             observation_to_hint,
         )

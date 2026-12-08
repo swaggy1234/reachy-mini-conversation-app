@@ -87,6 +87,7 @@ def test_parcs_replay_stabilizes_live_handoffs_and_holds_through_noise() -> None
 
 
 def test_replay_stationary_speaker_remains_world_aligned_through_head_yaw() -> None:
+    """In replay, a stationary speaker stays world-aligned while the head yaws."""
     rows = [row for row in replay() if 1.5 <= row["t"] <= 2.8]
     head_yaws = [row["head_yaw_rad"] for row in rows]
     assert max(head_yaws) - min(head_yaws) > 0.1
@@ -96,11 +97,12 @@ def test_replay_stationary_speaker_remains_world_aligned_through_head_yaw() -> N
 
 
 def test_audio_first_requires_current_vad_cluster_and_can_acquire_consistent_face():
+    """Audio-first orientation needs a current VAD cluster and can acquire a consistent face."""
     from reachy_mini_conversation_app.attention.speech_direction import acquire_voice_face
 
     adapter = SpeechDirectionAdapter(reflect=True)
     samples = [_sample(adapter, 10 + i * 0.15, i * 0.1, 0.55, flag=i == 1) for i in range(3)]
-    kwargs = dict(now=10.31, vad=True, speech_started=9.95)
+    kwargs = {"now": 10.31, "vad": True, "speech_started": 9.95}
     orientation = adapter.propose(samples, {}, **kwargs)
     assert orientation.track_id is None
     assert orientation.orientation_yaw_rad == pytest.approx(0.55)
@@ -117,9 +119,10 @@ def test_audio_first_requires_current_vad_cluster_and_can_acquire_consistent_fac
 
 
 def test_audio_first_does_not_turn_on_unflagged_or_ambiguous_polls():
+    """Audio-first orientation does not turn on unflagged or ambiguous polls."""
     adapter = SpeechDirectionAdapter(reflect=True)
     samples = [_sample(adapter, 10 + i * 0.15, 0, 0.55, flag=False) for i in range(3)]
-    kwargs = dict(now=10.31, vad=True, speech_started=9.95)
+    kwargs = {"now": 10.31, "vad": True, "speech_started": 9.95}
     assert adapter.propose(samples, {}, **kwargs).orientation_yaw_rad is None
     ambiguous = adapter.propose(samples, {1: 0.55, 2: 0.6}, **kwargs)
     assert ambiguous.reason == "ambiguous_faces" and ambiguous.orientation_yaw_rad is None

@@ -48,6 +48,7 @@ HOW = {
 
 
 def newest_log(log_dir: str) -> Path:
+    """Return the newest policy log in ``log_dir``, exiting if there is none."""
     files = sorted(glob.glob(os.path.join(os.path.expanduser(log_dir), "policy-*.jsonl")))
     if not files:
         raise SystemExit(f"No policy logs in {log_dir}. Is the app running with REACHY_MINI_POLICY_LOG=1?")
@@ -55,7 +56,10 @@ def newest_log(log_dir: str) -> Path:
 
 
 class Session:
+    """Tail one live policy log and keep its per-behaviour counts, corrections and manifest."""
+
     def __init__(self, path: Path, out_root: Path) -> None:
+        """Open the session output folder and resume the saved correction count."""
         self.path, self.id = path, path.stem
         self.dir = out_root / self.id
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -66,6 +70,7 @@ class Session:
         self._seen_corr = existing.read_text().count("\n") if existing.exists() else 0
 
     def poll(self) -> None:
+        """Read newly completed log lines, update counts and corrections, and save."""
         with self.path.open(encoding="utf-8") as handle:
             handle.seek(self.offset)
             chunk = handle.read()
@@ -94,7 +99,10 @@ class Session:
                 for row in self.corrections[self._seen_corr :]:
                     fh.write(json.dumps(row) + "\n")
             self._seen_corr = len(self.corrections)
-        stamp = lambda t: datetime.fromtimestamp(t).isoformat(timespec="seconds") if t else None
+
+        def stamp(t):
+            return datetime.fromtimestamp(t).isoformat(timespec="seconds") if t else None
+
         manifest = {
             "session_id": self.id,
             "source_log": str(self.path),
@@ -109,6 +117,7 @@ class Session:
         (self.dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     def report(self) -> str:
+        """Return a text summary of labelled frames per behaviour and what is still short."""
         total = sum(self.counts.values())
         mins = (self.last - self.first) / 60 if self.first and self.last else 0.0
         lines = [
@@ -127,6 +136,7 @@ class Session:
 
 
 def main() -> None:
+    """Monitor the newest (or given) policy log and print progress until stopped."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--file", help="A specific log file (default: the newest)")

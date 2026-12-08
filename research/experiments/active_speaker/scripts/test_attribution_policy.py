@@ -13,6 +13,7 @@ from attribution import AttrState, SpeakerAttributionManager  # noqa: E402
 
 
 def main() -> int:
+    """Check that DoA alone never selects a silent face and that LR-ASD decides single and multiple speakers."""
     m = SpeakerAttributionManager()
     two = [
         {"id": 1, "name": "Speaker", "box": [200, 100, 120, 160]},

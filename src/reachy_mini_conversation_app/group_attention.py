@@ -329,7 +329,7 @@ class GroupAttention:
                 self._start_greeting(track_id, stamp)
 
     def remembering_lost_target(self, now: float | None = None) -> bool:
-        """True while social grace remembers a preferred id that is briefly missing."""
+        """Return True while social grace remembers a preferred id that is briefly missing."""
         stamp = time.monotonic() if now is None else now
         with self._lock:
             if self._legacy or self._lost_preferred_at is None or self._remembered_preferred is None:

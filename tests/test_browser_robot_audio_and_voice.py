@@ -36,18 +36,21 @@ def _reset_singletons():
 
 
 def test_robot_audio_flag_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Robot audio mode defaults to off when the env var is unset."""
     monkeypatch.delenv("REACHY_MINI_ROBOT_AUDIO", raising=False)
     assert robot_audio_mode() == "off"
     assert browser_robot_audio_enabled() is False
 
 
 def test_robot_audio_flag_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Setting the robot audio env var to browser enables browser robot audio."""
     monkeypatch.setenv("REACHY_MINI_ROBOT_AUDIO", "browser")
     assert robot_audio_mode() == "browser"
     assert browser_robot_audio_enabled() is True
 
 
 def test_pcm_slot_push_pop_and_bound() -> None:
+    """The PCM slot pushes and pops chunks and stays bounded when overfilled."""
     slot = LatestAudioSlot(max_queued_samples=1600)
     pcm = (np.arange(800, dtype=np.int16)).tobytes()
     assert slot.push_int16(pcm, sample_rate=16000)
@@ -63,6 +66,7 @@ def test_pcm_slot_push_pop_and_bound() -> None:
 
 
 def test_pcm_slot_mute_drops_while_assistant_speaks() -> None:
+    """A muted PCM slot drops audio while the assistant speaks and accepts it again when unmuted."""
     slot = get_browser_audio_slot()
     slot.set_muted(True)
     assert slot.push_int16((np.ones(320, dtype=np.int16)).tobytes()) is False
@@ -73,6 +77,7 @@ def test_pcm_slot_mute_drops_while_assistant_speaks() -> None:
 
 
 def test_pcm_rejects_odd_and_huge_payloads() -> None:
+    """The PCM slot rejects odd-length and oversized payloads."""
     slot = LatestAudioSlot()
     assert slot.push_int16(b"\x00") is False
     huge = b"\x00\x01" * 40_000
@@ -80,6 +85,7 @@ def test_pcm_rejects_odd_and_huge_payloads() -> None:
 
 
 def test_disconnect_clears_connected_state() -> None:
+    """Disconnecting marks the audio slot as disconnected in its diagnostics."""
     slot = get_browser_audio_slot()
     slot.push_int16((np.ones(160, dtype=np.int16)).tobytes())
     slot.set_connected(False)
@@ -90,6 +96,7 @@ def test_disconnect_clears_connected_state() -> None:
 
 
 def test_link_status_stale_after_age() -> None:
+    """Link status moves from connected to stale to disconnected as the last push ages."""
     slot = LatestAudioSlot()
     t0 = time.monotonic()
     loud = (np.sin(np.linspace(0, 20 * np.pi, 1600)) * 0.5 * 32767).astype(np.int16)
@@ -103,6 +110,7 @@ def test_link_status_stale_after_age() -> None:
 
 
 def test_browser_pcm_to_receive_frame_is_flat_int16() -> None:
+    """Browser PCM is converted to a flat, contiguous int16 receive frame."""
     from reachy_mini_conversation_app.audio.browser_robot_audio import browser_pcm_to_receive_frame
 
     samples = np.arange(8, dtype=np.int16)
@@ -130,6 +138,7 @@ def test_hf_receive_flattens_browser_shaped_frames() -> None:
 
 
 def test_wake_phrase_matching() -> None:
+    """Wake phrases and known STT aliases match, while unrelated mentions do not."""
     assert match_attention_phrase("Hey Reachy!") is not None
     assert match_attention_phrase("hey reachy, look here").strength == "strong"  # type: ignore[union-attr]
     # Bare Reachy/Riachi: weaker name_only (not strong). Bare Richie must NOT wake.
@@ -150,6 +159,7 @@ def test_wake_phrase_matching() -> None:
 
 
 def test_delayed_transcript_uses_speech_interval_doa(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A late transcript uses the DoA recorded during the speech interval, not the current reading."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     hist = DoAHistoryBuffer()
     t0 = time.monotonic()
@@ -200,6 +210,7 @@ def test_delayed_transcript_uses_speech_interval_doa(monkeypatch: pytest.MonkeyP
 
 
 def test_stale_or_missing_doa_rejects_spatial_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale or missing DoA yields no spatial target for a wake."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     hist = DoAHistoryBuffer()
     monkeypatch.setattr(
@@ -220,6 +231,7 @@ def test_stale_or_missing_doa_rejects_spatial_target(monkeypatch: pytest.MonkeyP
 
 
 def test_assistant_speaking_suppresses_wake(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wake phrase is ignored while the assistant is speaking."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     bridge = VoiceAttentionBridge()
     doa_obs = SimpleNamespace(status="LIVE", angle_rad=1.57, speech_detected=True, age_s=0.1)
@@ -234,6 +246,7 @@ def test_assistant_speaking_suppresses_wake(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_offscreen_left_front_right(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Off-screen DoA angles map to the LEFT, CENTER and RIGHT bins."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     cases = [
         (0.15, "LEFT"),
@@ -266,6 +279,7 @@ def test_offscreen_left_front_right(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_correlate_helper_prefers_speech_flagged_samples() -> None:
+    """Interval correlation prefers speech-flagged DoA samples over unflagged ones."""
     hist = DoAHistoryBuffer()
     t0 = 100.0
     hist.push(angle_rad=0.1, speech_detected=True, status="LIVE", mono_ts=t0)

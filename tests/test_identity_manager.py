@@ -32,6 +32,7 @@ def _thresholds() -> RecognitionThresholds:
 
 
 def test_duplicate_identity_claims_rejected() -> None:
+    """A second claim on an owned identity is rejected until it is released."""
     reg = IdentityRegistry()
     assert reg.claim(1, track_id=10).ok
     assert not reg.claim(1, track_id=11).ok
@@ -41,6 +42,7 @@ def test_duplicate_identity_claims_rejected() -> None:
 
 
 def test_reservation_and_release_track() -> None:
+    """Releasing a track releases every identity it reserved."""
     reg = IdentityRegistry()
     reg.claim(1, 5)
     reg.claim(2, 5)
@@ -50,6 +52,7 @@ def test_reservation_and_release_track() -> None:
 
 
 def test_candidate_versus_confirmed_state() -> None:
+    """Weak matches stay CANDIDATE and strong voted matches await confirmation rather than confirming."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     ranked = rank_profiles([(7, "Ada", 0.60)], _thresholds())
@@ -69,6 +72,7 @@ def test_candidate_versus_confirmed_state() -> None:
 
 
 def test_delayed_embedding_stale_generation_ignored() -> None:
+    """Delayed embedding evidence from a stale appearance generation is ignored."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     mgr.invalidate_track(1, reason="swap", bump_generation=True)
@@ -97,6 +101,7 @@ def test_assign_confirmed_resyncs_stale_manager_generation() -> None:
 
 
 def test_gradual_track_swap_invalidation_clears_name() -> None:
+    """Invalidating a track after a gradual swap clears its confirmed name."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     snap = mgr.assign_confirmed(1, appearance_generation=0, profile_id=7, name="Ada", source="test")
@@ -110,6 +115,7 @@ def test_gradual_track_swap_invalidation_clears_name() -> None:
 
 
 def test_incorrect_verbal_confirmation_no() -> None:
+    """Answering no to a verbal confirmation does not bind the name."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     for frame in range(1, 5):
@@ -126,6 +132,7 @@ def test_incorrect_verbal_confirmation_no() -> None:
 
 
 def test_ambiguous_speaker_attribution_blocks_name_bind() -> None:
+    """Unreliable speaker attribution blocks binding a spoken name."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     mgr.confirmations.enqueue_unknown(1, 0)
@@ -142,6 +149,7 @@ def test_ambiguous_speaker_attribution_blocks_name_bind() -> None:
 
 
 def test_learning_rejection_without_consent() -> None:
+    """Face learning is rejected without consent."""
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "guest_profiles.sqlite3"
         con = sqlite3.connect(db)
@@ -178,6 +186,7 @@ def test_learning_rejection_without_consent() -> None:
 
 
 def test_gallery_contamination_flags_outliers() -> None:
+    """Gallery contamination checks flag outlier face vectors."""
     from reachy_mini_conversation_app.face_embeddings import FACE_MODEL
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -210,6 +219,7 @@ def test_gallery_contamination_flags_outliers() -> None:
 
 
 def test_config_validation() -> None:
+    """Recognition thresholds reject inconsistent orderings."""
     with pytest.raises(ValueError):
         RecognitionThresholds(candidate=0.8, strong=0.7, learning=0.9)
     with pytest.raises(ValueError):
@@ -217,6 +227,7 @@ def test_config_validation() -> None:
 
 
 def test_duplicate_frame_not_independent_vote() -> None:
+    """A repeated frame id does not count as an independent vote."""
     mgr = IdentityManager(thresholds=_thresholds())
     mgr.ensure_track(1, 0)
     ranked = rank_profiles([(7, "Ada", 0.75)], _thresholds())
@@ -228,6 +239,7 @@ def test_duplicate_frame_not_independent_vote() -> None:
 
 @pytest.mark.parametrize("other_visitor_present", [False, True])
 def test_registry_conflict_can_request_confirmation_after_release(other_visitor_present: bool) -> None:
+    """A registry conflict can request confirmation once the identity is released."""
     manager = IdentityManager(thresholds=_thresholds())
     manager.assign_confirmed(1, appearance_generation=0, profile_id=7, name="Ada", source="test")
     if other_visitor_present:

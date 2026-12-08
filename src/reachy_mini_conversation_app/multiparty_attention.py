@@ -112,6 +112,7 @@ class MultipartyAttentionPolicy:
 
     @property
     def last_decision(self) -> MultipartyDecision | None:
+        """Return the most recent decision, or None before the first ``decide`` call."""
         return self._last_decision
 
     def decide(
@@ -471,6 +472,7 @@ class AttentionDryRunLog:
     _seen_track_ids: set[int] = field(default_factory=set)
 
     def __post_init__(self) -> None:
+        """Create the bounded event deque sized by ``max_events``."""
         self._events = deque(maxlen=self.max_events)
 
     def record(
@@ -577,11 +579,13 @@ class AttentionDryRunLog:
             pass
 
     def recent(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Return up to the ``limit`` most recent events, oldest first."""
         with self._lock:
             items = list(self._events)
         return items[-max(0, limit) :]
 
     def metrics_snapshot(self) -> dict[str, Any]:
+        """Return aggregate switch, dwell, staleness and latency metrics."""
         with self._lock:
             switches = self._switch_count
             avg_dwell = (self._dwell_sum / switches) if switches else None
@@ -599,6 +603,7 @@ class AttentionDryRunLog:
             }
 
     def export_json(self) -> dict[str, Any]:
+        """Return metrics plus all retained events as one JSON-serialisable dict."""
         return {
             "metrics": self.metrics_snapshot(),
             "events": self.recent(self.max_events),

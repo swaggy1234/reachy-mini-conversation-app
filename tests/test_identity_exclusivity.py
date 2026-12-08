@@ -28,6 +28,7 @@ def _visible_track(track_id: int, name: str | None = None, profile_id: int | Non
 
 
 def test_claim_identity_rejects_second_visible_track() -> None:
+    """Claiming an identity already held by another visible track is rejected."""
     gaze = PeopleGaze(robot=None, movement_manager=None, instance_path=None)
     holder = _visible_track(2, name="Sraghvi", profile_id=7)
     challenger = _visible_track(7)
@@ -48,6 +49,7 @@ def test_claim_identity_rejects_second_visible_track() -> None:
 
 
 def test_claim_identity_allows_same_track_refresh() -> None:
+    """The track holding an identity may refresh its claim."""
     gaze = PeopleGaze(robot=None, movement_manager=None, instance_path=None)
     holder = _visible_track(2, name="Sraghvi", profile_id=7)
     gaze._tracks = [holder]
@@ -67,6 +69,7 @@ def test_claim_identity_allows_same_track_refresh() -> None:
 
 
 def test_track_jump_clears_identity() -> None:
+    """A large jump in a track's box clears its identity."""
     gaze = PeopleGaze(robot=None, movement_manager=None, instance_path=None)
     now = time.monotonic()
     track = _visible_track(1, name="Sraghvi", profile_id=3)

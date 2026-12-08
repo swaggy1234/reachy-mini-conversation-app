@@ -6,6 +6,7 @@ import math
 import time
 import logging
 import threading
+from typing import Any, cast
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections.abc import Callable, Sequence
@@ -30,6 +31,9 @@ _PREVIEW_STATIC = Path(__file__).resolve().parent / "static"
 
 class FacePreview:
     """Serve the Face Insight UI and timestamped browser or SDK camera snapshots."""
+
+    # Set by PeopleGaze.set_responding; read with a getattr default until then.
+    _assistant_speaking: bool
 
     def __init__(
         self,
@@ -297,7 +301,7 @@ class FacePreview:
                 f"addressee={addressee_id or '-'}  gaze={gaze_id or '-'}"
             )
             hud.append(f"why={reason}  switch={switch_age:.1f}s ago")
-        speaking_names = asd_overlay.get("active_names") or []
+        speaking_names: Any = asd_overlay.get("active_names") or []
         if speaking_names:
             hud.append("speaking: " + ", ".join(str(n) for n in speaking_names))
         else:
@@ -359,7 +363,7 @@ class FacePreview:
             stale = self._detections_stale
         if image is None:
             return b""
-        canvas = image
+        canvas: NDArray[Any] = image
         height, width = canvas.shape[:2]
         scale = 1.0
         if width > _PREVIEW_MAX_WIDTH:
@@ -1971,7 +1975,7 @@ document.getElementById("enroll").onclick = async () => {{
                         arr = np.frombuffer(raw, dtype=np.uint8)
                         image = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                         if image is not None:
-                            preview._on_vision_frame(image)
+                            preview._on_vision_frame(cast("NDArray[np.uint8]", image))
                     self.send_response(204)
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -2114,7 +2118,7 @@ document.getElementById("enroll").onclick = async () => {{
                     pass
 
         class PreviewServer(ThreadingHTTPServer):
-            def handle_error(self, request: object, client_address: object) -> None:
+            def handle_error(self, request: Any, client_address: Any) -> None:
                 exc = sys.exc_info()[1]
                 if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
                     return
@@ -2129,7 +2133,9 @@ document.getElementById("enroll").onclick = async () => {{
                 if port == 8770:
                     raise
                 logger.warning("Face preview port %d is in use; trying %d", port, port + 1)
-        threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
+        threading.Thread(
+            target=cast(ThreadingHTTPServer, self._server).serve_forever, name="face-preview", daemon=True
+        ).start()
         self._doa_hint.start()
         logger.info(
             f"Face preview at http://127.0.0.1:{port} — %s display; CV from %s (%s); "

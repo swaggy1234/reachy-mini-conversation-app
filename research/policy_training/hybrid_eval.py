@@ -49,6 +49,7 @@ PERSISTS = [0.0, 0.25, 0.5, 0.75, 1.0]
 
 
 def protected(f: dict) -> str | None:
+    """Return why a frame must stay rule-driven (protected or unsupported), or None."""
     c = f["ctx"]
     if f["raw"] in PROTECTED_RAW:
         return f"protected behaviour: {f['raw']}"
@@ -64,7 +65,7 @@ def protected(f: dict) -> str | None:
 
 
 def simulate(frames: list[dict], allowed: set[str], tau: float, persist_s: float, temperature: float = 1.0) -> dict:
-    """Executed behaviour per frame plus the reason; GRU confidence re-scaled with ``temperature``."""
+    """Simulate the executed behaviour and reason per frame and return its metrics; GRU confidence re-scaled with ``temperature``."""
     out = []
     label, since, prev_t = None, None, None
     for f in frames:
@@ -114,6 +115,7 @@ def _switches(seq: list[str], ts: list[float]) -> float:
 
 
 def metrics(rows: list[dict], allowed: set[str]) -> dict:
+    """Return coverage, agreement, switch, latency and per-class precision metrics for simulated frames."""
     eligible = [r for r in rows if not (r["reason"].startswith("protected") or r["reason"].startswith("unsupported"))]
     acc = [r for r in rows if r["accepted"]]
     ts = [r["t"] for r in rows]
@@ -167,6 +169,7 @@ def metrics(rows: list[dict], allowed: set[str]) -> dict:
 
 
 def check(m: dict, allowed: set[str]) -> dict:
+    """Return pass/fail for acceptance criteria C1-C6."""
     c3 = (
         all(
             (m["per_class"][c]["precision"] or 0) >= CRITERIA["C3_class_precision"]
@@ -187,8 +190,9 @@ def check(m: dict, allowed: set[str]) -> dict:
 
 
 def choose(val: list[dict], temperature: float) -> dict:
-    """On validation only: per-class reliability -> allowed set, then the (tau, persist) that passes most criteria
-    with the highest coverage.
+    """Choose the allowed classes and the (tau, persist) setting on validation data only.
+
+    Per-class reliability -> allowed set, then the (tau, persist) that passes most criteria with the highest coverage.
     """
     allowed = set()
     per_class = {}
@@ -232,6 +236,7 @@ def choose(val: list[dict], temperature: float) -> dict:
 
 
 def main() -> None:
+    """Calibrate the hybrid on one session, test it on held-out frames and write the report."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--replay", default=str(HERE / "results" / "replay_v2"))
     parser.add_argument("--calibrate", default="policy-20261208-153408")

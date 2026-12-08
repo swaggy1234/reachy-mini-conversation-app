@@ -25,6 +25,8 @@ RULE_ONLY = {"Co-host: audience"}
 
 @dataclass
 class Arbiter:
+    """Accept the learned label only when safe, confident, agreeing and stable; otherwise fall back to rules."""
+
     min_confidence: float = 0.8
     min_stable_s: float = 1.0
     _label: str | None = None

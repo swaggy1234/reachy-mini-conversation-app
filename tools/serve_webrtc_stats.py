@@ -22,7 +22,10 @@ RESULTS_DIR = Path("/tmp/reachy-cam-bench")
 
 
 class Handler(SimpleHTTPRequestHandler):
+    """Static file handler for the WebRTC stats page that accepts result uploads."""
+
     def __init__(self, *args, **kwargs):
+        """Serve files from the tool directory."""
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def _cors(self) -> None:
@@ -32,11 +35,13 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
 
     def do_OPTIONS(self):  # noqa: N802
+        """Answer CORS preflight requests."""
         self.send_response(204)
         self._cors()
         self.end_headers()
 
     def do_POST(self):  # noqa: N802
+        """Save uploaded stats samples as JSONL with a metadata file."""
         parsed = urlparse(self.path)
         if parsed.path != "/upload-results":
             self.send_error(404)
@@ -79,6 +84,7 @@ class Handler(SimpleHTTPRequestHandler):
         print(f"saved {out} ({len(samples)} samples)", flush=True)
 
     def do_GET(self):  # noqa: N802
+        """Serve app static assets under /static/, the stats page at the root and other files as usual."""
         parsed = urlparse(self.path)
         if parsed.path.startswith("/static/"):
             name = parsed.path.split("/static/", 1)[1]
@@ -101,6 +107,7 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
+    """Serve the WebRTC stats page and upload endpoint until interrupted."""
     global RESULTS_DIR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8770)

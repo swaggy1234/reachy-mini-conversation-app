@@ -3,6 +3,7 @@
 from __future__ import annotations
 import json
 import math
+from typing import Any
 from dataclasses import asdict
 
 import numpy as np
@@ -27,7 +28,7 @@ _ANSWERS = {
 }
 
 
-def replay() -> list[dict]:
+def replay() -> list[dict[str, Any]]:
     """Run a synthetic three-visitor PARCS trace through the existing crowd policy."""
     host = InteractionOrchestrator()
     host.control("standard", 0)
@@ -65,7 +66,7 @@ def replay() -> list[dict]:
         c, s = math.cos(head), math.sin(head)
         pose = np.eye(4)
         pose[:2, :2] = [[c, -s], [s, c]]
-        yaw = 1.28 if offscreen else _BEARINGS.get(speaker, 0.0)
+        yaw = 1.28 if offscreen else _BEARINGS.get(speaker, 0.0)  # type: ignore[arg-type]  # a None speaker deliberately misses and yields 0.0
         if tick == 23:
             yaw = -0.7
         # Raw firmware convention is mirrored in this synthetic fixture.

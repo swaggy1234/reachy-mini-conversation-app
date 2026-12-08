@@ -19,12 +19,15 @@ def _wrap(rad: float) -> float:
 
 @dataclass(frozen=True)
 class Calibration:
+    """Fixed DoA offset and whether it passed held-out validation."""
+
     offset_rad: float = 0.0
     source: str = "unvalidated zero offset"
     validated: bool = False
 
     @classmethod
     def load(cls, path: Path) -> Calibration:
+        """Load a validated calibration JSON, rejecting invalid or unvalidated files."""
         data = json.loads(path.read_text())
         offset = data.get("offset_rad")
         if data.get("schema") != 1 or data.get("validated") is not True or not _number(offset) or abs(offset) > 0.7:
@@ -32,6 +35,7 @@ class Calibration:
         return cls(float(offset), f"controlled fit + held-out validation ({path.name})", True)
 
     def status(self) -> dict:
+        """Return the calibration fields plus a locked flag."""
         return {**asdict(self), "locked": True}
 
 
@@ -70,6 +74,7 @@ def _observations(capture: dict, references: dict) -> tuple[dict, set]:
 
 
 def fit_calibration(training: dict, validation: dict, references: dict) -> dict:
+    """Fit a median DoA offset on training captures and report it against held-out captures."""
     if set(references) != {"left", "front", "right"} or not (
         0 <= references["left"] <= 60 and references["front"] == 90 and 120 <= references["right"] <= 180
     ):
@@ -112,6 +117,7 @@ def fit_calibration(training: dict, validation: dict, references: dict) -> dict:
 
 
 def main() -> int:
+    """Fit a calibration from the CLI captures and write it only if validated."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True)
     parser.add_argument("--validate", type=Path, required=True)

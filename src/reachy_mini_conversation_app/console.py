@@ -8,7 +8,7 @@ import os
 import time
 import asyncio
 import logging
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Protocol, cast
 from pathlib import Path
 from collections.abc import Callable
 
@@ -92,6 +92,23 @@ LOCAL_PLAYER_BACKEND = (
 )
 
 HandlerFactory = Callable[[Optional[str]], ConversationHandler]
+
+
+class _ParcsHandler(Protocol):
+    """PARCS playback controls provided by the realtime handlers (not on the ConversationHandler base)."""
+
+    def interrupt_parcs_playback(self) -> None:
+        """Stop PARCS Host audio that is playing or queued."""
+        ...
+
+    async def stop_parcs_response(self) -> None:
+        """Cancel the PARCS Host response in progress."""
+        ...
+
+    async def _refresh_people_instructions(self) -> bool:
+        """Push the current people context into the session instructions."""
+        ...
+
 
 LEGACY_STARTUP_ENV_NAMES = (
     "REACHY_MINI_CUSTOM_PROFILE",
@@ -627,8 +644,8 @@ class LocalStream:
             if not host.control(action, time.monotonic()):
                 raise JsonRpcError("Unsupported PARCS Host transition", reason="invalid_action", code=-32602)
             self.clear_audio_queue()
-            await handler.stop_parcs_response()
-            await handler._refresh_people_instructions()
+            await cast(_ParcsHandler, handler).stop_parcs_response()
+            await cast(_ParcsHandler, handler)._refresh_people_instructions()
             if action in {"short", "standard", "detailed", "resume", "close"}:
                 await handler.say(f"[Operator request] PARCS visit action: {action}.")
             return host.snapshot()
@@ -893,9 +910,9 @@ class LocalStream:
         daemon to drop audio already queued for the speaker). Falls back to the
         deprecated ``clear_output_buffer()`` only for older SDKs.
         """
-        deps = getattr(self.handler, "deps", None)
+        deps: Any = getattr(self.handler, "deps", None)
         if isinstance(getattr(deps, "parcs_host", None), InteractionOrchestrator):
-            self.handler.interrupt_parcs_playback()
+            cast(_ParcsHandler, self.handler).interrupt_parcs_playback()
             if deps.people is not None:
                 deps.people.cancel_group_glance()
         logger.info("User intervention: flushing player queue")
@@ -1058,9 +1075,9 @@ class LocalStream:
             if isinstance(host, InteractionOrchestrator):
                 now = time.monotonic()
                 if audio_client is not None and audio_client is not current_audio and host.media_interrupted(now):
-                    handler.interrupt_parcs_playback()
+                    cast(_ParcsHandler, handler).interrupt_parcs_playback()
                     self._drain_output_queue()
-                    await handler.stop_parcs_response()
+                    await cast(_ParcsHandler, handler).stop_parcs_response()
                     handler_output = None
                 host.settle_playback(now)
             audio_client = current_audio
@@ -1116,9 +1133,9 @@ class LocalStream:
                 elif isinstance(host, InteractionOrchestrator) and host.media_interrupted(
                     time.monotonic(), receiving_audio=True
                 ):
-                    handler.interrupt_parcs_playback()
+                    cast(_ParcsHandler, handler).interrupt_parcs_playback()
                     self._drain_output_queue()
-                    await handler.stop_parcs_response()
+                    await cast(_ParcsHandler, handler).stop_parcs_response()
 
             else:
                 logger.debug("Ignoring output type=%s", type(handler_output).__name__)

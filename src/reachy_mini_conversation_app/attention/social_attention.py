@@ -216,6 +216,7 @@ class SocialAttentionPolicy:
             for key, person in self._people.items()
             if key in visible or now - person.last_seen <= cfg.loss_grace
         }
+        seen: float | None
         for key, seen in visible.items():
             person = self._people.get(key)
             if person is None or seen - person.last_seen > cfg.loss_grace:
@@ -364,7 +365,7 @@ class SocialAttentionPolicy:
             and now - self._last_glance >= cfg.glance_cooldown
         ):
             # A stable arrival can be acknowledged once, without joining the group.
-            arrivals = [
+            arrivals: list[int] | set[int] = [
                 key
                 for key in engaged_view - {self._primary}
                 if self._people[key].glanced is None and now - self._people[key].first_seen <= cfg.arrival + cfg.dwell

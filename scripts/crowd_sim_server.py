@@ -299,6 +299,7 @@ init();
 
 
 def main() -> int:
+    """Serve the crowd simulator scenario over HTTP until interrupted."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8767)

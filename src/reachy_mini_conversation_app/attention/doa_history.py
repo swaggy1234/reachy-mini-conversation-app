@@ -9,13 +9,15 @@ from __future__ import annotations
 import math
 import time
 import threading
-from typing import Sequence
+from typing import Any, Sequence, cast
 from collections import deque
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class DoASample:
+    """One DoA poll: monotonic time, angle (None when unavailable), speech flag and status."""
+
     mono_ts: float
     angle_rad: float | None
     speech_detected: bool
@@ -26,6 +28,7 @@ class DoAHistoryBuffer:
     """Bounded ring of DoA samples (monotonic timestamps)."""
 
     def __init__(self, *, capacity: int = 240, horizon_s: float = 8.0) -> None:
+        """Create an empty buffer bounded by ``capacity`` samples and ``horizon_s`` seconds."""
         self._capacity = max(16, int(capacity))
         self._horizon_s = max(1.0, float(horizon_s))
         self._lock = threading.RLock()
@@ -39,6 +42,7 @@ class DoAHistoryBuffer:
         status: str,
         mono_ts: float | None = None,
     ) -> None:
+        """Append a sample (stamped now unless ``mono_ts`` is given) and drop ones older than the horizon."""
         now = time.monotonic() if mono_ts is None else float(mono_ts)
         sample = DoASample(
             mono_ts=now,
@@ -53,16 +57,19 @@ class DoAHistoryBuffer:
                 self._samples.popleft()
 
     def samples_in_window(self, t0: float, t1: float) -> list[DoASample]:
+        """Return buffered samples with ``mono_ts`` between ``t0`` and ``t1`` inclusive, either order."""
         lo = min(float(t0), float(t1))
         hi = max(float(t0), float(t1))
         with self._lock:
             return [s for s in self._samples if lo <= s.mono_ts <= hi]
 
     def clear(self) -> None:
+        """Remove all buffered samples."""
         with self._lock:
             self._samples.clear()
 
     def __len__(self) -> int:
+        """Return the number of buffered samples."""
         with self._lock:
             return len(self._samples)
 
@@ -72,11 +79,11 @@ class DoAHistoryBuffer:
 MAJORITY_WINDOW_RAD = math.radians(10)
 
 
-def majority_cluster(flagged: list) -> list:
+def majority_cluster(flagged: list[Any]) -> list[Any]:
     """Drop stray speech-flagged polls when a strict majority (at least 2) agrees within 10°."""
     if len(flagged) < 3:
         return flagged
-    best: list = []
+    best: list[Any] = []
     for anchor in flagged:
         cluster = [s for s in flagged if 0 <= float(s.angle_rad) - float(anchor.angle_rad) <= MAJORITY_WINDOW_RAD]
         if len(cluster) > len(best):
@@ -116,8 +123,8 @@ def correlate_doa_for_speech_interval(
             "window_end_mono": None,
             "transcript_lag_s": None,
         }
-    end = float(speech_end_mono) if has_vad else float(transcript_mono)
-    start = float(speech_start_mono) if has_vad else end - min(0.75, max_lookback_s)
+    end = float(cast(float, speech_end_mono)) if has_vad else float(transcript_mono)
+    start = float(cast(float, speech_start_mono)) if has_vad else end - min(0.75, max_lookback_s)
     now = float(transcript_mono)
     if not (start <= end <= now and end >= now - max_lookback_s):
         return {
@@ -203,6 +210,7 @@ _HISTORY_LOCK = threading.Lock()
 
 
 def get_doa_history() -> DoAHistoryBuffer:
+    """Return the process-wide DoA history buffer, creating it on first use."""
     global _HISTORY
     with _HISTORY_LOCK:
         if _HISTORY is None:
@@ -211,12 +219,14 @@ def get_doa_history() -> DoAHistoryBuffer:
 
 
 def reset_doa_history_for_tests() -> None:
+    """Replace the process-wide DoA history buffer with an empty one."""
     global _HISTORY
     with _HISTORY_LOCK:
         _HISTORY = DoAHistoryBuffer()
 
 
 def median_angle(samples: Sequence[DoASample]) -> float | None:
+    """Return the upper median of the finite sample angles, or None if there are none."""
     angles = [float(s.angle_rad) for s in samples if s.angle_rad is not None and math.isfinite(float(s.angle_rad))]
     if not angles:
         return None

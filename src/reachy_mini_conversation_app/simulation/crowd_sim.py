@@ -71,6 +71,7 @@ class SimPerson:
 
     @property
     def box_area(self) -> float:
+        """Return the face box area in pixels."""
         return float(self.box_w * self.box_h)
 
     def as_visible(
@@ -80,6 +81,7 @@ class SimPerson:
         x: float | None = None,
         y: float | None = None,
     ) -> VisiblePerson | None:
+        """Return this person as a policy ``VisiblePerson`` (optionally at a noisy position), or None if hidden."""
         if not self.visible:
             return None
         return VisiblePerson(
@@ -135,12 +137,14 @@ class IsolatedAttentionAdapter:
     """Sole bridge from simulation → MultipartyAttentionPolicy (no motors)."""
 
     def __init__(self, policy: MultipartyAttentionPolicy | None = None) -> None:
+        """Wrap ``policy`` (or a default one) plus a social policy with glances and backchannels enabled."""
         self.policy = policy or MultipartyAttentionPolicy()
         self.social = SocialAttentionPolicy(SocialConfig(glances=True, backchannels=True))
         self._gaze_since_t: float | None = None
         self._last_gaze: int | None = None
 
     def reset(self) -> None:
+        """Replace both policies with fresh instances and clear gaze-dwell tracking."""
         self.policy = MultipartyAttentionPolicy()
         self.social = SocialAttentionPolicy(self.social.config)
         self._gaze_since_t = None
@@ -158,6 +162,7 @@ class IsolatedAttentionAdapter:
         responding: bool = False,
         audience: str = "speaker",
     ) -> MultipartyDecision:
+        """Run the multiparty policy for one frame and track how long the gaze has held its target."""
         decision = self.policy.decide(
             people=people,
             speaker=evidence,
@@ -176,6 +181,7 @@ class IsolatedAttentionAdapter:
         return decision
 
     def dwell_s(self, now: float) -> float:
+        """Return seconds the current gaze target has been held, or 0.0 before any decision."""
         if self._gaze_since_t is None:
             return 0.0
         return max(0.0, now - self._gaze_since_t)
@@ -192,6 +198,7 @@ def _layout(n: int, width: float = 1280.0) -> list[tuple[float, float]]:
 
 
 def build_people(n: int, *, named: bool = False) -> list[SimPerson]:
+    """Return ``n`` simulated people spread evenly across the frame, optionally named."""
     positions = _layout(n)
     people: list[SimPerson] = []
     for i, (x, y) in enumerate(positions):
@@ -436,6 +443,7 @@ class CrowdSimulator:
     _switch_latencies: list[float] = field(default_factory=list)
 
     def load(self, scenario_name: str, *, seed: int | None = None) -> None:
+        """Load scenario ``scenario_name`` (optionally reseeding) and reset runtime state."""
         catalog = scenario_catalog()
         if scenario_name not in catalog:
             raise KeyError(f"unknown scenario: {scenario_name}")
@@ -446,6 +454,7 @@ class CrowdSimulator:
         self.reset_runtime()
 
     def reset_runtime(self) -> None:
+        """Reset people, time, evidence, frames and RNGs to the start of the loaded scenario."""
         self.adapter.reset()
         self.people = {}
         self.t = 0.0
@@ -475,6 +484,7 @@ class CrowdSimulator:
         self._switch_latencies = []
 
     def list_scenarios(self) -> list[str]:
+        """Return the sorted scenario names."""
         return sorted(scenario_catalog().keys())
 
     def _apply_due_events(self) -> None:
@@ -502,7 +512,7 @@ class CrowdSimulator:
             for person in build_people(int(p.get("n", 2)), named=bool(p.get("named", False))):
                 self.people[person.track_id] = person
         elif kind == "state":
-            self.conversation_state = p.get("state", "IDLE")  # type: ignore[assignment]
+            self.conversation_state = p.get("state", "IDLE")
         elif kind == "addressee":
             self.addressee_id = int(p["id"]) if p.get("id") is not None else None
             self.explicit_target = self.addressee_id if p.get("explicit") else None
@@ -510,7 +520,7 @@ class CrowdSimulator:
             ids = [int(i) for i in p.get("ids", [])]
             self.gt_speakers = set(ids)
             mode = p.get("mode", "none")
-            self.evidence_mode = mode  # type: ignore[assignment]
+            self.evidence_mode = mode
             visible_ids = [x.track_id for x in self.people.values() if x.visible]
             if mode == "voice" and ids:
                 # Voice only if the GT id is currently a visible track.
@@ -710,6 +720,7 @@ class CrowdSimulator:
         return proposal
 
     def tick(self) -> SimFrame | None:
+        """Advance one step (events, walks, perception, policy) and return the new frame; return the last frame when paused or finished."""
         if self.paused or self.finished:
             return self.frames[-1] if self.frames else None
         self._apply_due_events()
@@ -864,6 +875,7 @@ class CrowdSimulator:
         return frame
 
     def step(self, n: int = 1) -> list[SimFrame]:
+        """Run up to ``n`` ticks even if paused (restoring the pause flag) and return the frames produced."""
         out: list[SimFrame] = []
         was_paused = self.paused
         self.paused = False
@@ -877,15 +889,18 @@ class CrowdSimulator:
         return out
 
     def run_all(self, max_steps: int = 800) -> list[SimFrame]:
+        """Tick until finished or ``max_steps`` and return all frames."""
         self.paused = False
         while not self.finished and self.step_i < max_steps:
             self.tick()
         return list(self.frames)
 
     def timeline(self) -> list[dict[str, Any]]:
+        """Return the timeline summary of the recorded frames."""
         return build_timeline(self.frames)
 
     def snapshot(self) -> dict[str, Any]:
+        """Return run state, the latest and recent frames, timeline, metrics and safety flags for the UI."""
         latest = self.frames[-1] if self.frames else None
         return {
             "scenario": self.scenario_name,
@@ -989,6 +1004,7 @@ def compute_metrics(
     *,
     switch_latencies: list[float] | None = None,
 ) -> dict[str, Any]:
+    """Return gaze-switch, dwell, accuracy and latency metrics for ``frames``."""
     if not frames:
         return {
             "steps": 0,
@@ -1058,6 +1074,7 @@ def compute_metrics(
 
 
 def run_scenario(name: str, dt: float = 0.1, seed: int = 7) -> dict[str, Any]:
+    """Run scenario ``name`` to completion and return its metrics, timeline and frames."""
     sim = CrowdSimulator(dt=dt, seed=seed)
     sim.load(name, seed=seed)
     sim.run_all()
@@ -1071,6 +1088,7 @@ def run_scenario(name: str, dt: float = 0.1, seed: int = 7) -> dict[str, Any]:
 
 
 def run_all_scenarios(dt: float = 0.1, seed: int = 7) -> dict[str, Any]:
+    """Run every scenario and return per-scenario results plus aggregate totals."""
     results = {name: run_scenario(name, dt=dt, seed=seed) for name in sorted(scenario_catalog())}
     totals: dict[str, Any] = {
         "seed": seed,

@@ -29,6 +29,7 @@ _provider: str = "uninitialized"
 
 
 def provider_name() -> str:
+    """Return the ONNX execution provider in use, or "uninitialized" before the model loads."""
     return _provider
 
 

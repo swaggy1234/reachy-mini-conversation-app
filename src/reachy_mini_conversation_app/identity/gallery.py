@@ -42,6 +42,7 @@ class FaceGallery:
     """Read templates and manage quarantine without deleting rows."""
 
     def __init__(self, database_path: str | Path) -> None:
+        """Use the SQLite face gallery at database_path."""
         self.database_path = Path(database_path)
 
     @contextmanager

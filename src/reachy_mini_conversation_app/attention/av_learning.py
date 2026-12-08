@@ -3,12 +3,16 @@
 import json
 import math
 import sqlite3
+from typing import Any
 from pathlib import Path
 from statistics import median
 
 
 class AVLearning:
+    """Store supervised DoA-to-face observations in SQLite and derive a bounded yaw offset."""
+
     def __init__(self, path: Path):
+        """Open (creating if needed) the ``attempts`` table at ``path``."""
         self.path = path
         with self._connect() as db:
             db.execute(
@@ -16,14 +20,15 @@ class AVLearning:
                 "confirmed INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 0)"
             )
 
-    def _connect(self):
+    def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.path, timeout=1)
 
-    def record(self, observation: dict) -> None:
+    def record(self, observation: dict[str, Any]) -> None:
+        """Append one observation as an unconfirmed, inactive attempt."""
         with self._connect() as db:
             db.execute("INSERT INTO attempts(observation) VALUES (?)", (json.dumps(observation, allow_nan=False),))
 
-    def _model(self, db) -> dict:
+    def _model(self, db: sqlite3.Connection) -> dict[str, Any]:
         rows = db.execute("SELECT id, observation FROM attempts WHERE active = 1 ORDER BY id").fetchall()
         errors = []
         offset = 0.0
@@ -42,7 +47,8 @@ class AVLearning:
             "version": rows[-1][0] if rows else 0,
         }
 
-    def read(self) -> dict:
+    def read(self) -> dict[str, Any]:
+        """Return the current offset model, the 24 latest attempts and their confirmed median error."""
         with self._connect() as db:
             model = self._model(db)
             rows = db.execute(
@@ -60,6 +66,7 @@ class AVLearning:
         }
 
     def control(self, action: str, attempt_id: int | None = None) -> bool:
+        """Apply ``reset``, ``rollback`` or ``confirm`` (of ``attempt_id``); return whether it took effect."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if action == "reset":

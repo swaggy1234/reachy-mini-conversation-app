@@ -145,6 +145,7 @@ def test_glance_deadline_and_gesture_priority_without_a_new_frame(monkeypatch) -
 
 
 def test_speaker_face_and_group_arrival_use_distinct_fresh_aims():
+    """Speaker-face and group-arrival selections resolve to distinct fresh aims."""
     from reachy_mini_conversation_app.attention.group_gaze import GroupGazeSelection, selected_face_aim
 
     faces = {1: (1, 120.0, 100.0), 2: (2, 400.0, 160.0)}
@@ -154,6 +155,7 @@ def test_speaker_face_and_group_arrival_use_distinct_fresh_aims():
 
 
 def test_voice_mode_waits_for_speaker_instead_of_following_single_visible_face():
+    """Voice mode waits for a supported speaker face instead of following a single visible face."""
     from dataclasses import replace
 
     decision = _decision(primary=1, glance=None, mode="single_person", reason="available_participant")
@@ -170,6 +172,7 @@ def test_voice_mode_waits_for_speaker_instead_of_following_single_visible_face()
 
 
 def test_group_selector_keeps_audio_orientation_separate_from_face_target():
+    """The group selector keeps audio orientation separate from the face target."""
     from dataclasses import replace
 
     decision = replace(
@@ -178,7 +181,7 @@ def test_group_selector_keeps_audio_orientation_separate_from_face_target():
         audio_orientation_yaw_rad=0.2,
         interaction_state="AUDIO_SEEK",
     )
-    options = dict(enabled=True, allow_single=True, require_speech_face=True, allow_audio_orientation=True)
+    options = {"enabled": True, "allow_single": True, "require_speech_face": True, "allow_audio_orientation": True}
     staged = select_group_gaze(decision, set(), set(), now=4.1, **options)
     assert staged.owns_gaze and staged.target is None and staged.orientation_yaw_rad == 0.2
     assert select_group_gaze(decision, set(), set(), now=4.7, **options).orientation_yaw_rad is None

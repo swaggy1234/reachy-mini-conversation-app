@@ -37,6 +37,7 @@ _SILENCE_RMS = 0.008  # ~ -42 dBFS; below this counts as silence for HUD
 
 
 def robot_audio_mode() -> RobotAudioMode:
+    """Return the robot-audio source from REACHY_MINI_ROBOT_AUDIO: "browser" or "off"."""
     raw = os.environ.get("REACHY_MINI_ROBOT_AUDIO", "off").strip().lower()
     if raw in {"browser", "webrtc_browser", "1", "true", "yes", "on"}:
         return "browser"
@@ -44,6 +45,7 @@ def robot_audio_mode() -> RobotAudioMode:
 
 
 def browser_robot_audio_enabled() -> bool:
+    """Return whether robot audio is relayed through the browser WebRTC peer."""
     return robot_audio_mode() == "browser"
 
 
@@ -86,6 +88,8 @@ def browser_pcm_to_receive_frame(samples: NDArray[np.int16]) -> NDArray[np.int16
 
 @dataclass(frozen=True)
 class AudioChunk:
+    """One received block of mono int16 robot microphone PCM with its level telemetry."""
+
     sample_rate: int
     samples: NDArray[np.int16]
     received_mono: float
@@ -98,6 +102,7 @@ class LatestAudioSlot:
     """Thread-safe bounded PCM queue for browser → asyncio STT handoff."""
 
     def __init__(self, *, max_queued_samples: int = _MAX_QUEUED_SAMPLES) -> None:
+        """Create an empty queue bounded to max_queued_samples (at least 1600)."""
         self._lock = threading.RLock()
         self._chunks: deque[AudioChunk] = deque()
         self._queued_samples = 0
@@ -123,6 +128,7 @@ class LatestAudioSlot:
         self._consume_samples = 0
 
     def set_connected(self, connected: bool, *, source: str = "robot_webrtc_opus_browser") -> None:
+        """Mark the browser audio link up or down; going down clears the last-chunk age."""
         with self._lock:
             self._connected = bool(connected)
             if connected:
@@ -140,11 +146,12 @@ class LatestAudioSlot:
 
     @property
     def muted(self) -> bool:
+        """Return whether ingest is currently muted."""
         with self._lock:
             return self._muted
 
     def link_status(self, *, now: float | None = None) -> LinkStatus:
-        """CONNECTED only while PCM is fresh; stale age must not look live."""
+        """Return CONNECTED only while PCM is fresh; stale age must not look live."""
         now = time.monotonic() if now is None else float(now)
         with self._lock:
             if not self._connected or self._last_chunk_mono <= 0.0:
@@ -230,6 +237,7 @@ class LatestAudioSlot:
             return True
 
     def pop(self) -> AudioChunk | None:
+        """Remove and return the oldest queued chunk, or None when empty."""
         with self._lock:
             if not self._chunks:
                 return None
@@ -240,6 +248,7 @@ class LatestAudioSlot:
             return chunk
 
     def drain(self, *, max_chunks: int = 8) -> list[AudioChunk]:
+        """Pop up to max_chunks (at least one) queued chunks, oldest first."""
         out: list[AudioChunk] = []
         for _ in range(max(1, int(max_chunks))):
             chunk = self.pop()
@@ -249,11 +258,13 @@ class LatestAudioSlot:
         return out
 
     def clear(self) -> None:
+        """Discard every queued chunk."""
         with self._lock:
             self._chunks.clear()
             self._queued_samples = 0
 
     def diagnostics(self) -> dict[str, object]:
+        """Return link, queue, rate and level counters for the HUD."""
         with self._lock:
             now = time.monotonic()
             age_ms = (
@@ -316,6 +327,7 @@ def get_browser_audio_slot() -> LatestAudioSlot:
 
 
 def reset_browser_audio_slot_for_tests() -> None:
+    """Replace the process-wide slot with a fresh one (tests only)."""
     global _SLOT
     with _SLOT_LOCK:
         _SLOT = LatestAudioSlot()

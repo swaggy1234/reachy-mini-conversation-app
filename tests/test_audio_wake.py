@@ -31,6 +31,7 @@ def _gaze(audio_orients: bool):
 
 @pytest.mark.parametrize("audio_orients", [True, False])
 def test_audio_wake_submits_without_frame_only_for_coordinated_trial(monkeypatch, audio_orients):
+    """An audio wake is submitted without a face frame only when the coordinated trial orients by audio."""
     monkeypatch.setattr(
         people_module,
         "select_group_gaze",
@@ -47,6 +48,7 @@ def test_audio_wake_submits_without_frame_only_for_coordinated_trial(monkeypatch
 
 
 def test_audio_wake_still_requires_motor_feedback(monkeypatch):
+    """An audio wake is not submitted when head motor feedback is stale."""
     monkeypatch.setattr(
         people_module,
         "select_group_gaze",

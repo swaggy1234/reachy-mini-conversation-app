@@ -21,7 +21,7 @@ import re
 import math
 import time
 import logging
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from dataclasses import field, asdict, dataclass
 
 from reachy_mini_conversation_app.attention.doa_history import (
@@ -41,6 +41,7 @@ TargetKind = Literal["visible_face", "offscreen_voice", "none"]
 
 
 def voice_attention_enabled() -> bool:
+    """Return True when ``REACHY_MINI_VOICE_ATTENTION`` is set to a truthy value (default off)."""
     raw = os.environ.get("REACHY_MINI_VOICE_ATTENTION", "0").strip().lower()
     return raw in {"1", "true", "yes", "on"}
 
@@ -198,6 +199,8 @@ def is_wake_phrase(text: str) -> bool:
 
 @dataclass(frozen=True)
 class PhraseMatch:
+    """A matched wake phrase, its strength tier and the pattern that matched."""
+
     phrase: str
     strength: Literal["strong", "name_only", "context"]
     pattern: str
@@ -246,6 +249,8 @@ def match_attention_phrase(text: str) -> PhraseMatch | None:
 
 @dataclass
 class VoiceAttentionEvent:
+    """One voice-attention decision: transcript, correlated DoA and proposed target."""
+
     recognized_phrase: str | None
     strength: str | None
     transcript: str
@@ -273,11 +278,14 @@ class VoiceAttentionEvent:
     doa_angle_span_rad: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
+        """Return the event as a plain dict."""
         return asdict(self)
 
 
 @dataclass
 class VoiceAttentionState:
+    """Mutable bridge state: last event, speech interval marks and recent events."""
+
     last_event: VoiceAttentionEvent | None = None
     last_speech_angle_rad: float | None = None
     last_speech_angle_at: float = 0.0
@@ -289,6 +297,7 @@ class VoiceAttentionState:
     events: list[dict[str, Any]] = field(default_factory=list)
 
     def snapshot(self) -> dict[str, Any]:
+        """Return a dashboard-friendly dict of flags, last event, speech marks and the 12 latest events."""
         motors_on = voice_orient_motors_enabled()
         return {
             "enabled": voice_attention_enabled(),
@@ -319,17 +328,20 @@ class VoiceAttentionBridge:
     """Correlate a transcript with DoA samples from the same speech interval."""
 
     def __init__(self, *, suppress_s: float = 2.5, max_doa_age_s: float = 0.75) -> None:
+        """Set the post-wake suppression window and the legacy max DoA age for instant observations."""
         self.suppress_s = suppress_s
         # Legacy gate for instantaneous LIVE+speech observations (kept as fallback).
         self.max_doa_age_s = max_doa_age_s
         self.state = VoiceAttentionState()
 
     def mark_speech_started(self, now: float | None = None) -> None:
+        """Record the VAD speech start (now by default) and clear the end mark."""
         now = time.monotonic() if now is None else float(now)
         self.state.speech_start_mono = now
         self.state.speech_end_mono = None
 
     def mark_speech_stopped(self, now: float | None = None) -> None:
+        """Record the VAD speech end (now by default), backfilling a missing start."""
         now = time.monotonic() if now is None else float(now)
         self.state.speech_end_mono = now
         if self.state.speech_start_mono is None:
@@ -474,20 +486,20 @@ class VoiceAttentionBridge:
             confidence=conf,
             correlation_reason=corr_reason,
             transcript_lag_s=(
-                float(correlation["transcript_lag_s"])
+                float(cast(float, correlation["transcript_lag_s"]))
                 if isinstance(correlation.get("transcript_lag_s"), (int, float))
                 else None
             ),
             speech_interval_start_mono=start,
             speech_interval_end_mono=end,
-            doa_sample_count=int(correlation.get("sample_count") or 0),
+            doa_sample_count=int(cast(int, correlation.get("sample_count") or 0)),
             speech_sample_count=(
-                int(correlation["speech_sample_count"])
+                int(cast(int, correlation["speech_sample_count"]))
                 if isinstance(correlation.get("speech_sample_count"), int)
                 else None
             ),
             doa_angle_span_rad=(
-                float(correlation["angle_span_rad"])
+                float(cast(float, correlation["angle_span_rad"]))
                 if isinstance(correlation.get("angle_span_rad"), (int, float))
                 else None
             ),

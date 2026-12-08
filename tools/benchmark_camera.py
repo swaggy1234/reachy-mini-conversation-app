@@ -40,6 +40,8 @@ import numpy as np
 
 @dataclass
 class FrameSample:
+    """One polled get_frame result and its timing."""
+
     t_mono: float
     get_frame_ms: float
     width: int
@@ -51,6 +53,8 @@ class FrameSample:
 
 @dataclass
 class BenchmarkResult:
+    """Aggregate frame-rate and gap statistics for one benchmark run."""
+
     host: str
     seconds: float
     sdk_version: str
@@ -161,6 +165,7 @@ def _connect(host: str) -> Any:
 
 
 def run_once(host: str, seconds: float, poll_hz: float) -> BenchmarkResult:
+    """Poll the robot camera for a fixed duration and return the benchmark statistics."""
     import importlib.metadata
 
     try:
@@ -178,7 +183,6 @@ def run_once(host: str, seconds: float, poll_hz: float) -> BenchmarkResult:
     gap_started: float | None = None
     gap_durations: list[float] = []
     last_unique_sig: tuple[int, ...] | None = None
-    last_unique_t: float | None = None
     resolution: tuple[int, int] | None = None
     specs_name = "unknown"
     try:
@@ -255,7 +259,6 @@ def run_once(host: str, seconds: float, poll_hz: float) -> BenchmarkResult:
         is_dup = last_unique_sig is not None and sig == last_unique_sig
         if not is_dup:
             last_unique_sig = sig
-            last_unique_t = now
         samples.append(
             FrameSample(
                 t_mono=now,
@@ -356,6 +359,7 @@ def _print_result(result: BenchmarkResult, rep: int | None = None) -> None:
 
 
 def main() -> None:
+    """Run the camera benchmark repetitions and report the results."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--host", required=True, help="Robot LAN IP / hostname (e.g. 192.168.1.141)")
     parser.add_argument("--seconds", type=float, default=60.0, help="Duration per repetition")

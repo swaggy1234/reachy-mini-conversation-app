@@ -29,6 +29,7 @@ def _fake_client(recv_alive: bool):
 
 
 def test_closed_socket_is_reconnected_and_dispatch_hook_kept(monkeypatch):
+    """A closed socket is reconnected and the dispatch hook is kept."""
     client, stop_recv = _fake_client(recv_alive=False)
     connects = []
     monkeypatch.setattr(
@@ -44,6 +45,7 @@ def test_closed_socket_is_reconnected_and_dispatch_hook_kept(monkeypatch):
 
 
 def test_live_stream_is_left_alone_and_deliberate_disconnect_is_respected(monkeypatch):
+    """A live stream is left alone and a deliberate disconnect is respected."""
     client, stop_recv = _fake_client(recv_alive=True)
     monkeypatch.setattr(ws_sync, "connect", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no reconnect")))
     supervisor = SdkLinkSupervisor(client)
@@ -55,6 +57,7 @@ def test_live_stream_is_left_alone_and_deliberate_disconnect_is_respected(monkey
 
 
 def test_silent_stream_is_replaced_and_failures_are_rate_limited(monkeypatch):
+    """A silent stream is replaced and reconnect failures are rate-limited."""
     client, stop_recv = _fake_client(recv_alive=True)
     closed = []
     client._ws = SimpleNamespace(close=lambda: (closed.append(True), stop_recv.set()))

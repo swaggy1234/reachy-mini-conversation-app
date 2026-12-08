@@ -18,18 +18,24 @@ from numpy.typing import NDArray
 
 @dataclass
 class MouthSample:
+    """One mouth-motion measurement for a track."""
+
     motion: float  # 0..1
     aspect: float  # height/width of bright mouth band proxy
     conf: float
 
 
 class MouthMotionTracker:
+    """Track per-face lower-face intensity change and mouth-aspect history."""
+
     def __init__(self, history: int = 12) -> None:
+        """Create empty per-track frame, motion and aspect histories of length ``history``."""
         self._prev: dict[int, NDArray[np.uint8]] = {}
         self._motion: dict[int, deque[float]] = defaultdict(lambda: deque(maxlen=history))
         self._aspect: dict[int, deque[float]] = defaultdict(lambda: deque(maxlen=history))
 
     def update(self, track_id: int, frame_bgr: NDArray[np.uint8], box: list[int]) -> MouthSample | None:
+        """Update a track from its lower-face crop and return the windowed motion sample."""
         x, y, w, h = [int(v) for v in box[:4]]
         if w < 12 or h < 12:
             return None
@@ -70,6 +76,7 @@ class MouthMotionTracker:
         return MouthSample(score, a, conf=0.6)
 
     def scores(self) -> tuple[dict[int, float], dict[int, float]]:
+        """Return windowed motion scores and mean aspect per track."""
         motion = {tid: float(np.mean(v)) * 4.0 for tid, v in self._motion.items() if v}
         motion = {k: min(1.0, v) for k, v in motion.items()}
         aspect = {tid: float(np.mean(v)) for tid, v in self._aspect.items() if v}

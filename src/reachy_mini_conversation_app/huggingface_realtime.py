@@ -410,6 +410,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._sdk_playout_until = max(now, self._sdk_playout_until) + max(0.0, duration_s)
 
     def note_sdk_playback_cleared(self) -> None:
+        """Forget the SDK playout deadline after the player queue was flushed."""
         self._sdk_playout_until = 0.0
 
     def sdk_microphone_ready(self, now: float) -> bool:
@@ -1111,7 +1112,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         host = self.deps.parcs_host
                         self._parcs_transcript_pending_until = 0.0
-                        item_id = getattr(event, "item_id", None)
+                        item_id = getattr(event, "item_id", None)  # type: ignore[assignment]  # name reused from the delta branch; may be None here and every use below checks
                         if host is not None and item_id is not None:
                             if item_id in self._parcs_completed_turns:
                                 continue

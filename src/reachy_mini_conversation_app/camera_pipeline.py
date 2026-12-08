@@ -90,6 +90,7 @@ class LatestFrameSlot:
     """Overwrite-only handoff: capture always wins; YOLO never queues backlog."""
 
     def __init__(self) -> None:
+        """Start with no frame stored and YOLO idle."""
         self._lock = threading.Lock()
         self._latest: CapturedFrame | None = None
         self._pending_yolo: CapturedFrame | None = None
@@ -133,10 +134,12 @@ class LatestFrameSlot:
 
     @property
     def yolo_busy(self) -> bool:
+        """Return whether a frame is currently claimed by YOLO."""
         with self._lock:
             return self._yolo_busy
 
     def stats(self) -> dict[str, int]:
+        """Return capture, busy-drop and YOLO-busy counters."""
         with self._lock:
             return {
                 "captures": self._captures,
@@ -149,6 +152,7 @@ class DetectionSequencer:
     """Accept detection results only in non-decreasing frame-ID order."""
 
     def __init__(self) -> None:
+        """Start with no frame accepted yet."""
         self._lock = threading.Lock()
         self._last_frame_id = 0
         self._rejected = 0
@@ -170,10 +174,12 @@ class DetectionSequencer:
 
     @property
     def last_frame_id(self) -> int:
+        """Return the newest accepted frame ID."""
         with self._lock:
             return self._last_frame_id
 
     def stats(self) -> dict[str, int]:
+        """Return the last frame ID and accepted/out-of-order counts."""
         with self._lock:
             return {
                 "last_frame_id": self._last_frame_id,
@@ -199,11 +205,13 @@ class PipelineMetrics:
     _was_stale_target: bool = False
 
     def note_stale_target(self, is_stale: bool) -> None:
+        """Count transitions into a stale motor target."""
         if is_stale and not self._was_stale_target:
             self.stale_target_transitions += 1
         self._was_stale_target = is_stale
 
     def maybe_log(self, logger: Any, extra: dict[str, Any] | None = None) -> None:
+        """Log per-second pipeline rates once a second has elapsed, then reset the window."""
         now = time.monotonic()
         elapsed = now - self._window_started
         if elapsed < 1.0:

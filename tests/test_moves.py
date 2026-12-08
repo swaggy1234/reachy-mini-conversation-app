@@ -106,6 +106,7 @@ def test_stationary_launch_runs_worker_without_any_motion_writes() -> None:
 
 
 def test_no_startup_motion_waits_for_an_explicit_mode_and_fresh_face() -> None:
+    """With no startup motion, nothing moves until an explicit mode and a fresh face arrive."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -593,6 +594,7 @@ def test_publish_world_gaze_uses_same_controller_and_clamps() -> None:
 
 
 def test_publish_world_gaze_skipped_when_tracking_off() -> None:
+    """World gaze is not published while head tracking is off."""
     robot = MagicMock()
     manager = MovementManager(robot)
     result = manager.publish_world_gaze(0.5)
@@ -601,6 +603,7 @@ def test_publish_world_gaze_skipped_when_tracking_off() -> None:
 
 
 def test_cancel_voice_orient_clears_aim() -> None:
+    """Cancelling a voice orient clears its aim."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
     manager = MovementManager(robot, TrackingSettings(settle_time=0.0))
@@ -633,6 +636,7 @@ def test_stale_voice_hold_expires_then_holds_center() -> None:
 
 
 def test_group_only_gaze_holds_on_camera_loss_and_resumes_from_gesture_pose() -> None:
+    """Group-only gaze holds on camera loss and resumes from the gesture pose."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
     robot.look_at_image.return_value = create_head_pose(yaw=37)
@@ -735,6 +739,7 @@ def test_sdk_heartbeat_recovery_holds_until_a_fresh_face_observation() -> None:
 
 
 def test_supervised_shadow_rejects_tracking_and_idle_motion() -> None:
+    """Supervised shadow mode rejects tracking and idle motion."""
     robot = MagicMock()
     manager = MovementManager(robot, supervised_shadow=True)
     now = manager._now() + 30
@@ -764,6 +769,7 @@ def test_supervised_shadow_rejects_tracking_and_idle_motion() -> None:
     ],
 )
 def test_operator_mode_sets_exactly_one_worker_owner(mode, active, exclusive):
+    """Each operator mode sets exactly one worker as motion owner."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -791,6 +797,7 @@ def test_operator_mode_sets_exactly_one_worker_owner(mode, active, exclusive):
 
 
 def test_operator_cannot_arm_disabled_daemon_motors():
+    """The operator cannot arm gaze when the daemon motors are disabled."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -807,6 +814,7 @@ def test_operator_cannot_arm_disabled_daemon_motors():
 
 
 def test_operator_offscreen_turn_shares_voice_owner_and_expires_before_write():
+    """An operator off-screen turn shares the voice owner and expires before writing."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -841,6 +849,7 @@ def test_operator_offscreen_turn_shares_voice_owner_and_expires_before_write():
 
 
 def test_face_publications_cannot_cross_operator_ownership_changes():
+    """Face publications cannot cross a change of operator ownership."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -1214,6 +1223,7 @@ def test_supervised_voice_trial_arms_with_pcm_and_limits_one_wake_and_handoff(ou
 
 
 def test_supervised_voice_trial_rejects_missing_microphone_pcm():
+    """A supervised voice trial is rejected when microphone PCM is missing."""
     from reachy_mini.io.protocol import MotorControlMode
 
     robot = MagicMock()
@@ -1775,6 +1785,7 @@ def _armed_coordinated_listener():
 
 
 def test_feedback_gap_during_pending_wake_holds_then_turns_after_reverified_feedback():
+    """A feedback gap during a pending wake holds, then turns once feedback is re-verified."""
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
     speech_at = clock[0]
     assert worker.trial_accepts_wake(speech_at, reserve=True)
@@ -1825,6 +1836,7 @@ def test_feedback_gap_during_pending_wake_holds_then_turns_after_reverified_feed
 
 
 def test_expired_wake_reservation_does_not_block_the_next_wake():
+    """An expired wake reservation does not block the next wake."""
     worker, _robot, clock, _feedback, _epoch, _measured, tick = _armed_coordinated_listener()
     first = clock[0]
     assert worker.trial_accepts_wake(first, reserve=True)  # Its bearing is later rejected; no wake is published.
@@ -2073,6 +2085,7 @@ def test_continuous_follow_voice_recentres_body_and_head_before_listening(camera
 
 
 def test_continuous_no_face_timeout_is_not_a_fault_and_listens_again():
+    """A continuous-mode no-face timeout is not a fault and listening resumes."""
     worker, _robot, clock, measured, tick = _continuous_worker(0.0, 0.0)
     tick()
     assert worker.get_status()["voice_trial_result"] == "armed"
@@ -2148,6 +2161,7 @@ def _woken_from_sunk_head(target_deg=40.0):
 
 
 def test_wake_lifts_the_head_with_a_curious_tilt_and_looks_around_without_a_face(monkeypatch):
+    """A wake lifts the head with a curious tilt and looks around when no face is found."""
     monkeypatch.setenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", "1")
     worker, robot, clock, measured, tick = _woken_from_sunk_head()
     yaws = []
@@ -2179,6 +2193,7 @@ def test_wake_lifts_the_head_with_a_curious_tilt_and_looks_around_without_a_face
 
 @pytest.mark.parametrize("curious", ["0", "1"])
 def test_unexpected_head_tilt_still_stops_a_woken_turn(monkeypatch, curious):
+    """An unexpected head tilt still stops a woken turn."""
     monkeypatch.setenv("REACHY_MINI_VOICE_CURIOUS_POSTURE", curious)
     worker, robot, clock, measured, tick = _woken_from_sunk_head()
     tick(30)
@@ -2266,6 +2281,7 @@ def _auto_arm_worker(**kwargs):
 
 
 def test_auto_arm_startup_settles_the_robot_before_the_worker():
+    """Auto-arm startup settles the robot before the worker only when opted in."""
     robot, worker = _auto_arm_worker(startup_wake=True)
     worker.prepare_for_start()
     robot.enable_motors.assert_called()
@@ -2278,6 +2294,7 @@ def test_auto_arm_startup_settles_the_robot_before_the_worker():
 
 
 def test_auto_arm_retries_a_preflight_rejection_but_never_a_motion_fault():
+    """Auto-arm retries after a preflight rejection but never after a motion fault."""
     robot, worker = _auto_arm_worker(startup_wake=True)
     worker.request_gaze_mode("voice", offscreen=True)
     worker._poll_signals(10.0)
@@ -2300,6 +2317,7 @@ def test_auto_arm_retries_a_preflight_rejection_but_never_a_motion_fault():
 
 
 def test_curious_antennas_wiggle_after_a_wake_and_rest_once_the_face_is_found():
+    """The curious antennas wiggle after a wake and come to rest once the face is found."""
     from reachy_mini_conversation_app.moves import _VoiceTrial, _antennas_match
 
     _robot, worker = _auto_arm_worker()
@@ -2325,6 +2343,7 @@ def test_curious_antennas_wiggle_after_a_wake_and_rest_once_the_face_is_found():
 
 @pytest.mark.parametrize("side", (-1, 1))
 def test_ear_perk_turns_the_voice_side_antenna_outward(side):
+    """The ear perk turns the antenna on the voice's side outward."""
     from reachy_mini_conversation_app.moves import _VoiceTrial
 
     _robot, worker = _auto_arm_worker()
@@ -2340,6 +2359,7 @@ def test_ear_perk_turns_the_voice_side_antenna_outward(side):
 
 
 def test_world_aim_moves_toward_a_remembered_bearing_only_after_the_handoff():
+    """The world aim moves toward a remembered bearing only after the voice-turn handoff."""
     robot, worker = _auto_arm_worker()
     worker._head_tracking = True
     worker._operator_mode, worker._exclusive_group_gaze = "social", True
@@ -2372,7 +2392,6 @@ def test_feedback_gap_resume_still_stops_if_the_returned_pose_is_wrong():
     feedback[0] = False
     for _ in range(10):
         tick()
-    calls = robot.set_target.call_count
     c, s = math.cos(math.radians(-30)), math.sin(math.radians(-30))
     measured["head"] = np.array(((c, -s, 0, 0), (s, c, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))) @ measured["head"]
     measured["freeze"] = True
@@ -2384,6 +2403,7 @@ def test_feedback_gap_resume_still_stops_if_the_returned_pose_is_wrong():
 
 
 def test_a_face_in_view_while_listening_starts_group_gaze_tracking_without_a_wake():
+    """A face in view while listening starts group gaze tracking without a wake."""
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
     assert not worker.adopt_visible_face(7, clock[0])  # Single-trial (non-continuous) sessions never adopt.
     worker._continuous = True
@@ -2394,6 +2414,7 @@ def test_a_face_in_view_while_listening_starts_group_gaze_tracking_without_a_wak
 
 
 def test_face_adoption_never_overrides_a_reserved_wake_or_stale_feedback():
+    """Face adoption never overrides a reserved wake or stale feedback."""
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
     worker._continuous = True
     assert worker.trial_accepts_wake(clock[0], reserve=True)
@@ -2509,7 +2530,9 @@ def test_turn_that_stalls_short_of_the_bearing_still_looks_around():
 
 
 def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
-    """The array reads 0-180°: a voice 150° behind-left reads as 30° front-left. After one full look-around
+    """After an empty look-around at the heard bearing, the turn re-aims at the mirror direction behind.
+
+    The array reads 0-180°: a voice 150° behind-left reads as 30° front-left. After one full look-around
     at 30° with nobody there, the turn re-aims at the mirror (150°) without a fault, keeping the body within
     90° (live 2026-12-07: the base stalled near the 110° limit) and letting the head cover the rest.
     """
@@ -2545,8 +2568,10 @@ def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
 
 
 def test_wake_straight_ahead_with_nobody_in_view_turns_around():
-    """Live 2026-12-07 14:00: "Hey Reachy" read as straight ahead (the array cannot tell front from back) with no
-    face in view, and the wake ended without a turn. It now turns around, the body staying within 90°.
+    """A straight-ahead wake with nobody in view turns around, the body staying within 90°.
+
+    Live 2026-12-07 14:00: "Hey Reachy" read as straight ahead (the array cannot tell front from back) with no
+    face in view, and the wake ended without a turn.
     """
     from reachy_mini_conversation_app.moves import _MIRROR_BODY_LIMIT_RAD
 
@@ -2576,6 +2601,7 @@ def test_wake_straight_ahead_with_nobody_in_view_turns_around():
 
 
 def test_wake_straight_ahead_with_someone_in_view_does_not_turn_around():
+    """A straight-ahead wake with someone in view does not turn around."""
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
     worker._trial_step_rad = math.pi
     speech_at = clock[0]
@@ -2670,6 +2696,7 @@ def test_without_the_fix_the_sagging_head_ratchets_down(monkeypatch):
     ],
 )
 def test_arm_start_height_only_corrects_sag(measured_z, expected):
+    """The arm start height only corrects sag, keeping the measured rotation and position."""
     worker = MovementManager(MagicMock(), TrackingSettings(), supervised_voice_trial=True)
     worker._arm_height_m = -0.0044
     pose = create_head_pose(yaw=20.0, pitch=-7.0, roll=3.0, mm=True)
@@ -2681,6 +2708,7 @@ def test_arm_start_height_only_corrects_sag(measured_z, expected):
 
 
 def test_first_arm_and_nonfinite_height_use_the_measured_pose():
+    """The first arm and a non-finite height use the measured pose."""
     worker = MovementManager(MagicMock(), TrackingSettings(), supervised_voice_trial=True)
     pose = create_head_pose(yaw=0.0, mm=True)
     pose[2, 3] = -0.007
@@ -2691,6 +2719,7 @@ def test_first_arm_and_nonfinite_height_use_the_measured_pose():
 
 
 def test_motion_fault_clears_the_held_height():
+    """A motion fault clears the held height."""
     worker, _robot, clock, _measured, _tick = _sagging_worker()
     assert worker._arm_height_m is not None
     with worker._status_lock:
@@ -2699,6 +2728,7 @@ def test_motion_fault_clears_the_held_height():
 
 
 def test_stale_feedback_rejects_the_arm_without_touching_the_held_height():
+    """Stale feedback rejects the arm without touching the held height."""
     worker, robot, clock, measured, tick = _sagging_worker()
     held = worker._arm_height_m
     worker.set_motion_feedback_source(lambda now: None)

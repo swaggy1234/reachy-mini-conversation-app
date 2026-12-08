@@ -2,6 +2,7 @@ from reachy_mini_conversation_app.attention.av_learning import AVLearning
 
 
 def test_verified_offsets_converge_on_controlled_holdout_and_survive_restart(tmp_path):
+    """Verified offsets converge on a controlled holdout and persist across a restart."""
     db = tmp_path / "calibration.sqlite3"
     learning = AVLearning(db)
     learning.record({"outcome": "camera_stall_or_reconnect"})

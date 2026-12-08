@@ -13,7 +13,7 @@ import asyncio
 import logging
 import sqlite3
 import threading
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -67,6 +67,7 @@ from reachy_mini_conversation_app.face_embeddings import (
 )
 from reachy_mini_conversation_app.group_attention import (
     GroupAttention,
+    AttentionSnapshot,
     SoundDirectionReader,
     social_attention_enabled,
 )
@@ -96,7 +97,7 @@ from reachy_mini_conversation_app.identity_observability import (
 )
 from reachy_mini_conversation_app.attention.group_framing import SurveySweep, GroupFraming
 from reachy_mini_conversation_app.attention.wake_behavior import WakeRequest, WakeBehavior
-from reachy_mini_conversation_app.speaker_evidence_adapter import (
+from reachy_mini_conversation_app.speaker_evidence_adapter import (  # type: ignore[attr-defined]  # shim swaps itself for attention.speaker_evidence_adapter in sys.modules
     DoAFaceClaim,
     AudioObservation,
     VisualObservation,
@@ -319,16 +320,26 @@ class _TrackingSink(Protocol):
         max_step_rad: float | None = None,
         person_id: int | None = None,
         offscreen_frame_at: float | None = None,
+        offscreen_speech_at: float | None = None,
+        offscreen_wake_deadline: float | None = None,
         offscreen_measured_yaw: Callable[[], float | None] | None = None,
         dry_run: bool = False,
         wake_side: int | None = None,
         nobody_in_view: bool = False,
-    ) -> dict:
-        """Optional: bounded world-yaw step for offscreen voice (MovementManager)."""
+    ) -> dict[str, Any]:
+        """Publish a bounded world-yaw step for offscreen voice (optional; MovementManager)."""
         ...
 
     def cancel_voice_orient(self) -> None:
-        """Optional: immediate stop of voice-driven gaze."""
+        """Stop voice-driven gaze immediately (optional)."""
+        ...
+
+    def request_gaze_mode(self, mode: str, *, offscreen: bool = False) -> None:
+        """Queue an atomic gaze-ownership change on the movement writer."""
+        ...
+
+    def clear_move_queue(self) -> None:
+        """Stop the active move and discard queued primary moves."""
         ...
 
     def set_exclusive_group_gaze(self, enabled: bool) -> None: ...
@@ -354,7 +365,7 @@ class _TrackingSink(Protocol):
     def head_tracking_enabled(self) -> bool: ...
 
     def set_head_tracking(self, enabled: bool) -> bool:
-        """Optional: enable/disable face-follow (emergency stop uses False)."""
+        """Enable or disable face-follow (optional; emergency stop uses False)."""
         ...
 
 
@@ -421,7 +432,7 @@ class PeopleGaze:
         self._offscreen_prediction: tuple[float, float] | None = None
         self._wake_behavior = WakeBehavior()
         self._wake_seek_reason = "waiting_for_wake_phrase"
-        self._last_wake_proposal: dict | None = None
+        self._last_wake_proposal: dict[str, Any] | None = None
         self._group_gaze_enabled = group_gaze_enabled()
         if self._group_gaze_enabled and movement_manager is not None:
             movement_manager.set_exclusive_group_gaze(True)
@@ -468,7 +479,7 @@ class PeopleGaze:
         self._doa_self_speech_until = 0.0
         # Co-host mode: remembered audience bearings, so the host can present to people now out of view.
         self._presenter = PresenterSweep()
-        self._policy_prev: dict[str, object] = {}
+        self._policy_prev: dict[str, Any] = {}
         self._policy_mode = attention_policy_mode.resolve()
         self._pending_introduction: tuple[str, str, float] | None = None
         self._group_framing = GroupFraming()
@@ -480,12 +491,12 @@ class PeopleGaze:
             int, tuple[float, float]
         ] = {}  # track -> first seen continuously (listening-state adoption)
         self._direction_playout_until = 0.0
-        self._doa_shadow: dict[str, object] = {}
+        self._doa_shadow: dict[str, Any] = {}
         # Supervised test: after one successful voice step, block further voice turns
         # until process restart (prevents automatic second attempts).
         self._voice_orient_single_shot_done = False
         self._voice_trial_generation_seen = 0
-        self._last_multiparty: dict[str, object] | None = None
+        self._last_multiparty: dict[str, Any] | None = None
         export_dir = Path(os.environ.get("REACHY_MINI_ATTENTION_DRYRUN_DIR", "/tmp/reachy_attention_dryrun"))
         self._multiparty_dryrun = AttentionDryRunLog(
             export_path=export_dir / "attention_decisions.jsonl",
@@ -511,9 +522,9 @@ class PeopleGaze:
         self._thread: threading.Thread | None = None
         self._identity_store = LocalIdentityStore(instance_path) if instance_path is not None else None
         self._av_learning = None
-        self._av_attempt: dict | None = None
+        self._av_attempt: dict[str, Any] | None = None
         self._av_lock = threading.Lock()
-        self._av_model: dict = {"offset_deg": 0.0, "version": 0}
+        self._av_model: dict[str, Any] = {"offset_deg": 0.0, "version": 0}
         if instance_path is not None and os.getenv("REACHY_MINI_AV_LEARNING") == "1":
             from reachy_mini_conversation_app.attention.av_learning import AVLearning
 
@@ -822,7 +833,7 @@ class PeopleGaze:
                 just_recognized = named and time.monotonic() - track.identity_seen_at < 2.0
                 memories: list[str] = []
                 if named and self._identity_store is not None:
-                    memories = [fact.text for fact in self._identity_store.memories(track.identity_name)]
+                    memories = [fact.text for fact in self._identity_store.memories(cast(str, track.identity_name))]
                 roster.append(
                     {
                         "track_id": track.id,
@@ -1025,7 +1036,7 @@ class PeopleGaze:
             )
 
     def _only_unrecognized_in_turn_locked(self, track: PersonTrack, name: str) -> bool:
-        """True when ``track`` is unrecognized and every other face seen this turn is someone else by name."""
+        """Return True when ``track`` is unrecognized and every other face seen this turn is someone else by name."""
         if track.identity_name is not None:
             return False
         scene = (track.id, track.appearance_generation)
@@ -1353,7 +1364,7 @@ class PeopleGaze:
                 if (
                     not verdict["accepted"]
                     and verdict["decision"] == "reject_weak_interval_doa"
-                    and int(self._doa_shadow.get("speech_flag_count") or 0) >= 2
+                    and int(cast(Any, self._doa_shadow.get("speech_flag_count")) or 0) >= 2
                     and self._doa_shadow.get("world_yaw_rad") is not None
                 ):
                     # The live correlation missed the firmware flag, but the utterance's own in-window polls carry
@@ -1818,6 +1829,7 @@ class PeopleGaze:
             logger.info("Voice orient single-shot latch ON — apply Voice mode again to rearm the dashboard trial")
 
     def operator_gaze_mode(self) -> str:
+        """Return the effective gaze mode: the operator's choice, else voice/face/off from the current motor flags."""
         if self._operator_gaze_mode is not None:
             return self._operator_gaze_mode
         if self._group_gaze_enabled and self._speech_direction_motors:
@@ -1831,7 +1843,8 @@ class PeopleGaze:
             if self._speech_direction is not None:
                 self._speech_direction.calibration_offset_rad = math.radians(self._av_model["offset_deg"])
 
-    def av_learning_status(self) -> dict:
+    def av_learning_status(self) -> dict[str, Any]:
+        """Return the audio-visual learning state with the latest speech-direction readings."""
         if self._av_learning is None:
             return {"enabled": False}
         attention = self._last_multiparty or {}
@@ -1844,6 +1857,7 @@ class PeopleGaze:
         }
 
     def control_av_learning(self, action: str, attempt_id: int | None) -> bool:
+        """Apply an operator action to an audio-visual attempt while gaze motors are idle; return success."""
         if (
             self._av_learning is None
             or self.operator_gaze_mode() not in {"off", "shadow"}
@@ -1857,7 +1871,14 @@ class PeopleGaze:
         self._reload_av_model()
         return True
 
-    def _begin_av_attempt(self, now, at, before, predicted, command) -> None:
+    def _begin_av_attempt(
+        self,
+        now: float,
+        at: float,
+        before: NDArray[np.float64] | None,
+        predicted: float,
+        command: Any,
+    ) -> None:
         if self._av_learning is None or before is None:
             return
         self._finish_av_attempt("superseded")
@@ -1886,7 +1907,9 @@ class PeopleGaze:
             except (OSError, ValueError, sqlite3.Error):
                 logger.warning("Audio-visual attempt could not be saved", exc_info=True)
 
-    def _observe_av_attempt(self, at, pose, bearings, contaminated: bool) -> None:
+    def _observe_av_attempt(
+        self, at: float, pose: NDArray[np.float64] | None, bearings: dict[int, float], contaminated: bool
+    ) -> None:
         reason = None
         with self._av_lock:
             attempt = self._av_attempt
@@ -1943,6 +1966,7 @@ class PeopleGaze:
             self._finish_av_attempt(reason)
 
     def operator_gaze_status(self) -> dict[str, object]:
+        """Return the dashboard gaze status: selected and active mode, worker and camera health, and wake/attention state."""
         from reachy_mini_conversation_app.attention.voice_attention import (
             voice_attention_enabled,
             voice_orient_motors_enabled,
@@ -2080,6 +2104,7 @@ class PeopleGaze:
         supervised_arm: bool = False,
         microphone_ready: Callable[[float], bool] | None = None,
     ) -> dict[str, object]:
+        """Switch the operator gaze mode (off/face/voice/social/shadow) on the movement owner and return the result."""
         from reachy_mini_conversation_app.attention.voice_attention import (
             voice_attention_enabled,
             voice_orient_motors_enabled,
@@ -2636,7 +2661,7 @@ class PeopleGaze:
         except Exception:
             pass
 
-    def attention_snapshot(self):
+    def attention_snapshot(self) -> AttentionSnapshot:
         """Return the social attention debug snapshot for tests / HUD."""
         return self._attention.snapshot()
 
@@ -2858,7 +2883,7 @@ class PeopleGaze:
         *,
         frame_id: int,
         captured_at: float,
-        boxes: tuple[tuple[int, int, int, int, float], ...] | list,
+        boxes: tuple[tuple[int, int, int, int, float], ...] | list[Any],
         frame_shape: tuple[int, ...],
         attention_hud: object,
         identity_error: str | None,
@@ -3092,7 +3117,7 @@ class PeopleGaze:
         return None
 
     def _camera_recover_blocked(self, now: float) -> bool:
-        """True while a recent recover should be left alone."""
+        """Return True while a recent recover should be left alone."""
         if self._camera_recover_at <= 0.0:
             return False
         elapsed = now - self._camera_recover_at
@@ -3440,10 +3465,10 @@ class PeopleGaze:
         if arrivals:
             self._attention.note_arrivals(arrivals, now)
         if self._face_bearing is not None and visible:
-            bearings: list[tuple[int, float]] = []
+            live_bearings: list[tuple[int, float]] = []
             for track in visible:
                 try:
-                    bearings.append(
+                    live_bearings.append(
                         (
                             track.id,
                             self._face_bearing(round(track.raw_center[0]), round(track.raw_center[1])),
@@ -3453,9 +3478,9 @@ class PeopleGaze:
                     # Browser-only / no_media: look_at_image may lack a live camera peer.
                     # Still publish overlays + motor aims; skip this track's bearing.
                     logger.debug("face bearing unavailable for track %s", track.id, exc_info=True)
-            if bearings:
+            if live_bearings:
                 with self._lock:
-                    self._bearings, self._bearings_at = bearings, observed_at
+                    self._bearings, self._bearings_at = live_bearings, observed_at
         # DoA↔face active speaker (by track id — works for Unknown / Person N).
         # Association is spatial only — never treated as verified speaker ID.
         doa_speaker: int | None = None
@@ -4242,7 +4267,7 @@ class PeopleGaze:
             and (self._enrollment_future is None or self._enrollment_future.done())
             and visible
         ):
-            crops = [
+            crops: list[tuple[int, int, NDArray[np.uint8] | None, tuple[int, int, int, int] | None]] = [
                 (
                     track.id,
                     track.appearance_generation,
@@ -4306,7 +4331,7 @@ class PeopleGaze:
         speech_yaw = getattr(direction, "world_yaw_rad", None) if direction is not None else None
         evidence = getattr(direction, "evidence", None) if direction is not None else None
         actuation = (self._last_multiparty or {}).get("social_actuation") or {}
-        faces = []
+        faces: list[dict[str, Any]] = []
         for track in sorted(visible, key=lambda t: t.raw_center[0]):
             x, y, bw, bh = track.bounding_box
             faces.append(
@@ -4353,8 +4378,8 @@ class PeopleGaze:
     def _policy_context(
         self,
         now: float,
-        faces: list[dict[str, object]],
-        capture_pose: object,
+        faces: list[dict[str, Any]],
+        capture_pose: Any,
         host_context: object,
         social_decision: object,
         actuation: dict[str, object],
@@ -4420,7 +4445,7 @@ class PeopleGaze:
             "speaking": speaking,
             "speaker_track": speaker,
             "speaking_s": (now - since) if since is not None else None,
-            "turn_s": (now - float(start)) if speaking else None,
+            "turn_s": (now - float(cast(Any, start))) if speaking else None,
             "floor": "robot" if self._responding else ("human" if speaking else "open"),
             "prev_behaviour": self._policy_prev.get("behaviour"),
             "prev_target": self._policy_prev.get("target"),
@@ -4441,7 +4466,7 @@ class PeopleGaze:
         return {"schema": 2, "obs": obs, "teacher": teacher}
 
     def _step(self) -> None:
-        """Synchronous one-shot for unit tests: capture → YOLO → apply once."""
+        """Run one synchronous capture → YOLO → apply pass (unit tests)."""
         captured = self._capture_once()
         if captured is None:
             return
@@ -4613,14 +4638,14 @@ class PeopleGaze:
                 try:
                     from . import insightface_encoder as _ife
 
-                    pts = _ife.landmarks_for_box(frame, box)
+                    pts = _ife.landmarks_for_box(cast("NDArray[np.uint8]", frame), box)
                 except Exception:
                     pts = None
                 if pts is not None:
                     with self._lock:
-                        for track in self._tracks:
-                            if track.id == person and track.appearance_generation == generation:
-                                track.landmarks = pts
+                        for marked in self._tracks:
+                            if marked.id == person and marked.appearance_generation == generation:
+                                marked.landmarks = pts
                                 break
             try:
                 embedding = store.embed_face(crop)
@@ -4664,7 +4689,7 @@ class PeopleGaze:
                 else:
                     merged = previous_embedding * 0.7 + embedding * 0.3
                     norm = float(np.linalg.norm(merged))
-                    self._appearance[person] = merged / norm if norm > 0 else embedding
+                    self._appearance[person] = cast("NDArray[np.float32]", merged / norm if norm > 0 else embedding)
                 if not named_profiles or ranked is None:
                     continue
                 self._identity.ensure_track(person, generation)

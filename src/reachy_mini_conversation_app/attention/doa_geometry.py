@@ -59,7 +59,7 @@ def doa_bin(angle_rad: float | None) -> str:
 
 
 def head_relative_unit_vector(angle_rad: float) -> NDArray[np.float64]:
-    """Unit direction in the head/array frame used by SoundDirectionReader.
+    """Return the unit direction in the head/array frame used by SoundDirectionReader.
 
     Reachy axes: x forward, y left, z up. SDK angle ``a`` maps to
     ``[sin(a), cos(a), 0]`` so that:

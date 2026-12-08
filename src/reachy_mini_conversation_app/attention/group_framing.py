@@ -107,6 +107,7 @@ class GroupFraming:
         return len(self._clusters(now))
 
     def forget(self) -> None:
+        """Clear all remembered people and stop any turn-taking."""
         self._seen.clear()
         self._keep.clear()
         self._stop_alternating()
@@ -130,7 +131,7 @@ class GroupFraming:
         self._alternating_since = self._arrived_at = None
 
     def _near(self, bearing: float, now: float, radius: float) -> tuple[int, float] | None:
-        """The remembered person nearest ``bearing`` within ``radius``."""
+        """Return the remembered person nearest ``bearing`` within ``radius``, if any."""
         best = min(
             ((abs(math.remainder(b - bearing, math.tau)), (t, b)) for t, b in self._clusters(now)),
             default=None,
@@ -258,7 +259,7 @@ class GroupFraming:
         return FramingAim("voice_seek", -400, world_yaw=yaw)
 
     def _clusters(self, now: float) -> list[tuple[int, float]]:
-        """(representative track, bearing) of each remembered cluster, ordered by bearing."""
+        """Return (representative track, bearing) for each remembered cluster, ordered by bearing."""
         points = sorted(
             (bearing, track) for track, (bearing, _) in self._seen.items() if now <= self._keep.get(track, now)
         )
@@ -315,7 +316,7 @@ class GroupFraming:
             self._alternating_since = now
             # Start from whoever the gaze is nearest (normally the person in view).
             if self._glide is not None:
-                start = min(clusters, key=lambda c: abs(math.remainder(c[1] - self._glide, math.tau)))
+                start = min(clusters, key=lambda c: abs(math.remainder(c[1] - self._glide, math.tau)))  # type: ignore[operator]  # safe: guarded by the `is not None` check above; min() calls the key synchronously
             else:
                 start = max(clusters, key=lambda c: self._seen.get(c[0], (0.0, 0.0))[1])
             self._index = clusters.index(start)
@@ -409,13 +410,16 @@ class SurveySweep:
 
     @property
     def active(self) -> bool:
+        """Return True while sweep legs remain."""
         return bool(self._legs)
 
     def start(self, current_yaw: float, now: float) -> None:
+        """Begin a sweep to ``reach_rad`` on the side of ``current_yaw``, then to the mirror side."""
         first = math.copysign(self.reach_rad, current_yaw if current_yaw else 1.0)
         self._legs, self._yaw, self._at = [first, -first], current_yaw, now
 
     def cancel(self) -> None:
+        """Abort the sweep."""
         self._legs = []
 
     def step(self, now: float) -> float | None:

@@ -26,6 +26,8 @@ from calibration import Calibration
 
 
 class AttrState(str, Enum):
+    """Overall speaker-attribution state for a frame."""
+
     SILENCE = "silence"
     VISIBLE_SPEAKER = "visible_speaker"
     MULTIPLE_SPEAKERS = "multiple_speakers"
@@ -35,6 +37,8 @@ class AttrState(str, Enum):
 
 @dataclass
 class TrackEvidence:
+    """Per-track evidence and the resulting speaking role."""
+
     track_id: int
     name: str
     box: list[int]
@@ -51,6 +55,8 @@ class TrackEvidence:
 
 @dataclass
 class AttributionResult:
+    """Attribution outcome for one frame, with speech, DoA and backend details."""
+
     state: AttrState
     active_ids: list[int]
     tracks: list[TrackEvidence]
@@ -69,6 +75,8 @@ class AttributionResult:
 
 @dataclass
 class AttributionConfig:
+    """Thresholds, fusion weights and hold times for speaker attribution."""
+
     # Neural gate (primary)
     lrasd_speak_min: float = 0.55
     lrasd_margin: float = 0.10
@@ -94,6 +102,7 @@ class SpeakerAttributionManager:
     """Causal multimodal attribution with honest neural-availability reporting."""
 
     def __init__(self, config: AttributionConfig | None = None, *, calibration: Calibration | None = None) -> None:
+        """Store the config and calibration and reset speech and active-speaker holds."""
         self.cfg = config or AttributionConfig()
         self.calibration = calibration or Calibration()
         self._last_speech_true_at: float | None = None
@@ -102,6 +111,7 @@ class SpeakerAttributionManager:
 
     @property
     def doa_offset_rad(self) -> float:
+        """Return the calibrated DoA offset in radians."""
         return self.calibration.offset_rad
 
     def attribute(
@@ -121,6 +131,7 @@ class SpeakerAttributionManager:
         now: float | None = None,
         camera_mirrored: bool = False,
     ) -> AttributionResult:
+        """Attribute the current speech to visible tracks from DoA, LR-ASD and mouth evidence."""
         t0 = time.perf_counter()
         now = time.monotonic() if now is None else now
         cfg = self.cfg

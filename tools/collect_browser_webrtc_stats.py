@@ -28,6 +28,7 @@ def _chrome_path() -> Path:
 
 
 def main() -> None:
+    """Open the stats page in Chrome for one WebRTC session and collect the uploaded results."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="192.168.1.141")
     parser.add_argument("--seconds", type=float, default=120)

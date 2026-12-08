@@ -27,6 +27,7 @@ def voice_orient_max_step_rad() -> float | None:
 
 
 def voice_orient_hold_s() -> float:
+    """Return the voice-orient hold time from env, clamped to 0.5-4 s (default 4 s, or 2 s with a step cap)."""
     default = 4.0 if voice_orient_max_step_rad() is None else 2.0
     try:
         hold = float(os.environ.get("REACHY_MINI_VOICE_ORIENT_HOLD_S", str(default)))

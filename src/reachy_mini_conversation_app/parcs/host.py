@@ -5,17 +5,18 @@ import os
 import time
 import logging
 from enum import StrEnum
+from typing import cast
 from threading import RLock
 from collections import deque
 from dataclasses import dataclass
 
 from .knowledge import load_index
-
-
-logger = logging.getLogger(__name__)
 from .tour_intent import TOPICS, words, visitor_intent, invitation_reply, addresses_audience, is_topic_reference
 from .visitor_arrival import MAX_FRAME_GAP, OFFER_TIMEOUT, DISPATCH_TIMEOUT, VisitorOffer, VisitorArrival
 from reachy_mini_conversation_app.multiparty_attention import SpeakerEvidence
+
+
+logger = logging.getLogger(__name__)
 
 
 HOST_MOTION_TOOLS = frozenset(
@@ -42,6 +43,8 @@ class HostState(StrEnum):
 
 
 class VisitPhase(StrEnum):
+    """Coarse visit stage derived from host state and visitor-offer status."""
+
     WAITING = "waiting"
     VISITORS_PRESENT = "visitors_present"
     GREETING = "greeting"
@@ -152,6 +155,7 @@ class InteractionOrchestrator:
                 self._empty_since = None
 
     def clear_face_presence(self, now: float) -> None:
+        """Forget arrival tracking and any current speaker evidence."""
         with self._lock:
             self._arrivals.clear(now)
             self._empty_since = None
@@ -165,6 +169,7 @@ class InteractionOrchestrator:
         return not self._arrivals.fresh(now) or now - offer.last_seen <= 1.2
 
     def arrival_for_gaze(self, now: float) -> tuple[int, ...]:
+        """Return stable arrival tracks the gaze may acknowledge: the offer's tracks, or eligible ones when idle and out of cooldown."""
         with self._lock:
             stable = self._arrivals.stable_tracks(now)
             if self._visitor_offer is not None:
@@ -174,6 +179,7 @@ class InteractionOrchestrator:
             return ()
 
     def visit_phase(self, now: float) -> VisitPhase:
+        """Return the current visit phase."""
         with self._lock:
             if self.host.state == HostState.CLOSING or self.host.intent == "proactive_decline":
                 return VisitPhase.WRAP_UP
@@ -241,6 +247,7 @@ class InteractionOrchestrator:
             return offer
 
     def dispatch_greeting(self, offer: VisitorOffer, now: float, *, audio_ready: bool) -> bool:
+        """Mark a reserved greeting as sent if its visitors are still present and audio is ready; else close it as unsent."""
         with self._lock:
             if self._visitor_offer is not offer or offer.dispatched:
                 return False
@@ -253,6 +260,7 @@ class InteractionOrchestrator:
             return True
 
     def cancel_greeting(self, now: float, reason: str, *, unsent_only: bool = False) -> None:
+        """Close the pending visitor offer with ``reason`` (only if unsent when ``unsent_only``)."""
         with self._lock:
             if unsent_only and (self._visitor_offer is None or self._visitor_offer.dispatched):
                 return
@@ -763,14 +771,14 @@ def _host_state_instructions(interaction: InteractionOrchestrator) -> str:
         "proactive_greeting": "Introduce yourself as Reachy and ask once if the visitors would like to hear about Northeastern's PARCS Lab.",
         "proactive_clarify": "Briefly ask once whether they would like the lab tour or had a different question.",
         "proactive_decline": "Briefly and warmly acknowledge the visitor's decline. Ask no follow-up question.",
-    }.get(state["intent"])
+    }.get(cast(str, state["intent"]))
     if greeting_instruction:
         return (
             "\n"
             + greeting_instruction
             + " Use one short utterance, then wait. Do not start the tour or call motion tools."
         )
-    options = [TOPICS[key][0] for key in state["planned_options"]]
+    options = [TOPICS[key][0] for key in cast("tuple[str, ...]", state["planned_options"])]
     return (
         f"\nYou are hosting PARCS Lab. State: {state['state']}. Depth: {state['depth']}. "
         f"Visitor intent: {state['intent']}. Current topic: {state['topic']}. Previous topic: {state['previous_topic']}. "

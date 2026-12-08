@@ -47,6 +47,7 @@ class ContinualLearningGate:
         enabled: bool = False,
         thresholds: RecognitionThresholds | None = None,
     ) -> None:
+        """Bind the learning gate to the gallery database; it stays inactive unless enabled."""
         self.database_path = Path(database_path)
         self.enabled = enabled
         self.thresholds = thresholds
@@ -193,6 +194,6 @@ class ContinualLearningGate:
                 ),
             )
             connection.commit()
-            return int(cur.lastrowid)
+            return int(cur.lastrowid)  # type: ignore[arg-type]  # lastrowid is set by the INSERT just executed
         finally:
             connection.close()

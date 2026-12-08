@@ -23,6 +23,7 @@ def _frame(frame_id: int, value: int = 0) -> CapturedFrame:
 
 
 def test_latest_frame_only_overwrites_pending() -> None:
+    """The latest-frame slot keeps only the newest pending frame without counting idle overwrites as drops."""
     slot = LatestFrameSlot()
     slot.publish(_frame(1, 1))
     slot.publish(_frame(2, 2))
@@ -35,6 +36,7 @@ def test_latest_frame_only_overwrites_pending() -> None:
 
 
 def test_drops_frames_while_yolo_busy() -> None:
+    """Frames overwritten while YOLO is busy are counted as busy drops."""
     slot = LatestFrameSlot()
     slot.publish(_frame(1))
     first = slot.take_for_yolo()
@@ -49,6 +51,7 @@ def test_drops_frames_while_yolo_busy() -> None:
 
 
 def test_detection_sequencer_rejects_out_of_order() -> None:
+    """The detection sequencer rejects results older than the last accepted frame."""
     seq = DetectionSequencer()
     newer = DetectionResult(frame_id=5, captured_at=1.0, inferred_at=1.1, boxes=())
     older = DetectionResult(frame_id=4, captured_at=0.9, inferred_at=1.2, boxes=())
@@ -59,6 +62,7 @@ def test_detection_sequencer_rejects_out_of_order() -> None:
 
 
 def test_detection_sequencer_rejects_duplicate_frame_id() -> None:
+    """The detection sequencer rejects a duplicate frame id."""
     seq = DetectionSequencer()
     first = DetectionResult(frame_id=3, captured_at=1.0, inferred_at=1.1, boxes=())
     duplicate = DetectionResult(frame_id=3, captured_at=1.0, inferred_at=1.2, boxes=())
@@ -68,6 +72,7 @@ def test_detection_sequencer_rejects_duplicate_frame_id() -> None:
 
 
 def test_stale_yolo_result_does_not_publish_aims(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stale YOLO result does not publish aim targets."""
     robot = MagicMock()
     sink = MagicMock()
     monkeypatch.setattr(
@@ -85,6 +90,7 @@ def test_stale_yolo_result_does_not_publish_aims(monkeypatch: pytest.MonkeyPatch
 
 
 def test_preview_raw_and_annotated_share_sdk_frame() -> None:
+    """Raw and annotated preview snapshots are both JPEGs of the same SDK frame."""
     from reachy_mini_conversation_app.face_preview import FacePreview
 
     preview = FacePreview()
@@ -100,6 +106,7 @@ def test_preview_raw_and_annotated_share_sdk_frame() -> None:
 
 
 def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The preview page defaults to H.264 WebRTC with a browser-drawn box overlay."""
     monkeypatch.delenv("REACHY_MINI_PREVIEW_MODE", raising=False)
     from reachy_mini_conversation_app.face_preview import FacePreview
 
@@ -118,6 +125,7 @@ def test_preview_page_defaults_to_h264_with_browser_overlay(monkeypatch: pytest.
 
 
 def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The MJPEG preview mode serves the raw stream and the attention mode controls."""
     monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
     from reachy_mini_conversation_app.face_preview import FacePreview
 
@@ -130,6 +138,7 @@ def test_preview_page_mjpeg_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
+    """The overlay JSON reports SDK frame dimensions so boxes align with the video."""
     import json
 
     from reachy_mini_conversation_app.face_preview import FacePreview
@@ -165,6 +174,7 @@ def test_overlay_json_uses_sdk_frame_dimensions_for_box_alignment() -> None:
 
 
 def test_yolo_uses_latest_frame_slot_not_second_get_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """YOLO consumes the latest-frame slot instead of calling get_frame a second time."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -186,6 +196,7 @@ def test_yolo_uses_latest_frame_slot_not_second_get_frame(monkeypatch: pytest.Mo
 
 
 def test_yolo_worker_exception_releases_busy_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An exception in the YOLO worker releases the busy flag."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -235,6 +246,7 @@ def test_frames_use_the_measured_pose_available_at_receipt(monkeypatch: pytest.M
 
 
 def test_clean_worker_shutdown_joins_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopping the tracker joins its worker threads cleanly."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -252,6 +264,7 @@ def test_clean_worker_shutdown_joins_threads(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_start_does_not_create_duplicate_camera_readers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Starting the tracker twice does not create duplicate camera readers."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -312,6 +325,7 @@ def test_update_tracking_faces_not_called_concurrently(monkeypatch: pytest.Monke
 
 
 def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An older detection does not overwrite tracking from a newer frame."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     sink = MagicMock()
@@ -352,6 +366,7 @@ def test_old_detection_does_not_overwrite_newer_tracking(monkeypatch: pytest.Mon
 
 
 def test_camera_loop_does_not_republish_aims_without_new_yolo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The camera loop does not republish aims until a new YOLO result arrives."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -373,6 +388,7 @@ def test_camera_loop_does_not_republish_aims_without_new_yolo(monkeypatch: pytes
 
 
 def test_existing_geometric_tracking_still_works() -> None:
+    """Geometric multi-face tracking keeps stable track ids."""
     tracker = PeopleGaze()
     for step in range(8):
         tracker.update([(200, 200, 80, 80), (500, 220, 80, 80)], now=step * 0.1)
@@ -382,6 +398,7 @@ def test_existing_geometric_tracking_still_works() -> None:
 def test_camera_gap_triggers_hard_webrtc_recover(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A camera frame gap triggers a hard WebRTC recovery."""
     robot = MagicMock()
     media = robot.media
     camera = MagicMock()
@@ -413,6 +430,7 @@ def test_camera_gap_triggers_hard_webrtc_recover(
 
 
 def test_camera_recover_respects_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Camera recovery is not retried during its cooldown."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -540,6 +558,7 @@ def test_advancing_rtp_gets_one_video_keyframe_request_before_replacement(monkey
 
 
 def test_video_stall_invalidates_aim_without_replacing_active_audio(monkeypatch):
+    """A video stall clears the aim but defers WebRTC recovery while outgoing audio is active."""
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
@@ -569,6 +588,7 @@ def test_video_stall_invalidates_aim_without_replacing_active_audio(monkeypatch)
 
 
 def test_webrtc_stats_keep_unsupported_counters_unavailable():
+    """WebRTC stats report counters missing from the structure as None."""
     from reachy_mini_conversation_app.webrtc_health import read_stats
 
     class Structure(dict):
@@ -601,6 +621,7 @@ def test_webrtc_stats_keep_unsupported_counters_unavailable():
 
 
 def test_h264_trace_identifies_parameter_sets_and_idr():
+    """The H.264 trace finds SPS, PPS and IDR NAL units in Annex B and AVC streams."""
     from reachy_mini_conversation_app.webrtc_health import h264_nal_types
 
     annex = bytes.fromhex("00000001676400000168770000016544")

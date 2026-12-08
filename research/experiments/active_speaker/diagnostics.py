@@ -16,6 +16,7 @@ from reachy_mini_conversation_app.attention.doa_geometry import world_yaw_from_d
 
 
 def read_pose(host: str) -> dict:
+    """Read the measured head pose matrix and body yaw from the daemon, or an error."""
     try:
         with urlopen(
             f"http://{host}:8000/api/state/full?with_doa=false&use_pose_matrix=true", timeout=0.35
@@ -31,6 +32,7 @@ def read_pose(host: str) -> dict:
 
 
 def pose_diagnostics(pose: dict, angle: float | None, doa_received: float | None) -> dict:
+    """Report head, body and DoA voice bearings when pose and DoA receipts are close in time."""
     result = {"pose_received_mono": pose.get("received_mono"), "room_heading_deg": None, "error": pose.get("error")}
     matrix = pose.get("matrix")
     if matrix is None:

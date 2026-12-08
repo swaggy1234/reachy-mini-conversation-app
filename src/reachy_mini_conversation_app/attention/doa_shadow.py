@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import math
+from typing import cast
 from collections.abc import Mapping
 
 import numpy as np
@@ -58,11 +59,11 @@ def assess_interval(
         # The array holds its last angle between sounds. Leading unflagged polls that still report the
         # angle held from before this utterance are the previous sound, not the caller
         # (live 12:33:55: held 75° for ~59 s, then 75, 130*, 130, 130 ...).
-        held_angle = float(max(held, key=lambda s: s.mono_ts).angle_rad)
+        held_angle = float(cast(float, max(held, key=lambda s: s.mono_ts).angle_rad))
         first_flag = min(s.mono_ts for s in flagged)
         for stamp in sorted(samples):
             sample = samples[stamp]
-            if stamp >= first_flag or abs(float(sample.angle_rad) - held_angle) > math.radians(1):
+            if stamp >= first_flag or abs(float(cast(float, sample.angle_rad)) - held_angle) > math.radians(1):
                 break
             del samples[stamp]
     flagged = majority_cluster(flagged)

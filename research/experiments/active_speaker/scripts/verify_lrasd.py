@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT))
 
 
 def smoke_forward() -> None:
+    """Run one LR-ASD forward pass on synthetic faces and a tone burst."""
     from asd_lrasd import LRASDStreamer
 
     eng = LRASDStreamer(window_frames=16)
@@ -40,6 +41,7 @@ def smoke_forward() -> None:
 
 
 def run_video(path: Path) -> None:
+    """Print sliding-window LR-ASD scores for YOLO-detected faces in a video clip."""
     from asd_lrasd import LRASDStreamer
 
     cap = cv2.VideoCapture(str(path))
@@ -106,6 +108,7 @@ def run_video(path: Path) -> None:
 
 
 def main() -> int:
+    """Run the smoke test and, with ``--video``, score the given clip."""
     p = argparse.ArgumentParser()
     p.add_argument("--video", type=Path, default=None)
     args = p.parse_args()

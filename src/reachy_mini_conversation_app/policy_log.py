@@ -23,6 +23,7 @@ _FLUSH_S = 2.0
 
 
 def enabled() -> bool:
+    """Return True when ``REACHY_MINI_POLICY_LOG`` is set to a truthy value (default off)."""
     return os.getenv("REACHY_MINI_POLICY_LOG", "0").strip().lower() in {"1", "true", "on", "yes"}
 
 
@@ -46,6 +47,7 @@ class PolicyLog:
     """Buffered JSON-lines writer; safe to call from the detector thread every frame."""
 
     def __init__(self, directory: str | os.PathLike[str] | None = None) -> None:
+        """Create the log directory (arg, env var, or ``~/reachy_policy_logs``) and a timestamped JSONL path."""
         root = Path(directory or os.getenv("REACHY_MINI_POLICY_LOG_DIR") or Path.home() / "reachy_policy_logs")
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / time.strftime("policy-%Y%m%d-%H%M%S.jsonl")
@@ -57,6 +59,7 @@ class PolicyLog:
         logger.info("Policy log: recording each frame's situation and chosen behaviour to %s", self.path)
 
     def record(self, row: dict[str, Any]) -> None:
+        """Buffer one cleaned, timestamped row (non-event rows become ``last``); flush every 2 s."""
         line = json.dumps(_clean({"t": time.time(), **row}), separators=(",", ":"))
         with self._lock:
             if "event" not in row:
@@ -67,6 +70,7 @@ class PolicyLog:
                 self._flush_locked()
 
     def flush(self) -> None:
+        """Write any buffered rows to disk now."""
         with self._lock:
             self._flush_locked()
 
@@ -86,6 +90,7 @@ _current: PolicyLog | None = None
 
 
 def make() -> PolicyLog | None:
+    """Create the process-wide policy log when enabled; return None if disabled or the directory fails."""
     global _current
     if not enabled():
         return None

@@ -16,7 +16,7 @@ from reachy_mini_conversation_app.group_attention import GroupAttention
 
 
 def _pose(yaw: float = 0.0) -> np.ndarray:
-    """Simple Z-yaw head pose matrix."""
+    """Return a simple Z-yaw head pose matrix."""
     c, s = math.cos(yaw), math.sin(yaw)
     pose = np.eye(4, dtype=np.float64)
     pose[0, 0], pose[0, 1] = c, -s
@@ -140,6 +140,7 @@ def _pose_with_pitch(yaw: float, pitch: float) -> np.ndarray:
 
 
 def test_selected_face_stays_centered_with_two_faces(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The selected face stays centred when two faces are in view."""
     robot = MagicMock()
     monkeypatch.setenv("REACHY_MINI_VISION_SOURCE", "sdk")
     robot.media.camera.calibration_only = False
@@ -181,6 +182,7 @@ def test_selected_face_stays_centered_with_two_faces(monkeypatch: pytest.MonkeyP
 
 
 def test_greeting_returns_to_addressee() -> None:
+    """After greeting a new arrival, the gaze returns to the addressee."""
     attn = GroupAttention()
     attn._legacy = False
     now = 100.0
@@ -196,6 +198,7 @@ def test_greeting_returns_to_addressee() -> None:
 
 
 def test_brief_miss_does_not_republish_stale_centers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A brief detection miss does not republish stale face centres."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4, dtype=np.float64)
     sink = MagicMock()
@@ -223,6 +226,7 @@ def test_brief_miss_does_not_republish_stale_centers(monkeypatch: pytest.MonkeyP
 
 
 def test_social_off_matches_legacy_hold_for_single_face(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With one face, social attention off matches the legacy hold."""
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", "0")
     legacy = GroupAttention()
     assert legacy.legacy_mode is True

@@ -47,6 +47,7 @@ IDX31 = {name: i for i, name in enumerate(tp.FEATURES)}
 
 # --------------------------------------------------------------------------------------------- data
 def load(log_dir: str, holdout: list[str], snapshot_until: float | None, version: int = indf.FEATURE_VERSION) -> dict:
+    """Load labelled feature rows per session, cutting holdout logs at ``snapshot_until``."""
     sessions: dict[str, dict] = {}
     for path in sorted(glob.glob(os.path.join(os.path.expanduser(log_dir), "policy-*.jsonl"))):
         sid = Path(path).stem
@@ -93,7 +94,6 @@ def cv_roles(sessions: dict, pool: list[str], fold: int, seed: int = 0) -> dict[
     """Role per frame for one fold: 0 train, 1 val, 2 test, -1 purged."""
     from sklearn.model_selection import StratifiedGroupKFold
 
-    sid_of = np.concatenate([[sid] * len(sessions[sid]["t"]) for sid in pool])
     y = np.concatenate([sessions[sid]["label"] for sid in pool])
     groups = np.concatenate([[f"{sid}:{b}" for b in sessions[sid]["block"]] for sid in pool])
     outer = list(StratifiedGroupKFold(FOLDS, shuffle=True, random_state=seed).split(y, y, groups))
@@ -124,6 +124,7 @@ def cv_roles(sessions: dict, pool: list[str], fold: int, seed: int = 0) -> dict[
 def gather(
     sessions: dict, roles: dict, want: int, key: str = "x"
 ) -> tuple[np.ndarray, np.ndarray, list[tuple[str, np.ndarray]]]:
+    """Stack features and labels for frames with role ``want``, plus their session indices."""
     xs, ys, where = [], [], []
     for sid, role in roles.items():
         m = role == want
@@ -135,7 +136,7 @@ def gather(
 
 
 def lagged(s: dict, names: list[str], lag: float) -> np.ndarray:
-    """The named 31-feature columns as they were ``lag`` seconds earlier (same session); zeros before the start."""
+    """Return the named 31-feature columns as they were ``lag`` seconds earlier (same session); zeros before the start."""
     cols = [IDX31[n] for n in names]
     out = np.zeros((len(s["t"]), len(cols)))
     t = s["t"]
@@ -147,6 +148,7 @@ def lagged(s: dict, names: list[str], lag: float) -> np.ndarray:
 
 # --------------------------------------------------------------------------------------------- metrics
 def evaluate(y: np.ndarray, p: np.ndarray, t: np.ndarray | None = None, groups: np.ndarray | None = None) -> dict:
+    """Return accuracy, balanced accuracy, macro F1, per-class and confusion metrics, plus stability if timed."""
     from sklearn.metrics import f1_score, recall_score, precision_score, confusion_matrix
 
     present = [c for c in CLASSES if c in set(y)]
@@ -215,6 +217,7 @@ def stability(y: np.ndarray, p: np.ndarray, t: np.ndarray, groups: np.ndarray) -
 
 
 def lat_single(fn, x: np.ndarray, n: int = 300) -> float:
+    """Return the median single-frame latency of ``fn`` in milliseconds."""
     fn(x[:1])
     times = []
     for i in range(min(n, len(x))):
@@ -229,6 +232,7 @@ class SeqData:
     """Index windows: for frame i, the previous SEQ_LEN frames of the same session segment (left-padded)."""
 
     def __init__(self, sessions: dict, roles: dict | None, want: int | None, sids: list[str] | None = None) -> None:
+        """Collect the frame indices to window for each session and role."""
         self.parts = []
         for sid in sids if sids is not None else list(roles):
             s = sessions[sid]
@@ -238,6 +242,7 @@ class SeqData:
         self.sessions = sessions
 
     def windows(self, scaler) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return scaled left-padded windows with labels, times and block groups."""
         xs, ys, ts, gs = [], [], [], []
         for sid, idx in self.parts:
             s = self.sessions[sid]
@@ -258,6 +263,7 @@ class SeqData:
 
 
 def train_gru(xtr, ytr, xva, yva, seed: int = 0):
+    """Train the class-weighted GRU(32), early-stopped on validation macro F1, and wrap it for prediction."""
     import torch
     from sklearn.metrics import f1_score
 
@@ -327,6 +333,7 @@ def train_gru(xtr, ytr, xva, yva, seed: int = 0):
 
 # --------------------------------------------------------------------------------------------- leakage study
 def entropy(labels) -> float:
+    """Return the Shannon entropy of ``labels`` in bits."""
     c = np.array(list(Counter(labels).values()), float)
     p = c / c.sum()
     return float(-(p * np.log2(p)).sum())
@@ -385,8 +392,12 @@ def leakage_study(sessions: dict, folds: list[dict], out: dict) -> None:
             "recall": rec,
         }
 
-    cur = lambda names: lambda s: s["x31"][:, [IDX31[n] for n in names]]
-    lag = lambda names, sec: lambda s: lagged(s, names, sec)
+    def cur(names):
+        return lambda s: s["x31"][:, [IDX31[n] for n in names]]
+
+    def lag(names, sec):
+        return lambda s: lagged(s, names, sec)
+
     study = {
         "independent only": score(None),
         "+ all 11, same frame": score(cur(DECISION_FLAT)),
@@ -401,7 +412,10 @@ def leakage_study(sessions: dict, folds: list[dict], out: dict) -> None:
     pool = list(folds[0])
     y = np.concatenate([sessions[sid]["label"] for sid in pool])
     for group, names in DECISION.items():
-        enc = lambda a: (a * (2 ** np.arange(a.shape[1]))).sum(1)  # Joint value of a binary group.
+
+        def enc(a):  # Joint value of a binary group.
+            return (a * (2 ** np.arange(a.shape[1]))).sum(1)
+
         now = np.concatenate([enc(sessions[sid]["x31"][:, [IDX31[n] for n in names]]) for sid in pool])
         ago = np.concatenate([enc(lagged(sessions[sid], names, 5.0)) for sid in pool])
         info[group] = {"nmi_same_frame": nmi(now, y), "nmi_5s_earlier": nmi(ago, y)}
@@ -473,6 +487,7 @@ MODEL_NAMES = [
 
 
 def main() -> None:
+    """Run the social-policy experiment: cross-validate, test on holdout, save models, report and charts."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--holdout", nargs="+", required=True)
@@ -656,6 +671,7 @@ def main() -> None:
 
 
 def print_summary(report: dict) -> None:
+    """Print accuracy, F1 and switch rates per model and split, plus latency."""
     for where, res in (
         ("pool, out-of-fold", report["results"]["pool_cv"]),
         *((f"holdout {k}", v) for k, v in report["results"]["holdout"].items()),

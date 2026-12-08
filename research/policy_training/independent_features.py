@@ -116,11 +116,13 @@ class PeopleMemory:
     EDGE_RAD = math.radians(8)  # Margin inside the field of view for "should be visible".
 
     def __init__(self) -> None:
+        """Start with no people, ids or head-yaw history."""
         self.people: list[dict] = []
         self.next_id = 0
         self.heads: deque = deque()  # (t, head_yaw)
 
     def head_at(self, t: float) -> float:
+        """Return the head yaw at time ``t``, interpolated from the recent head history."""
         hs = self.heads
         if not hs:
             return 0.0
@@ -132,6 +134,7 @@ class PeopleMemory:
         return hs[-1][1]
 
     def update(self, t: float, head: float, faces: list[dict], capture_head: float | None = None) -> None:
+        """Update people from one frame of face sightings, then merge, expire and forget them."""
         self.heads.append((t, head))
         while self.heads and t - self.heads[0][0] > 2.0:
             self.heads.popleft()
@@ -208,6 +211,7 @@ class PeopleMemory:
                     break
 
     def confirmed(self) -> list[dict]:
+        """Return people with at least ``CONFIRM_HITS`` sightings."""
         return [p for p in self.people if p["hits"] >= self.CONFIRM_HITS]
 
 
@@ -215,10 +219,12 @@ class FeatureStream:
     """Causal feature extractor. version=1: the original 30-s bearing clusters; version=2: PeopleMemory."""
 
     def __init__(self, version: int = 2) -> None:
+        """Select the feature ``version`` and clear all history."""
         self.version = version
         self.reset()
 
     def reset(self) -> None:
+        """Clear all rolling history and memory."""
         self.speech = deque()  # (t, heard, bearing)
         self.reply = deque()  # (t, responding)
         self.faces = deque()  # (t, n_visible)
@@ -236,6 +242,7 @@ class FeatureStream:
             q.popleft()
 
     def push(self, row: dict) -> list[float]:
+        """Return the causal feature vector for one log row, resetting after a gap over 10 s."""
         t = float(row["t"])
         if self.prev_t is not None and t - self.prev_t > 10.0:
             self.reset()  # A gap in the log (app restart, stall): history starts again.
@@ -322,7 +329,9 @@ class FeatureStream:
         head_vel = abs(_wrap(head - old[1])) / dt if t - old[0] > 0.05 else 0.0
         body_vel = abs(_wrap(body - old[2])) / dt if t - old[0] > 0.05 else 0.0
         hs = [_wrap(h - head) for _, h, _ in self.head]
-        since = lambda last: min(CAP_S, t - last) if last is not None else CAP_S
+
+        def since(last):
+            return min(CAP_S, t - last) if last is not None else CAP_S
 
         frame = (
             [

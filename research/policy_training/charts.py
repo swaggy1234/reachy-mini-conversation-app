@@ -53,6 +53,7 @@ def _grouped_h(
 
 
 def render(report: dict, out: Path) -> None:
+    """Write the RF vs MLP comparison charts for ``report`` into ``out``."""
     import matplotlib
 
     matplotlib.use("Agg")

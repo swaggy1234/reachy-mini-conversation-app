@@ -29,6 +29,8 @@ _HFOV_HALF = math.atan(_CX / _FX)  # ~0.76 rad
 
 
 class SceneState(str, Enum):
+    """Fused scene state for a frame."""
+
     SILENCE = "silence"
     UNKNOWN = "unknown_speaker"
     VISIBLE = "visible_speaker"
@@ -38,6 +40,8 @@ class SceneState(str, Enum):
 
 @dataclass
 class TrackScore:
+    """Per-track DoA, ASD and combined scores with the speaking decision."""
+
     track_id: int
     name: str
     box: list[int]
@@ -55,6 +59,8 @@ class TrackScore:
 
 @dataclass
 class FuseResult:
+    """Fusion outcome for one frame, with DoA, speech and timing details."""
+
     state: SceneState
     tracks: list[TrackScore]
     doa_angle: float | None
@@ -72,6 +78,8 @@ class FuseResult:
 
 @dataclass
 class FuseConfig:
+    """Matching tolerances, fusion weights and speech hold time."""
+
     # Matching uses angular *error* after offset calibration — not a looser score cut.
     max_match_error_rad: float = 0.40  # ~23°; inside FOV, outside = reject
     ambiguous_margin_rad: float = 0.12  # if top-two errors within this → unknown/overlap
@@ -84,6 +92,7 @@ class ActiveSpeakerFuser:
     """Rolling causal fusion — current + past only."""
 
     def __init__(self, config: FuseConfig | None = None, *, calibration: Calibration | None = None) -> None:
+        """Store the config and calibration and reset speech and switch state."""
         self.config = config or FuseConfig()
         self._last_active: set[int] = set()
         self._last_switch_latency_ms: float | None = None
@@ -93,6 +102,7 @@ class ActiveSpeakerFuser:
 
     @property
     def doa_offset_rad(self) -> float:
+        """Return the calibrated DoA offset in radians."""
         return self.calibration.offset_rad
 
     def fuse(
@@ -108,6 +118,7 @@ class ActiveSpeakerFuser:
         now: float | None = None,
         camera_mirrored: bool = False,
     ) -> FuseResult:
+        """Fuse DoA and ASD scores with face bearings to pick the active speaker(s)."""
         t0 = time.perf_counter()
         now = time.monotonic() if now is None else now
         cfg = self.config

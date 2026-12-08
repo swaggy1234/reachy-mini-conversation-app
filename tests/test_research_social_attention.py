@@ -163,6 +163,7 @@ def test_presenting_to_the_group_sweeps_silent_audience_and_returns_to_the_co_ho
 
 
 def test_presenting_needs_a_group_address():
+    """The presenting sweep needs the response to address the group."""
     policy = SocialAttentionPolicy()
     for tick in range(21):
         _step(policy, tick, ids=(1, 2, 3), speaker=1)

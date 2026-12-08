@@ -77,6 +77,7 @@ class IdentityManager:
         registry: IdentityRegistry | None = None,
         confirmations: ConfirmationQueue | None = None,
     ) -> None:
+        """Create the identity state machine with its thresholds, profile registry and confirmation queue."""
         self._lock = threading.RLock()
         self._thresholds = thresholds or DEFAULT_THRESHOLDS
         self.registry = registry or IdentityRegistry()
@@ -85,14 +86,17 @@ class IdentityManager:
 
     @property
     def thresholds(self) -> RecognitionThresholds:
+        """Return the active recognition thresholds."""
         return self._thresholds
 
     def set_thresholds(self, thresholds: RecognitionThresholds) -> None:
+        """Validate and install new recognition thresholds."""
         thresholds.__post_init__()  # validate
         with self._lock:
             self._thresholds = thresholds
 
     def ensure_track(self, track_id: int, appearance_generation: int) -> None:
+        """Register track_id, invalidating its identity when the appearance generation advances."""
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None:
@@ -114,6 +118,7 @@ class IdentityManager:
             self.confirmations.cancel_track(track_id)
 
     def release_track(self, track_id: int) -> None:
+        """Forget track_id and release its profile claims and pending prompts."""
         with self._lock:
             rec = self._tracks.pop(track_id, None)
             self.registry.release_track(track_id)
@@ -122,6 +127,7 @@ class IdentityManager:
                 logger.debug("Released identity track=%s", track_id)
 
     def snapshot(self, track_id: int) -> TrackIdentitySnapshot | None:
+        """Return the identity snapshot for track_id, or None if unknown."""
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None:
@@ -129,6 +135,7 @@ class IdentityManager:
             return self._snapshot_locked(rec)
 
     def snapshots(self) -> list[TrackIdentitySnapshot]:
+        """Return identity snapshots for every known track."""
         with self._lock:
             return [self._snapshot_locked(r) for r in self._tracks.values()]
 
@@ -140,6 +147,7 @@ class IdentityManager:
         ranked: RankedCandidate,
         frame_id: int | None = None,
     ) -> RecognitionEvidence:
+        """Build recognition evidence for a track from ranked gallery candidates."""
         return RecognitionEvidence(
             track_id=track_id,
             appearance_generation=appearance_generation,
@@ -156,6 +164,7 @@ class IdentityManager:
         )
 
     def rank_scores(self, scores: list[tuple[int, str, float]]) -> RankedCandidate:
+        """Rank gallery (profile_id, name, score) matches with the current thresholds."""
         return rank_profiles(scores, self._thresholds)
 
     def observe(self, evidence: RecognitionEvidence) -> ObserveResult:
@@ -393,6 +402,7 @@ class IdentityManager:
             return self._assign_confirmed_locked(rec, profile_id=profile_id, name=name, source=source)
 
     def mark_temporarily_lost(self, track_id: int) -> None:
+        """Move a CONFIRMED track to TEMPORARILY_LOST when it leaves view."""
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None or rec.state != IdentityState.CONFIRMED:
@@ -417,6 +427,7 @@ class IdentityManager:
             return True
 
     def set_continuity(self, track_id: int, ok: bool) -> None:
+        """Record physical continuity for track_id; losing it invalidates the identity."""
         with self._lock:
             rec = self._tracks.get(track_id)
             if rec is None:

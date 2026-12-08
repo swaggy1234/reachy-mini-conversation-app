@@ -13,6 +13,7 @@ DISPATCH_TIMEOUT = 12.0
 
 
 def seconds_from_env(name: str, default: float, minimum: float, maximum: float) -> float:
+    """Return env var ``name`` as a float clamped to [minimum, maximum], or ``default`` if unset, invalid or non-finite."""
     try:
         value = float(os.getenv(name, str(default)))
     except ValueError:
@@ -22,6 +23,8 @@ def seconds_from_env(name: str, default: float, minimum: float, maximum: float) 
 
 @dataclass(eq=False)
 class VisitorOffer:
+    """One pending invitation to a group of arrived tracks and its dispatch/response status."""
+
     tracks: tuple[int, ...]
     started: float
     dispatched: bool = False
@@ -34,6 +37,7 @@ class VisitorArrival:
     """Require continuous, distinct fresh observations and remember invitations."""
 
     def __init__(self) -> None:
+        """Read greeting enable, stability and cooldown settings from env and start with no observations."""
         self.enabled = os.getenv("REACHY_MINI_PARCS_PROACTIVE_GREETING", "1").strip().lower() not in {
             "0",
             "off",
@@ -50,6 +54,7 @@ class VisitorArrival:
         self.greeted_profiles: deque[int] = deque(maxlen=256)
 
     def clear(self, now: float) -> None:
+        """Drop current presence; frames captured before ``now`` are then ignored."""
         self.present.clear()
         self.engaged_since.clear()
         self.last_frame = max(self.last_frame, now)
@@ -57,6 +62,7 @@ class VisitorArrival:
     def observe(
         self, captured_at: float, now: float, faces: dict[int, int | None], *, eligible: set[int] | None = None
     ) -> None:
+        """Update presence from one fresh frame of ``faces`` (track to profile), resetting after a frame gap."""
         if captured_at <= self.last_frame or not 0 <= now - captured_at <= MAX_FRAME_GAP:
             return
         if captured_at - self.last_frame > MAX_FRAME_GAP:
@@ -76,9 +82,11 @@ class VisitorArrival:
                 self.greeted_profiles.append(profile)
 
     def fresh(self, now: float) -> bool:
+        """Return True if the last accepted frame is within ``MAX_FRAME_GAP`` of ``now``."""
         return 0 <= now - self.last_frame <= MAX_FRAME_GAP
 
     def stable_tracks(self, now: float) -> tuple[int, ...]:
+        """Return tracks continuously present for at least ``stable_s`` (none if frames are stale)."""
         if not self.fresh(now):
             return ()
         return tuple(
@@ -86,6 +94,7 @@ class VisitorArrival:
         )
 
     def eligible(self, now: float) -> tuple[int, ...]:
+        """Return stable, engaged, not-yet-greeted tracks when greeting is enabled and out of cooldown."""
         if not self.enabled or not self.fresh(now) or now < self.next_offer_at:
             return ()
         stable = []
@@ -102,6 +111,7 @@ class VisitorArrival:
         return tuple(stable)
 
     def remember(self, tracks: tuple[int, ...], now: float) -> None:
+        """Mark ``tracks`` (and their profiles) as greeted and start the cooldown."""
         for track in tracks:
             self.greeted_tracks.append(track)
             profile = self.present.get(track, (0.0, None))[1]

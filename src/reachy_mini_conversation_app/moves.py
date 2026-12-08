@@ -30,7 +30,7 @@ import time
 import logging
 import threading
 from queue import Empty, Queue
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Tuple, cast
 from collections import deque
 from dataclasses import field, dataclass
 from collections.abc import Callable
@@ -210,7 +210,6 @@ class _VoiceTrial:
     progress_yaw: float | None = None  # Measured yaw at the last real progress toward the bearing.
     heard_yaw: float | None = None  # World bearing first heard (before limits), for the front/back mirror search.
     mirror_tried: bool = False  # The array cannot tell front from back: the mirror bearing was searched too.
-    progress_at: float | None = None
 
 
 @dataclass
@@ -705,7 +704,7 @@ class MovementManager:
             return False
         rigid_end = yaw_c
         if plan is not None:
-            rigid_end = body_target + (trial.start_yaw - start_body)  # Body phase: head held on the body.
+            rigid_end = cast(float, body_target) + (trial.start_yaw - start_body)  # Body phase: head held on the body.
             yaw_c = plan[1]  # Head phase continues on the body to the reachable gaze.
             if trial.recenter:
                 side = 1 if yaw_c > rigid_end else -1
@@ -1250,7 +1249,7 @@ class MovementManager:
                 self._offscreen_camera_at = captured_at
 
     def _audio_orient_active(self) -> bool:
-        """A woken coordinated turn is steered by the sound bearing and motor feedback, not by frames.
+        """Return True when a woken coordinated turn is steered by the sound bearing and motor feedback, not by frames.
 
         Vision only acquires the face (handoff) asynchronously; camera stalls delay acquisition but
         must not stop or pause a turn whose measured motion stays inside the verified envelope.
@@ -1271,6 +1270,7 @@ class MovementManager:
         return self.tracking_settings.stale_after
 
     def head_tracking_enabled(self) -> bool:
+        """Return whether face tracking of the head is enabled."""
         with self._status_lock:
             return self._head_tracking
 
@@ -1894,15 +1894,15 @@ class MovementManager:
                 if max(abs(yaw), abs(yaw + step)) > self.tracking_settings.yaw_limit:
                     raise ValueError("target outside existing yaw limit")
                 c, s = math.cos(step), math.sin(step)
-                target = head.copy()
-                target[:3, :3] = np.array(((c, -s, 0), (s, c, 0), (0, 0, 1))) @ head[:3, :3]
+                smoke_target = head.copy()
+                smoke_target[:3, :3] = np.array(((c, -s, 0), (s, c, 0), (0, 0, 1))) @ head[:3, :3]
                 _, antennas, body_yaw = self._last_commanded_pose
                 if max(abs(yaw - body_yaw), abs(yaw + step - body_yaw)) > HEAD_BODY_YAW_LIMIT_RAD:
                     raise ValueError("test would exceed the existing head-to-body yaw limit")
                 self._head_smoke_test = _HeadSmokeTest(
                     (head, antennas, body_yaw),
                     yaw,
-                    target,
+                    smoke_target,
                     yaw + step,
                     current_time,
                     feedback.feedback_epoch,
@@ -2801,7 +2801,7 @@ class MovementManager:
                         trial.face_id,
                     )
 
-                    def _tilt(m: NDArray[np.float64]) -> str:
+                    def _tilt(m: NDArray[Any]) -> str:
                         pitch = math.degrees(math.asin(max(-1.0, min(1.0, -float(m[2, 0])))))
                         roll = math.degrees(math.atan2(float(m[2, 1]), float(m[2, 2])))
                         return f"pitch={pitch:.1f}° roll={roll:.1f}° z={float(m[2, 3]) * 1000:.1f}mm"
@@ -3111,7 +3111,7 @@ class MovementManager:
         cp, sp = math.cos(trial.level_pitch), math.sin(trial.level_pitch)
         pitch = np.array(((cp, 0.0, sp), (0.0, 1.0, 0.0), (-sp, 0.0, cp)))
         # start = Rz·Ry(p0)·Rx(r0): undo r0, change pitch, restore r0 plus the cock, so yaw and roll are kept.
-        roll = _rx(-start_roll) @ pitch @ _rx(start_roll) @ _rx(trial.cock)
+        roll: NDArray[np.float64] = _rx(-start_roll) @ pitch @ _rx(start_roll) @ _rx(trial.cock)
         tilt = np.asarray(start[:3, :3], dtype=np.float64) @ roll
         # Face tracking continues from the cocked posture without a jump (see _graduate_voice_trial_locked).
         trial.posture = (

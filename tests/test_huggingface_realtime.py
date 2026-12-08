@@ -174,6 +174,7 @@ async def test_supervised_voice_cue_requires_submitted_and_drained_audio(monkeyp
 
 
 def test_sdk_microphone_readiness_does_not_require_speaker_output():
+    """SDK microphone readiness does not depend on speaker output being ready."""
     handler = _plain_handler()
     handler.connection = MagicMock()
     audio = handler.deps.reachy_mini.media.audio
@@ -988,6 +989,7 @@ async def test_memory_tool_keeps_original_response_speaker_after_interruption(mo
 async def test_parcs_tour_only_interrupts_on_a_leading_wake_phrase(
     monkeypatch: Any, transcript: str, flushes: int, response_count: int
 ) -> None:
+    """The PARCS tour is interrupted only by a leading wake phrase."""
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 
     handler = _session_handler(
@@ -1018,6 +1020,7 @@ async def test_parcs_tour_only_interrupts_on_a_leading_wake_phrase(
 
 @pytest.mark.asyncio
 async def test_parcs_voice_activation_generates_one_turn_for_a_duplicate_transcript(monkeypatch: Any) -> None:
+    """A duplicate transcript generates only one PARCS voice-activation turn."""
     from reachy_mini_conversation_app.parcs.host import HostState, InteractionOrchestrator
 
     transcript = _FakeEvent(
@@ -1039,6 +1042,7 @@ async def test_parcs_voice_activation_generates_one_turn_for_a_duplicate_transcr
 
 @pytest.mark.asyncio
 async def test_parcs_accepts_an_ordinal_at_the_end_of_the_spoken_offer(monkeypatch: Any) -> None:
+    """PARCS accepts an ordinal spoken at the end of an offer."""
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 
     handler = _session_handler(
@@ -1069,6 +1073,7 @@ async def test_parcs_accepts_an_ordinal_at_the_end_of_the_spoken_offer(monkeypat
 
 @pytest.mark.asyncio
 async def test_wake_observer_receives_original_transcript_before_parcs_filters(monkeypatch):
+    """The wake observer receives the original transcript before PARCS filtering."""
     from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator
 
     spoken = "Hey Richie, can you hear me?"

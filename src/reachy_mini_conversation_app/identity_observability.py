@@ -40,6 +40,7 @@ class IdentityEvent:
     detail: dict[str, Any] = field(default_factory=dict)
 
     def public_dict(self) -> dict[str, Any]:
+        """Return the event as a dict without embeddings, crops, audio or transcripts, and a capped name."""
         payload = asdict(self)
         # Never expose embeddings, crops, audio, or full transcripts.
         detail = dict(payload.get("detail") or {})
@@ -95,6 +96,7 @@ class IdentityObservatory:
     """Thread-safe bounded buffers and latest track/attention snapshots."""
 
     def __init__(self, *, max_events: int = _MAX_EVENTS) -> None:
+        """Start an empty observatory with bounded event logs and a dashboard bootstrap token."""
         self._lock = threading.Lock()
         self._seq = 0
         self._events: deque[IdentityEvent] = deque(maxlen=max_events)
@@ -115,6 +117,7 @@ class IdentityObservatory:
 
     @property
     def session_token(self) -> str:
+        """Return the dashboard bootstrap token (from REACHY_MINI_DASHBOARD_TOKEN or generated)."""
         return self._session_token
 
     def login(self, token: str) -> str | None:
@@ -131,12 +134,14 @@ class IdentityObservatory:
         return session
 
     def logout(self, session: str | None) -> None:
+        """End session if it is open."""
         if not session:
             return
         with self._lock:
             self._sessions.discard(session)
 
     def authorized(self, session: str | None) -> bool:
+        """Return whether session is an open dashboard session."""
         if not session:
             return False
         with self._lock:
@@ -157,6 +162,7 @@ class IdentityObservatory:
         detail: dict[str, Any] | None = None,
         speaker: bool = False,
     ) -> IdentityEvent:
+        """Record a numbered identity event; speaker and speech events also go to the speaker log."""
         with self._lock:
             self._seq += 1
             event = IdentityEvent(
@@ -180,28 +186,34 @@ class IdentityObservatory:
             return event
 
     def set_tracks(self, tracks: list[TrackSnapshot]) -> None:
+        """Replace the published track snapshots."""
         with self._lock:
             self._tracks = tuple(tracks)
 
     def set_attention(self, snapshot: dict[str, Any]) -> None:
+        """Replace the published attention state with a copy of snapshot."""
         with self._lock:
             self._attention = dict(snapshot)
 
     def set_camera(self, health: CameraHealth) -> None:
+        """Replace the published camera health."""
         with self._lock:
             self._camera = health
 
     def events_since(self, after_seq: int = 0, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return public events newer than after_seq, at most the last limit."""
         with self._lock:
             items = [event for event in self._events if event.seq > after_seq]
         return [event.public_dict() for event in items[-limit:]]
 
     def speaker_events_since(self, after_seq: int = 0, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return public speaker events newer than after_seq, at most the last limit."""
         with self._lock:
             items = [event for event in self._speaker_events if event.seq > after_seq]
         return [event.public_dict() for event in items[-limit:]]
 
     def tracks_payload(self) -> dict[str, Any]:
+        """Return tracks, attention and camera health with notes for the dashboard."""
         with self._lock:
             tracks = [asdict(track) for track in self._tracks]
             attention = dict(self._attention)
@@ -218,6 +230,7 @@ class IdentityObservatory:
         }
 
     def diagnostics(self) -> dict[str, Any]:
+        """Return observatory uptime, counters, camera and attention state."""
         with self._lock:
             return {
                 "uptime_s": time.time() - self._started_at,
@@ -237,6 +250,7 @@ _ACTIVE_LOCK = threading.Lock()
 
 
 def get_observatory() -> IdentityObservatory:
+    """Return the process-wide observatory, creating it on first use."""
     global _ACTIVE
     with _ACTIVE_LOCK:
         if _ACTIVE is None:

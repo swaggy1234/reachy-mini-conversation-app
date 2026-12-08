@@ -24,10 +24,12 @@ def _p(tid: int, x: float = 100.0, area: float = 10000.0, name: str | None = Non
 
 @pytest.fixture
 def policy() -> MultipartyAttentionPolicy:
+    """Return a fresh multiparty attention policy."""
     return MultipartyAttentionPolicy()
 
 
 def test_flag_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multiparty attention is disabled unless its env var is set."""
     monkeypatch.delenv("REACHY_MINI_MULTIPARTY_ATTENTION", raising=False)
     assert multiparty_attention_enabled() is False
     monkeypatch.setenv("REACHY_MINI_MULTIPARTY_ATTENTION", "1")
@@ -35,6 +37,7 @@ def test_flag_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_zero_people(policy: MultipartyAttentionPolicy) -> None:
+    """With nobody in view the policy proposes no gaze target."""
     d = policy.decide(
         people=[],
         speaker=build_speaker_evidence(
@@ -56,6 +59,7 @@ def test_zero_people(policy: MultipartyAttentionPolicy) -> None:
 
 
 def test_one_person_passthrough_unchanged(policy: MultipartyAttentionPolicy) -> None:
+    """A single person passes through unchanged."""
     d = policy.decide(
         people=[_p(7, x=640)],
         speaker=build_speaker_evidence(
@@ -77,6 +81,7 @@ def test_one_person_passthrough_unchanged(policy: MultipartyAttentionPolicy) -> 
 
 
 def test_two_people_doa_does_not_force_switch(policy: MultipartyAttentionPolicy) -> None:
+    """With two people, an unconfident DoA does not force a gaze switch."""
     # Establish gaze on person 1.
     policy.decide(
         people=[_p(1, x=400), _p(2, x=800, area=50000)],
@@ -115,6 +120,7 @@ def test_two_people_doa_does_not_force_switch(policy: MultipartyAttentionPolicy)
 
 
 def test_two_people_voice_can_switch_after_dwell(policy: MultipartyAttentionPolicy) -> None:
+    """With two people, a voice match can switch the gaze after the dwell."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -150,6 +156,7 @@ def test_two_people_voice_can_switch_after_dwell(policy: MultipartyAttentionPoli
 
 
 def test_silent_listener_larger_does_not_steal_gaze(policy: MultipartyAttentionPolicy) -> None:
+    """A larger silent listener does not steal the gaze."""
     policy.decide(
         people=[_p(1, area=8000), _p(2, area=8000)],
         speaker=build_speaker_evidence(
@@ -184,6 +191,7 @@ def test_silent_listener_larger_does_not_steal_gaze(policy: MultipartyAttentionP
 
 
 def test_speaking_looks_at_addressee_not_last_doa(policy: MultipartyAttentionPolicy) -> None:
+    """While speaking, the robot looks at the addressee rather than the last DoA."""
     # Seed prior gaze, then allow short addressee-switch dwell.
     policy.decide(
         people=[_p(1), _p(2), _p(3)],
@@ -223,6 +231,7 @@ def test_speaking_looks_at_addressee_not_last_doa(policy: MultipartyAttentionPol
 def test_four_people_stable_hold_without_verified_speaker(
     policy: MultipartyAttentionPolicy,
 ) -> None:
+    """Four people without a verified speaker hold a stable gaze."""
     policy.decide(
         people=[_p(1, x=100), _p(2, x=300), _p(3, x=500), _p(4, x=700)],
         speaker=build_speaker_evidence(
@@ -257,6 +266,7 @@ def test_four_people_stable_hold_without_verified_speaker(
 
 
 def test_ambiguous_speaker_holds(policy: MultipartyAttentionPolicy) -> None:
+    """An ambiguous speaker holds the current gaze."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -292,6 +302,7 @@ def test_ambiguous_speaker_holds(policy: MultipartyAttentionPolicy) -> None:
 
 
 def test_dwell_blocks_rapid_voice_flip(policy: MultipartyAttentionPolicy) -> None:
+    """The dwell blocks a rapid voice flip."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -327,6 +338,7 @@ def test_dwell_blocks_rapid_voice_flip(policy: MultipartyAttentionPolicy) -> Non
 
 
 def test_three_people_turn_taking_voice(policy: MultipartyAttentionPolicy) -> None:
+    """Voice evidence drives turn-taking among three people."""
     people = [_p(1), _p(2), _p(3)]
     policy.decide(
         people=people,
@@ -364,6 +376,7 @@ def test_three_people_turn_taking_voice(policy: MultipartyAttentionPolicy) -> No
 def test_new_person_enters_does_not_steal_without_evidence(
     policy: MultipartyAttentionPolicy,
 ) -> None:
+    """A newly entering person does not steal the gaze without evidence."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -399,6 +412,7 @@ def test_new_person_enters_does_not_steal_without_evidence(
 
 
 def test_speaker_leaves_holds_or_reseeds(policy: MultipartyAttentionPolicy) -> None:
+    """When the speaker leaves, the policy holds or reseeds its target."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -469,6 +483,7 @@ def test_crossing_people_keeps_track_ids(policy: MultipartyAttentionPolicy) -> N
 
 
 def test_brief_dropout_stale_filtered(policy: MultipartyAttentionPolicy) -> None:
+    """A brief track dropout is filtered as stale."""
     policy.decide(
         people=[_p(1), _p(2)],
         speaker=build_speaker_evidence(
@@ -510,6 +525,7 @@ def test_brief_dropout_stale_filtered(policy: MultipartyAttentionPolicy) -> None
 
 
 def test_group_directed_response_holds(policy: MultipartyAttentionPolicy) -> None:
+    """A group-directed response holds the gaze."""
     d = policy.decide(
         people=[_p(1), _p(2), _p(3), _p(4)],
         speaker=build_speaker_evidence(
@@ -532,6 +548,7 @@ def test_group_directed_response_holds(policy: MultipartyAttentionPolicy) -> Non
 
 
 def test_unknown_participants_are_eligible(policy: MultipartyAttentionPolicy) -> None:
+    """Unknown participants are eligible gaze targets."""
     d = policy.decide(
         people=[_p(5, name=None), _p(6, name=None)],
         speaker=build_speaker_evidence(
@@ -553,6 +570,7 @@ def test_unknown_participants_are_eligible(policy: MultipartyAttentionPolicy) ->
 
 
 def test_evidence_adapter_prefers_voice_over_doa() -> None:
+    """The evidence adapter prefers voice over DoA."""
     e = build_speaker_evidence(
         voice_track_id=1,
         doa_track_id=2,
@@ -566,6 +584,7 @@ def test_evidence_adapter_prefers_voice_over_doa() -> None:
 
 
 def test_dryrun_log_records_actual_vs_proposed(tmp_path, policy: MultipartyAttentionPolicy) -> None:
+    """The dry-run log records actual versus proposed gaze."""
     from reachy_mini_conversation_app.multiparty_attention import AttentionDryRunLog
 
     log = AttentionDryRunLog(export_path=tmp_path / "decisions.jsonl")

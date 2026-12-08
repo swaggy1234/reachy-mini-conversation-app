@@ -33,6 +33,7 @@ HERE = Path(__file__).parent
 
 
 def load_models(model_dir: Path) -> dict:
+    """Load the RF, MLP and GRU models found in ``model_dir``, checking they share one feature version."""
     import joblib
 
     models = {}
@@ -94,7 +95,10 @@ def write_status(path: Path, status: dict) -> None:
 
 
 class Shadow:
+    """Run the trained models read-only alongside the rule policy on a live log."""
+
     def __init__(self, log: Path, models: dict, out_dir: Path, window_s: float, status: Path | None = None) -> None:
+        """Open the shadow output log and set up the feature stream, arbiter and agreement counters."""
         self.feature_version = models.pop("_feature_version", indf.FEATURE_VERSION)
         self.log, self.models, self.window_s, self.status = log, models, window_s, status
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -138,6 +142,7 @@ class Shadow:
         return out
 
     def poll(self) -> int:
+        """Score newly completed log lines, write shadow predictions and update agreement counts."""
         with self.log.open(encoding="utf-8") as handle:
             handle.seek(self.offset)
             chunk = handle.read()
@@ -201,6 +206,7 @@ class Shadow:
         return n
 
     def write_status(self) -> None:
+        """Write the latest predictions and rolling agreement to the dashboard status file."""
         if self.status is None or not self.last:
             return
         models = {}
@@ -230,6 +236,7 @@ class Shadow:
         )
 
     def report(self) -> str:
+        """Return a text summary of shadow agreement, disagreements and arbiter use."""
         lines = [f"shadow of {self.log.name} (features v{self.feature_version}): read-only, never commands motors"]
         for name in self.total:
             rec = [(te, p[name]) for _, te, p in self.recent]
@@ -259,6 +266,7 @@ class Shadow:
 
 
 def main() -> None:
+    """Shadow the newest (or given) policy log and print progress until stopped."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--file")

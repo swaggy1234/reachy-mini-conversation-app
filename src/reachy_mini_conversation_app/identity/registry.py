@@ -26,15 +26,18 @@ class IdentityRegistry:
     """Thread-safe map of profile_id → owning track_id."""
 
     def __init__(self) -> None:
+        """Start with no profile claimed by any track."""
         self._lock = threading.RLock()
         self._owner: dict[int, int] = {}  # profile_id → track_id
         self._track_profiles: dict[int, set[int]] = {}  # track_id → profile_ids
 
     def owner(self, profile_id: int) -> int | None:
+        """Return the track that owns profile_id, or None."""
         with self._lock:
             return self._owner.get(profile_id)
 
     def profiles_for_track(self, track_id: int) -> frozenset[int]:
+        """Return the profiles currently claimed by track_id."""
         with self._lock:
             return frozenset(self._track_profiles.get(track_id, ()))
 

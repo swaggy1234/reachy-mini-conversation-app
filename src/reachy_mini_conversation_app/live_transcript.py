@@ -47,5 +47,6 @@ def finish(role: str, text: str) -> None:
 
 
 def snapshot() -> dict[str, object]:
+    """Return the revision counter, recent final lines and current partials."""
     with _lock:
         return {"revision": _revision, "lines": list(_lines), "partial": dict(_partial)}

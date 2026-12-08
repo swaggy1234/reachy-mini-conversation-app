@@ -21,11 +21,13 @@ SESSIONS = ["policy-20261208-153408", "policy-20261208-162416"]
 
 
 def switches_per_min(labels: list[str], ts: list[float]) -> float:
+    """Return label switches per minute, capping each frame gap at one second."""
     minutes = sum(min(b - a, 1.0) for a, b in zip(ts, ts[1:])) / 60
     return sum(a != b for a, b in zip(labels, labels[1:])) / max(minutes, 1e-6)
 
 
 def version_summary(frames: list[dict]) -> dict:
+    """Summarise one version's frames with model, rule and arbiter switch rates."""
     ts = [f["t"] for f in frames]
     teacher = [f["teacher"] for f in frames]
     out = rv.summarise(frames)
@@ -44,6 +46,7 @@ def version_summary(frames: list[dict]) -> dict:
 
 
 def main() -> None:
+    """Compare cached v1 and v2 replay frames on the frozen sessions and write the report."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--v1", required=True)
     parser.add_argument("--v2", required=True)
@@ -76,9 +79,8 @@ def main() -> None:
     }
     Path(args.out).write_text(json.dumps(report, indent=2, default=float))
     allr = report["all"]
-    print(
-        f"identical frozen frames: {allr['frames']:,} ({', '.join(f'{s}: {v['frames']:,}' for s, v in report['sessions'].items())})"
-    )
+    per_session = ", ".join(f"{s}: {v['frames']:,}" for s, v in report["sessions"].items())
+    print(f"identical frozen frames: {allr['frames']:,} ({per_session})")
     print(f"rule switches/min {allr['v1']['rule_switches_per_min']:.2f}")
     for name in ("rf", "mlp", "gru"):
         r1, r2 = allr["v1"]["models"][name], allr["v2"]["models"][name]

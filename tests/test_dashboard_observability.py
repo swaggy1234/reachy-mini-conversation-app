@@ -22,6 +22,7 @@ from reachy_mini_conversation_app.identity_observability import (
 
 
 def test_label_unknown_without_name_or_votes() -> None:
+    """A face with no name and no votes is labelled UNKNOWN."""
     assert (
         label_from_evidence(
             identity_name=None,
@@ -35,6 +36,7 @@ def test_label_unknown_without_name_or_votes() -> None:
 
 
 def test_label_candidate_with_partial_votes() -> None:
+    """A face with partial votes is labelled CANDIDATE."""
     assert (
         label_from_evidence(
             identity_name=None,
@@ -48,6 +50,7 @@ def test_label_candidate_with_partial_votes() -> None:
 
 
 def test_label_confirmed_with_persistent_id() -> None:
+    """A face with a persistent identity id and enough votes is labelled CONFIRMED."""
     assert (
         label_from_evidence(
             identity_name="Ada",
@@ -61,6 +64,7 @@ def test_label_confirmed_with_persistent_id() -> None:
 
 
 def test_event_buffer_is_bounded_and_redacts_vectors() -> None:
+    """The event buffer stays bounded and redacts embeddings and crops."""
     obs = reset_observatory_for_tests()
     for index in range(600):
         obs.emit(
@@ -77,6 +81,7 @@ def test_event_buffer_is_bounded_and_redacts_vectors() -> None:
 
 
 def test_empty_db_profiles_and_facts(tmp_path) -> None:
+    """An empty identity store returns no profiles or facts."""
     store = LocalIdentityStore(tmp_path)
     assert store.list_profile_summaries() == []
     assert store.list_fact_summaries() == []
@@ -140,6 +145,7 @@ class _FakeHandler:
 
 
 def test_dashboard_requires_auth_and_localhost(tmp_path) -> None:
+    """Dashboard API routes require a session token and a localhost host."""
     obs = reset_observatory_for_tests()
     store = LocalIdentityStore(tmp_path)
     router = DashboardRouter(identity_store_provider=lambda: store)
@@ -198,6 +204,7 @@ def test_dashboard_requires_auth_and_localhost(tmp_path) -> None:
 
 
 def test_face_reinforce_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Face reinforcement is disabled unless its env var is set to 1."""
     from reachy_mini_conversation_app.face_embeddings import face_reinforce_enabled
 
     monkeypatch.delenv("REACHY_MINI_FACE_REINFORCE", raising=False)
@@ -209,6 +216,7 @@ def test_face_reinforce_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_face_insight_renders_sdk_preview_and_identity_panel(monkeypatch) -> None:
+    """The Face Insight page renders the SDK preview and identity panel hooks."""
     from reachy_mini_conversation_app.face_preview import FacePreview
 
     monkeypatch.setenv("REACHY_MINI_PREVIEW_MODE", "mjpeg")
@@ -260,6 +268,7 @@ def test_old_dashboard_url_reaches_face_insight(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_dashboard_enroll_names_visible_track(tmp_path) -> None:
+    """Dashboard enrollment names a visible track."""
     obs = reset_observatory_for_tests()
     store = LocalIdentityStore(tmp_path)
     people = MagicMock()
@@ -303,6 +312,7 @@ def test_dashboard_enroll_names_visible_track(tmp_path) -> None:
 
 
 def test_camera_health_distinguishes_empty_scene_from_gap() -> None:
+    """Camera health distinguishes an empty scene from a frame gap."""
     obs = reset_observatory_for_tests()
     obs.set_camera(CameraHealth(status="empty_scene", note="no faces", visible_faces=0))
     assert obs.diagnostics()["camera"]["status"] == "empty_scene"
@@ -311,6 +321,7 @@ def test_camera_health_distinguishes_empty_scene_from_gap() -> None:
 
 
 def test_track_snapshot_payload_has_no_vectors() -> None:
+    """Track snapshot payloads carry no embedding vectors."""
     obs = reset_observatory_for_tests()
     obs.set_tracks(
         [
@@ -393,8 +404,9 @@ def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pyte
 
 
 def test_neural_attention_route_is_served_and_read_only(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    """The Neural Attention panel's GET route is reachable (not swallowed by the /api/ dashboard) and reports
-    rule control even when hybrid is requested.
+    """Serve the Neural Attention GET route read-only, reporting rule control even when hybrid is requested.
+
+    The route must be reachable rather than swallowed by the /api/ dashboard.
     """
     import json as _json
     import time as _time

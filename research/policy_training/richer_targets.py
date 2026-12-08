@@ -34,6 +34,7 @@ PAN = {"group_crowd"}
 
 
 def build(path: Path) -> tuple[list[dict], dict]:
+    """Derive per-frame participant, debounced maintain/switch, group-mode and glance targets from one log."""
     rows, corrections = [], []
     prev_target, pending, pending_at, since = None, None, None, None
     schema2 = False
@@ -74,6 +75,7 @@ def build(path: Path) -> tuple[list[dict], dict]:
 
 
 def main() -> None:
+    """Write richer per-frame targets for every policy log and report per-class availability."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--out", default=str(HERE / "results" / "richer_targets"))

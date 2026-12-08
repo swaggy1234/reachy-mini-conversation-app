@@ -86,7 +86,7 @@ class PresenterSweep:
             return None
         partner_known = self._partner is not None and self._partner_bearing is not None
         cycle = self.audience_dwell_s + (self.partner_dwell_s if partner_known else 0.0)
-        elapsed = now - self._active_since
+        elapsed = now - self._active_since  # type: ignore[operator]  # safe: `active` above implies _active_since is not None
         index = int(elapsed // cycle) % len(clusters)
         if partner_known and elapsed % cycle >= self.audience_dwell_s:
             assert self._partner is not None and self._partner_bearing is not None

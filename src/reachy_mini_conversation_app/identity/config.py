@@ -23,6 +23,7 @@ class RecognitionThresholds:
     keep_alive: float = 0.40
 
     def __post_init__(self) -> None:
+        """Reject threshold combinations that are out of range or out of order."""
         if not (0.0 < self.candidate < self.strong <= self.learning <= 1.0):
             raise ValueError(
                 "Require 0 < candidate < strong <= learning <= 1 "

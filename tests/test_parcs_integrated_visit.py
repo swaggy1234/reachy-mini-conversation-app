@@ -17,6 +17,7 @@ from reachy_mini_conversation_app.attention.doa_history import DoAHistoryBuffer
 
 
 def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors(monkeypatch):
+    """Live perception drives one group visit with a centre anchor and no motor writes."""
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION_SHADOW", "1")
     monkeypatch.setenv("REACHY_MINI_SPEECH_DIRECTION", "1")
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION_MOTORS", "0")
@@ -85,6 +86,7 @@ def test_live_perception_drives_one_group_visit_with_center_anchor_and_no_motors
 
 
 def test_freeze_and_brief_occlusion_preserve_visit_but_fresh_empty_frames_close_it():
+    """A freeze or brief occlusion preserves the visit, but fresh empty frames close it."""
     host = InteractionOrchestrator()
     for i in range(6):
         at = 1 + i * 0.4
@@ -104,6 +106,7 @@ def test_freeze_and_brief_occlusion_preserve_visit_but_fresh_empty_frames_close_
 
 
 def test_group_authority_holds_with_one_or_zero_faces():
+    """Group gaze authority holds with one face or none."""
     singleton = select_group_gaze(None, {1}, {1}, now=2, enabled=True, allow_single=True)
     empty = select_group_gaze(None, set(), set(), now=2, enabled=True, allow_single=True)
     assert singleton.owns_gaze and empty.owns_gaze
@@ -124,6 +127,7 @@ def test_group_authority_holds_with_one_or_zero_faces():
 
 
 def test_slow_detection_cannot_publish_an_expired_frame(monkeypatch):
+    """A slow detection cannot publish an expired frame."""
     clock = [10.0]
     monkeypatch.setattr("reachy_mini_conversation_app.people.time.monotonic", lambda: clock[0])
     tracker = PeopleGaze(movement_manager=MagicMock())
@@ -140,6 +144,7 @@ def test_slow_detection_cannot_publish_an_expired_frame(monkeypatch):
 
 @pytest.mark.parametrize("reconnect", [False, True])
 def test_stale_or_pre_reconnect_projection_cannot_install_an_aim(reconnect):
+    """A stale or pre-reconnect projection cannot install an aim."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
     clock = [10.05]
@@ -162,6 +167,7 @@ def test_stale_or_pre_reconnect_projection_cannot_install_an_aim(reconnect):
 
 @pytest.mark.parametrize("invalidate", [False, True])
 def test_worker_holds_last_pose_if_aim_expires_or_is_invalidated_before_write(invalidate):
+    """The worker holds the last pose if the aim expires or is invalidated before the write."""
     robot = MagicMock()
     robot.get_current_head_pose.return_value = np.eye(4)
     robot.look_at_image.return_value = create_head_pose(yaw=25)
@@ -185,6 +191,7 @@ def test_worker_holds_last_pose_if_aim_expires_or_is_invalidated_before_write(in
 
 
 def test_social_selector_rejects_cached_decision_even_with_a_fresh_face():
+    """The social selector rejects a cached decision even with a fresh face."""
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionDecision
 
     decision = SocialAttentionDecision(

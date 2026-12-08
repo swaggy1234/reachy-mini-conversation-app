@@ -16,6 +16,7 @@ def _person(tid: int, x: float = 400.0) -> VisiblePerson:
 
 
 def test_sole_visible_not_verified() -> None:
+    """A sole visible person is not treated as a verified speaker."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1),), timestamp_mono=10.0),
@@ -30,6 +31,7 @@ def test_sole_visible_not_verified() -> None:
 
 
 def test_doa_never_verified() -> None:
+    """A DoA claim is never treated as verified."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1, 300), _person(2, 900)), timestamp_mono=10.0),
@@ -44,6 +46,7 @@ def test_doa_never_verified() -> None:
 
 
 def test_unknown_when_multi_face_no_claim() -> None:
+    """Several faces with no claim give unknown, unverified evidence."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
@@ -58,6 +61,7 @@ def test_unknown_when_multi_face_no_claim() -> None:
 
 
 def test_offscreen_speech() -> None:
+    """Speech with no face in view is reported as off-screen."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(), timestamp_mono=10.0),
@@ -72,6 +76,7 @@ def test_offscreen_speech() -> None:
 
 
 def test_overlap_ambiguous() -> None:
+    """Overlapping speech is reported as ambiguous."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
@@ -91,6 +96,7 @@ def test_overlap_ambiguous() -> None:
 
 
 def test_asd_scores_not_verified_by_default() -> None:
+    """ASD scores do not verify a speaker unless allowed."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),
@@ -107,6 +113,7 @@ def test_asd_scores_not_verified_by_default() -> None:
 
 
 def test_voice_is_verified() -> None:
+    """A voice match is verified."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         visual=VisualObservation(people=(_person(1), _person(2)), timestamp_mono=10.0),

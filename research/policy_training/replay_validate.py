@@ -1,4 +1,4 @@
-"""Replay validation of the read-only shadow policy, sliced by scenario (operator 2026-12-08).
+r"""Replay validation of the read-only shadow policy, sliced by scenario (operator 2026-12-08).
 
 Replays held-out policy logs through exactly the code the live shadow runs (``shadow_policy.Shadow``: the same
 ``FeatureStream``, models and arbiter), then reports, per model:
@@ -13,7 +13,7 @@ Replays held-out policy logs through exactly the code the live shadow runs (``sh
 Agreement with the rules measures imitation, not whether the behaviour was socially right. Nothing here touches
 the robot; it reads log files only.
 
-  .venv/bin/python replay_validate.py --sessions policy-20261208-153408 policy-20261208-162416 \\
+  .venv/bin/python replay_validate.py --sessions policy-20261208-153408 policy-20261208-162416 \
       --calibrate policy-20261208-153408 --out results/replay
 """
 
@@ -66,6 +66,7 @@ def scenarios(row: dict, hist: dict) -> list[str]:
 
 
 def ece(conf: np.ndarray, correct: np.ndarray, bins: int = 10) -> float:
+    """Return the expected calibration error of confidences over equal-width bins."""
     edges = np.linspace(0, 1, bins + 1)
     total = 0.0
     for lo, hi in zip(edges[:-1], edges[1:]):
@@ -88,6 +89,7 @@ def fit_temperature(logits: np.ndarray, y: np.ndarray) -> float:
 
 
 def replay(path: Path, model_dir: Path, scratch: Path) -> list[dict]:
+    """Replay one log through the live shadow code and return the scored rule-labelled frames."""
     shadow = sp.Shadow(path, sp.load_models(model_dir), scratch, window_s=60.0, status=None)
     frames, hist = [], {}
     with path.open(encoding="utf-8") as handle:
@@ -140,6 +142,7 @@ def replay(path: Path, model_dir: Path, scratch: Path) -> list[dict]:
 
 
 def summarise(frames: list[dict]) -> dict:
+    """Return per-model agreement and ECE, per-scenario agreement and arbiter accept statistics."""
     models = sorted(frames[0]["scored"]) if frames else []
     out: dict = {"frames": len(frames), "models": {}, "scenarios": {}, "arbiter": {}}
     for name in models:
@@ -175,6 +178,7 @@ def summarise(frames: list[dict]) -> dict:
 
 
 def main() -> None:
+    """Replay the sessions, cache their frames, fit the GRU temperature on the calibration session and write the report."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--logs", default="~/reachy_policy_logs")
     parser.add_argument("--sessions", nargs="+", required=True)

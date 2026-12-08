@@ -18,6 +18,7 @@ import independent_features as indf
 
 
 def run(path: str) -> dict:
+    """Compare v1 and v2 people-memory counts against the logged ``n_remembered`` for one session log."""
     v1, v2 = indf.FeatureStream(version=1), indf.PeopleMemory()
     i_mem = indf.FEATURES.index("mem_people")
     ref, c1, c2 = [], [], []
@@ -42,7 +43,9 @@ def run(path: str) -> dict:
     ref, c1, c2 = map(np.array, (ref, c1, c2))
 
     def score(c: np.ndarray) -> dict:
-        bucket = lambda a: np.minimum(np.where(a >= 4, 4, np.where(a >= 2, 2, a)), 4)  # 0, 1, 2-3, 4+
+        def bucket(a):  # 0, 1, 2-3, 4+
+            return np.minimum(np.where(a >= 4, 4, np.where(a >= 2, 2, a)), 4)
+
         return {
             "exact": float(np.mean(c == ref)),
             "within_1": float(np.mean(abs(c - ref) <= 1)),
@@ -60,6 +63,7 @@ def run(path: str) -> dict:
 
 
 def main() -> None:
+    """Evaluate people memory on the named (or all) policy logs and write the results JSON."""
     names = sys.argv[1:] or [
         Path(p).stem for p in sorted(glob.glob(os.path.expanduser("~/reachy_policy_logs/policy-*.jsonl")))
     ]

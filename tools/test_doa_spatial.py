@@ -39,6 +39,7 @@ def bin_label(angle_rad: float | None) -> str:
 
 
 def fetch_doa(url: str, timeout_s: float) -> tuple[dict | None, float, str | None]:
+    """Fetch one DoA reading and return it with its latency and any error."""
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
@@ -53,6 +54,7 @@ def fetch_doa(url: str, timeout_s: float) -> tuple[dict | None, float, str | Non
 
 
 def main() -> int:
+    """Poll the robot DoA and print each reading's speech flag, bin and angle until interrupted."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="192.168.1.141")
     parser.add_argument("--timeout", type=float, default=0.8)

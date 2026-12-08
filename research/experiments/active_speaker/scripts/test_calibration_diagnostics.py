@@ -19,6 +19,7 @@ REFS = {"left": 45, "front": 90, "right": 135}
 
 
 def capture(offset, start):
+    """Build a synthetic left/front/right capture with DoA shifted by ``offset`` and timestamps from ``start``."""
     return {
         key: {
             "samples": [
@@ -36,7 +37,10 @@ def capture(offset, start):
 
 
 class DiagnosticsTests(unittest.TestCase):
+    """Hardware-free tests for calibration fitting, pose diagnostics and shadow attribution."""
+
     def test_held_out_fit_and_reused_capture(self):
+        """Fit on one capture, validate on another, and reject reused or disagreeing captures."""
         train = capture(-10, 100)
         report = fit_calibration(train, capture(-9, 200), REFS)
         self.assertTrue(report["validated"])
@@ -47,12 +51,14 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertFalse(fit_calibration(train, capture(12, 200), REFS)["validated"])
 
     def test_moving_head_cannot_fit(self):
+        """Reject training captures where the head yaw moves."""
         training = capture(-10, 100)
         training["right"]["samples"][1]["context"]["head_yaw"] = 0.4
         with self.assertRaisesRegex(ValueError, "yaw changed"):
             fit_calibration(training, capture(-10, 200), REFS)
 
     def test_lone_face_does_not_train_calibration_or_become_speaker(self):
+        """Keep the locked offset and select no speaker for a lone face without neural evidence."""
         calibration = Calibration(-0.15, "fixture", True)
         manager = SpeakerAttributionManager(calibration=calibration)
         for angle in (0.8, 1.6, 2.7):
@@ -71,6 +77,7 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(result.active_ids, [])
 
     def test_heading_and_staleness(self):
+        """Report head and voice headings and drop the voice bearing when pose and DoA are stale."""
         head = math.radians(35)
         m = np.eye(4)
         m[:2, :2] = [[math.cos(head), -math.sin(head)], [math.sin(head), math.cos(head)]]
@@ -83,6 +90,7 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("voice_reference_deg", pose_diagnostics(sample, math.pi / 2, 9.5))
 
     def test_shadow_proposal_requires_existing_interval_and_calibrated_geometry(self):
+        """Propose a shadow candidate only for a fresh, calibrated, unambiguous closed interval."""
         interval = {
             "reason": "speech_flag_supported_shadow",
             "candidate_track_id": 3,

@@ -23,6 +23,7 @@ def _pct(vals: list[float], p: float) -> float:
 
 
 def summarize(path: Path) -> dict[str, Any]:
+    """Summarise frame rate, freezes, bitrate, jitter and decode time from a WebRTC stats JSONL file."""
     rows: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as fh:
         for line in fh:
@@ -44,8 +45,6 @@ def summarize(path: Path) -> dict[str, Any]:
     jitter = [float(r["jitter"]) for r in rows if r.get("jitter") is not None]
     jb = [float(r["jitterBufferAvgDelaySec"]) for r in rows if r.get("jitterBufferAvgDelaySec") is not None]
     loss = [float(r["packetsLostPerSec"]) for r in rows if r.get("packetsLostPerSec") is not None]
-    decode_dt = [float(r["totalDecodeTimeDelta"]) for r in rows if r.get("totalDecodeTimeDelta") is not None]
-    decoded = [float(r["framesDecodedPerSec"]) for r in rows if r.get("framesDecodedPerSec") is not None]
 
     # Approximate frame intervals from FPS samples: interval_ms ≈ 1000/fps when fps>0.
     intervals = [1000.0 / f for f in fps_vals if f and f > 0.05]
@@ -103,6 +102,7 @@ def summarize(path: Path) -> dict[str, Any]:
 
 
 def main() -> None:
+    """Print the summary of a WebRTC stats JSONL file."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jsonl", type=Path)
     parser.add_argument("--json", action="store_true")

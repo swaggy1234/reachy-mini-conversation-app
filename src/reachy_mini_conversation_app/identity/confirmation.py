@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 
 
 class ConfirmationOutcome(str, Enum):
+    """Answer to a spoken identity confirmation prompt."""
+
     YES = "yes"
     NO = "no"
     CLARIFY = "clarify"
@@ -29,6 +31,8 @@ class ConfirmationOutcome(str, Enum):
 
 @dataclass(frozen=True)
 class ConfirmationResult:
+    """Outcome of one confirmation prompt for a track and candidate profile."""
+
     track_id: int
     appearance_generation: int
     candidate_profile_id: int
@@ -47,6 +51,7 @@ class ConfirmationQueue:
     MAX_PENDING = 16
 
     def __init__(self) -> None:
+        """Start with no pending or active prompt; an active prompt expires after 45 s."""
         self._lock = threading.RLock()
         self._pending: deque[ConfirmationRequest] = deque()
         self._active: ConfirmationRequest | None = None
@@ -108,10 +113,12 @@ class ConfirmationQueue:
             return self._active
 
     def active(self) -> ConfirmationRequest | None:
+        """Return the prompt currently being asked, or None."""
         with self._lock:
             return self._active
 
     def cancel_track(self, track_id: int) -> None:
+        """Drop every pending and active prompt for track_id."""
         with self._lock:
             self._pending = deque(i for i in self._pending if i.track_id != track_id)
             if self._active is not None and self._active.track_id == track_id:
@@ -119,6 +126,7 @@ class ConfirmationQueue:
                 self._active_since = None
 
     def complete_active(self, outcome: ConfirmationOutcome) -> ConfirmationResult | None:
+        """Close the active prompt with outcome and return its result, or None if none is active."""
         with self._lock:
             if self._active is None:
                 return None
@@ -134,6 +142,7 @@ class ConfirmationQueue:
             )
 
     def snapshot(self) -> dict[str, object]:
+        """Return the active prompt (track, name, text) and the pending count."""
         with self._lock:
             return {
                 "active": None
@@ -156,4 +165,5 @@ class ConfirmationQueue:
 
     @staticmethod
     def recognize_prompt(name: str) -> str:
+        """Return the spoken question asking whether the person is name."""
         return f"I think I recognize you. Are you {name}?"

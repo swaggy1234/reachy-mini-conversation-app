@@ -7,11 +7,13 @@ from reachy_mini_conversation_app import policy_log
 
 
 def test_off_by_default(monkeypatch) -> None:
+    """The policy log is off by default."""
     monkeypatch.delenv("REACHY_MINI_POLICY_LOG", raising=False)
     assert policy_log.make() is None
 
 
 def test_rows_are_written_as_clean_json_lines(tmp_path, monkeypatch) -> None:
+    """Rows are written as clean JSON lines with rounded floats and NaN as null."""
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG", "1")
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG_DIR", str(tmp_path))
     log = policy_log.make()
@@ -25,6 +27,7 @@ def test_rows_are_written_as_clean_json_lines(tmp_path, monkeypatch) -> None:
 
 
 def test_bad_gaze_stamps_the_moment_with_note_and_context(tmp_path, monkeypatch) -> None:
+    """Bad-gaze feedback stamps the moment with the note and the latest context."""
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG", "1")
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG_DIR", str(tmp_path))
     log = policy_log.make()
@@ -38,6 +41,7 @@ def test_bad_gaze_stamps_the_moment_with_note_and_context(tmp_path, monkeypatch)
 
 
 def test_bad_gaze_records_the_desired_alternative(tmp_path, monkeypatch) -> None:
+    """Bad-gaze feedback records a known desired alternative and drops unknown ones."""
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG", "1")
     monkeypatch.setenv("REACHY_MINI_POLICY_LOG_DIR", str(tmp_path))
     log = policy_log.make()
@@ -50,6 +54,7 @@ def test_bad_gaze_records_the_desired_alternative(tmp_path, monkeypatch) -> None
 
 
 def test_policy_context_separates_observations_from_teacher_labels() -> None:
+    """The policy context keeps observations separate from teacher labels."""
     from types import SimpleNamespace
 
     from reachy_mini_conversation_app.people import PeopleGaze

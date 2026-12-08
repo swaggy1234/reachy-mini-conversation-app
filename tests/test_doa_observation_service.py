@@ -62,6 +62,7 @@ class _DoAHandler(BaseHTTPRequestHandler):
 
 
 def json_bytes(payload: dict[str, Any]) -> bytes:
+    """Encode a payload as UTF-8 JSON bytes."""
     import json
 
     return json.dumps(payload).encode("utf-8")
@@ -69,6 +70,7 @@ def json_bytes(payload: dict[str, Any]) -> bytes:
 
 @pytest.fixture()
 def doa_http_server() -> tuple[str, _DoAHandler]:
+    """Run a local fake DoA HTTP server and yield its URL and handler."""
     server = HTTPServer(("127.0.0.1", 0), _DoAHandler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -87,6 +89,7 @@ def doa_http_server() -> tuple[str, _DoAHandler]:
 
 
 def test_successful_polling_and_live_status(doa_http_server: tuple[str, type]) -> None:
+    """Successful polling reports LIVE status."""
     url, _ = doa_http_server
     service = SharedDoAService(url, poll_hz=20.0, timeout_s=0.5, stale_after_s=1.0)
     service.acquire()
@@ -107,6 +110,7 @@ def test_successful_polling_and_live_status(doa_http_server: tuple[str, type]) -
 
 
 def test_timeout_failure_backoff_and_recovery(doa_http_server: tuple[str, type]) -> None:
+    """Poll timeouts are counted, backed off and recovered from."""
     url, handler = doa_http_server
     service = SharedDoAService(url, poll_hz=10.0, timeout_s=0.05, stale_after_s=0.4)
     service.acquire()
@@ -134,6 +138,7 @@ def test_timeout_failure_backoff_and_recovery(doa_http_server: tuple[str, type])
 
 
 def test_stale_direction_expires_and_silence_keeps_last_known(doa_http_server: tuple[str, type]) -> None:
+    """A stale direction expires while silence keeps the last known angle."""
     url, handler = doa_http_server
     service = SharedDoAService(url, poll_hz=20.0, timeout_s=0.5, stale_after_s=0.25)
     service.acquire()
@@ -168,6 +173,7 @@ def test_stale_direction_expires_and_silence_keeps_last_known(doa_http_server: t
 
 
 def test_two_consumers_share_one_poller_no_overlap(doa_http_server: tuple[str, type]) -> None:
+    """Two DoA consumers share one poller without overlapping requests."""
     url, _ = doa_http_server
     a = DoAHintPoller(url, interval_s=0.1, timeout_s=0.5)
     b_robot = MagicMock()
@@ -209,6 +215,7 @@ def test_two_consumers_share_one_poller_no_overlap(doa_http_server: tuple[str, t
 
 
 def test_doa_only_never_verified_speaker() -> None:
+    """DoA alone never marks a speaker as verified."""
     adapter = SpeakerEvidenceAdapter()
     packet = adapter.adapt(
         audio=AudioObservation(
@@ -231,6 +238,7 @@ def test_doa_only_never_verified_speaker() -> None:
 
 
 def test_observation_to_hint_hides_stale_speech() -> None:
+    """Converting a stale observation to a hint hides its speech and angle."""
     service = SharedDoAService("http://127.0.0.1:9/api/state/doa", stale_after_s=0.2)
     service.inject_for_tests(angle_rad=0.5, speech_detected=True, ok=True, received_mono=time.monotonic() - 1.0)
     obs = service.snapshot()

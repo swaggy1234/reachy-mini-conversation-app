@@ -29,6 +29,7 @@ def _social_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_legacy_rollback_restores_left_right_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rolling back to legacy mode restores the left-right group scan."""
     monkeypatch.setenv("REACHY_MINI_SOCIAL_ATTENTION", "0")
     monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
@@ -38,6 +39,7 @@ def test_legacy_rollback_restores_left_right_scan(monkeypatch: pytest.MonkeyPatc
 
 
 def test_states_follow_realtime_events_without_yolo() -> None:
+    """Attention states follow realtime conversation events without YOLO."""
     attention = GroupAttention()
     attention.on_user_speech_started(1.0)
     assert attention.snapshot().state == "LISTENING"
@@ -53,6 +55,7 @@ def test_states_follow_realtime_events_without_yolo() -> None:
 
 
 def test_interrupt_cancels_speaking() -> None:
+    """Cancelling a response while speaking returns to listening."""
     attention = GroupAttention()
     attention.on_assistant_response_started(1.0)
     attention.on_response_cancelled(1.2)
@@ -60,6 +63,7 @@ def test_interrupt_cancels_speaking() -> None:
 
 
 def test_listening_keeps_addressee_when_speaker_unknown() -> None:
+    """Listening keeps the addressee when the speaker becomes unknown."""
     attention = GroupAttention()
     attention.choose([1, 2], 0.0, responding=False, speaker=1)
     attention.set_reliable_speaker(1, confidence=0.9, now=0.1)
@@ -74,6 +78,7 @@ def test_listening_keeps_addressee_when_speaker_unknown() -> None:
 
 
 def test_high_confidence_speaker_can_interrupt_dwell() -> None:
+    """A high-confidence speaker can interrupt the dwell."""
     attention = GroupAttention()
     attention.on_user_speech_started(0.0)
     attention.set_reliable_speaker(1, confidence=0.9, now=0.0)
@@ -83,6 +88,7 @@ def test_high_confidence_speaker_can_interrupt_dwell() -> None:
 
 
 def test_anti_oscillation_blocks_aba_without_strong_speaker(monkeypatch) -> None:
+    """Anti-oscillation blocks an A-B-A bounce without a strong speaker."""
     monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     t0 = 10.0
@@ -113,6 +119,7 @@ def test_anti_oscillation_blocks_aba_without_strong_speaker(monkeypatch) -> None
 
 
 def test_thinking_holds_addressee() -> None:
+    """Thinking holds the gaze on the addressee."""
     attention = GroupAttention()
     attention.set_reliable_speaker(2, confidence=0.9, now=0.0)
     attention.on_user_speech_started(0.1)
@@ -123,6 +130,7 @@ def test_thinking_holds_addressee() -> None:
 
 
 def test_speaking_locks_named_recipient() -> None:
+    """Speaking locks the gaze on a named recipient."""
     attention = GroupAttention()
     attention.set_audience("Ruby", addressee_track_id=2)
     attention.on_assistant_response_started(1.0)
@@ -137,6 +145,7 @@ def test_speaking_locks_named_recipient() -> None:
 
 
 def test_group_scan_only_when_audience_group(monkeypatch) -> None:
+    """The group scan runs only when the audience is the group."""
     monkeypatch.setenv("REACHY_MINI_GROUP_SWEEP", "1")
     attention = GroupAttention()
     attention.set_audience("group")
@@ -146,6 +155,7 @@ def test_group_scan_only_when_audience_group(monkeypatch) -> None:
 
 
 def test_greeting_glance_then_return() -> None:
+    """A greeting glances at the arrival and then returns."""
     attention = GroupAttention()
     attention.set_reliable_speaker(1, confidence=0.9, now=0.0)
     attention.choose([1], 0.0, responding=False, speaker=1)
@@ -157,6 +167,7 @@ def test_greeting_glance_then_return() -> None:
 
 
 def test_greeting_deferred_during_speech() -> None:
+    """A greeting is deferred while the user is speaking."""
     attention = GroupAttention()
     attention.on_user_speech_started(0.0)
     attention.note_arrivals([2], now=0.1)
@@ -165,6 +176,7 @@ def test_greeting_deferred_during_speech() -> None:
 
 
 def test_target_loss_grace_remembers_without_inventing() -> None:
+    """The target-loss grace remembers the lost target without inventing one."""
     attention = GroupAttention()
     attention.set_reliable_speaker(1, confidence=0.9, now=0.0)
     assert attention.choose([1, 2], 0.0, responding=False, speaker=1) == 1
@@ -175,6 +187,7 @@ def test_target_loss_grace_remembers_without_inventing() -> None:
 
 
 def test_turn_yielding_looks_to_last_speaker() -> None:
+    """Turn yielding looks to the last speaker."""
     attention = GroupAttention()
     attention.set_reliable_speaker(2, confidence=0.9, now=0.0)
     attention.on_assistant_response_started(1.0)
@@ -185,6 +198,7 @@ def test_turn_yielding_looks_to_last_speaker() -> None:
 
 
 def test_people_gaze_skips_motor_publish_during_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PeopleGaze skips motor publishes during the target-loss grace."""
     clock = [100.0]
     monkeypatch.setattr(people, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     sink = MagicMock()
@@ -247,6 +261,7 @@ def test_recognition_rename_does_not_require_gaze_flip(tmp_path: Path, monkeypat
 
 
 def test_doa_observe_still_requires_consensus() -> None:
+    """DoA observation still requires consensus before naming a speaker."""
     attention = GroupAttention()
     for tick in range(5):
         assert attention.observe([(1, 0), (2, 0.05)], 0.02, tick / 10) is None
@@ -270,6 +285,7 @@ def test_group_reply_holds_one_face_by_default(monkeypatch) -> None:
 
 @pytest.mark.parametrize("wake_bearing", [-0.2, 0.2])
 def test_unified_attention_replay(wake_bearing):
+    """A replay through the unified social attention policy walks the expected states."""
     from reachy_mini_conversation_app.multiparty_attention import VisiblePerson, SpeakerEvidence
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy
 
@@ -300,6 +316,7 @@ def test_unified_attention_replay(wake_bearing):
 
 
 def test_audio_to_face_handoff_waits_for_supported_caller():
+    """The audio-to-face handoff waits for a supported caller face."""
     from reachy_mini_conversation_app.attention.group_gaze import select_group_gaze
     from reachy_mini_conversation_app.multiparty_attention import VisiblePerson, SpeakerEvidence
     from reachy_mini_conversation_app.attention.social_attention import SocialAttentionPolicy

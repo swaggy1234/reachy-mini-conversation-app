@@ -36,6 +36,7 @@ def _reset() -> None:
 
 
 def test_sdk_angle_bins_left_center_right() -> None:
+    """SDK DoA angles bin into LEFT, CENTER and RIGHT."""
     assert doa_bin(DOA_LEFT_RAD) == "LEFT"
     assert doa_bin(DOA_FRONT_RAD) == "CENTER"
     assert doa_bin(DOA_RIGHT_RAD) == "RIGHT"
@@ -43,6 +44,7 @@ def test_sdk_angle_bins_left_center_right() -> None:
 
 
 def test_world_yaw_uses_head_rotation() -> None:
+    """World yaw from DoA follows the head rotation."""
     # Identity head pose: front DoA → [1,0,0] → world yaw ≈ 0 (atan2(0,1)).
     eye = np.eye(4)
     assert world_yaw_from_doa(DOA_FRONT_RAD, eye) == pytest.approx(0.0, abs=1e-6)
@@ -52,6 +54,7 @@ def test_world_yaw_uses_head_rotation() -> None:
 
 
 def test_quiet_proposed_gaze_not_ready() -> None:
+    """A quiet DoA reading does not produce a motor-ready gaze proposal."""
     g = proposed_gaze_payload(angle_rad=0.2, speech_detected=False, status="LIVE")
     assert g["ready_for_motor"] is False
     assert g["proposed_world_yaw_rad"] is None
@@ -59,6 +62,7 @@ def test_quiet_proposed_gaze_not_ready() -> None:
 
 
 def test_phrase_matching_strong_and_context() -> None:
+    """Wake phrases match as strong, greetings alone as context, and unrelated words not at all."""
     assert match_attention_phrase("Hey Reachy, how are you?") is not None
     assert match_attention_phrase("Hey Reachy, how are you?").strength == "strong"
     assert match_attention_phrase("Hey, Richie!").strength == "strong"
@@ -87,6 +91,7 @@ def test_signed_yaw_left_is_positive_right_is_negative() -> None:
 
 
 def test_voice_orient_motors_flag_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Voice orient motors are disabled unless their env var is set."""
     from reachy_mini_conversation_app.attention.voice_attention import (
         voice_orient_motors_enabled,
     )
@@ -98,6 +103,7 @@ def test_voice_orient_motors_flag_default_off(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_voice_attention_offscreen_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An off-screen wake produces a dry-run voice attention event."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     svc = SharedDoAService("http://127.0.0.1:9/api/state/doa")
     svc.inject_for_tests(angle_rad=0.2, speech_detected=True, ok=True)
@@ -118,6 +124,7 @@ def test_voice_attention_offscreen_dry_run(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_stale_doa_does_not_create_offscreen_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stale DoA does not create an off-screen target."""
     monkeypatch.setenv("REACHY_MINI_VOICE_ATTENTION", "1")
     svc = SharedDoAService("http://127.0.0.1:9/api/state/doa", stale_after_s=0.2)
     svc.inject_for_tests(
@@ -136,6 +143,7 @@ def test_stale_doa_does_not_create_offscreen_target(monkeypatch: pytest.MonkeyPa
 
 
 def test_diagnostics_mark_historical_speech_not_current() -> None:
+    """Diagnostics mark a past speech reading as historical, not current."""
     svc = SharedDoAService("http://127.0.0.1:9/api/state/doa")
     svc.inject_for_tests(angle_rad=1.0, speech_detected=True, ok=True)
     svc.inject_for_tests(angle_rad=1.0, speech_detected=False, ok=True)
@@ -173,6 +181,7 @@ def test_observed_wireless_stt_wake_aliases_are_address_or_whole_utterance_only(
 
 
 def test_every_observed_rendering_of_hey_reachy_wakes() -> None:
+    """Every observed STT rendering of "Hey Reachy" is recognised as a wake."""
     from reachy_mini_conversation_app.attention.voice_attention import is_wake_phrase, strip_wake_prefix
 
     heard = (
