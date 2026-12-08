@@ -1,13 +1,14 @@
 """Companion-Mac agent: Start in Reachy Mini Control starts the app here; Stop ends every process it started."""
 
-import json
 import os
-import subprocess
 import sys
-import threading
+import json
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+import subprocess
 from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
 
 AGENT = Path(__file__).resolve().parents[1] / "companion" / "face_insight_agent.py"
 

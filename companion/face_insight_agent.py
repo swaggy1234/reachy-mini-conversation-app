@@ -11,22 +11,23 @@ It only starts and stops processes; it never talks to the motors. Standard libra
 """
 
 from __future__ import annotations
-
-import json
-import logging
 import os
-import signal
-import subprocess
 import sys
+import json
 import time
+import signal
+import logging
+import subprocess
 import urllib.request
 from pathlib import Path
+
 
 CONFIG = Path(os.environ.get("FACE_INSIGHT_AGENT_CONFIG", Path.home() / ".config" / "face-insight" / "agent.json"))
 log = logging.getLogger("face_insight_agent")
 
 
 def load_config() -> dict:
+    """Read the agent configuration and fill in defaults."""
     cfg = json.loads(CONFIG.read_text())
     cfg.setdefault("app_name", "reachy_mini_multi_face_detection")
     cfg.setdefault("poll_s", 1.0)
@@ -49,6 +50,7 @@ class Child:
     """One process group started by the agent."""
 
     def __init__(self, label: str, argv: list[str], cwd: str, env: dict, logfile: Path) -> None:
+        """Start ``argv`` in its own session (process group), logging to ``logfile``."""
         self.label = label
         logfile.parent.mkdir(parents=True, exist_ok=True)
         self.out = logfile.open("ab")
@@ -57,10 +59,11 @@ class Child:
         log.info("started %s (pid %d): %s", label, self.proc.pid, " ".join(argv))
 
     def alive(self) -> bool:
+        """Return whether the group leader is still running."""
         return self.proc.poll() is None
 
     def group_alive(self) -> bool:
-        """True while any process of the group remains (the leader may exit before its children)."""
+        """Return whether any process of the group remains (the leader may exit before its children)."""
         try:
             os.killpg(self.proc.pid, 0)
         except ProcessLookupError:
@@ -92,12 +95,14 @@ class Child:
 
 
 def newest_log(directory: str, after: float) -> Path | None:
+    """Return the newest policy log created since ``after``, if any."""
     logs = sorted(Path(directory).glob("policy-*.jsonl"), key=lambda p: p.stat().st_mtime)
     fresh = [p for p in logs if p.stat().st_ctime >= after - 1]
     return fresh[-1] if fresh else None
 
 
 def main() -> None:
+    """Watch the daemon and start or stop the app with the robot launcher."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = load_config()
     host, name = cfg["robot_host"], cfg["app_name"]

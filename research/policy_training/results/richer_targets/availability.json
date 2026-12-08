@@ -1,0 +1,108 @@
+{
+  "ready_rule": {
+    "min_examples": 300,
+    "min_sessions": 3
+  },
+  "sessions": {
+    "policy-20261207-144204": {
+      "frames": 4441,
+      "schema2": false,
+      "corrections": 0
+    },
+    "policy-20261207-144925": {
+      "frames": 13064,
+      "schema2": false,
+      "corrections": 0
+    },
+    "policy-20261207-150654": {
+      "frames": 56643,
+      "schema2": false,
+      "corrections": 1
+    },
+    "policy-20261207-163956": {
+      "frames": 1069,
+      "schema2": false,
+      "corrections": 0
+    },
+    "policy-20261208-151156": {
+      "frames": 2323,
+      "schema2": false,
+      "corrections": 0
+    },
+    "policy-20261208-153408": {
+      "frames": 28521,
+      "schema2": false,
+      "corrections": 6
+    },
+    "policy-20261208-162416": {
+      "frames": 6369,
+      "schema2": false,
+      "corrections": 0
+    }
+  },
+  "targets": {
+    "maintain_switch": {
+      "classes": {
+        "maintain": {
+          "examples": 111965,
+          "sessions": 7,
+          "ready": true
+        },
+        "switch": {
+          "examples": 465,
+          "sessions": 5,
+          "ready": true
+        }
+      },
+      "ready": true
+    },
+    "participant": {
+      "classes": {
+        "a person": {
+          "examples": 76177,
+          "sessions": 5,
+          "ready": true
+        }
+      },
+      "ready": true
+    },
+    "group_mode": {
+      "classes": {
+        "turn-taking": {
+          "examples": 6021,
+          "sessions": 5,
+          "ready": true
+        },
+        "pan": {
+          "examples": 2387,
+          "sessions": 3,
+          "ready": true
+        }
+      },
+      "ready": true
+    },
+    "correction": {
+      "classes": {
+        "(no desired label)": {
+          "examples": 7,
+          "sessions": 2,
+          "ready": false
+        }
+      },
+      "ready": false
+    },
+    "glance_cohost": {
+      "classes": {},
+      "ready": false,
+      "note": "needs schema-2 logs (obs.presenter_partner)"
+    },
+    "dwell_s": {
+      "switches": 465,
+      "median_s": 1.9930000305175781,
+      "p90_s": 8.920799970626831,
+      "ready": true
+    }
+  },
+  "trained": false,
+  "note": "Availability only. No model has been trained on these targets."
+}

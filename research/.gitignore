@@ -1,0 +1,10 @@
+# Never commit raw interaction data or environments.
+.venv/
+__pycache__/
+*.jsonl
+*.pkl
+policy_training/shadow/
+policy_training/sessions/
+policy_training/results/frozen_eval/logs/
+policy_training/results/**/shadow_replay/
+policy_training/results/richer_targets/policy-*

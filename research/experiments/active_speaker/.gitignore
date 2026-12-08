@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+cache/
+*.wav
+*.mp4
+.DS_Store
+
+weights/
+*.model

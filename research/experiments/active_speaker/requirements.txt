@@ -1,0 +1,7 @@
+# Isolated ASD experiment deps (do NOT install into production conversation_app).
+numpy>=1.26
+opencv-python-headless==4.10.0.84
+requests>=2.31
+torch>=2.2
+python_speech_features>=0.6
+scipy>=1.11

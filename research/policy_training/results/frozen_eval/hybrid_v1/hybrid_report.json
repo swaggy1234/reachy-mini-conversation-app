@@ -1,0 +1,540 @@
+{
+  "criteria": {
+    "C1_agreement": 0.97,
+    "C2_switch_ratio": 1.25,
+    "C3_class_precision": 0.95,
+    "C3_min_frames": 200,
+    "C5_latency_s": 0.5,
+    "C6_coverage": 0.2
+  },
+  "temperature": 0.7196781330644507,
+  "chosen_on_validation": {
+    "allowed": [
+      "Group turn-taking",
+      "One person"
+    ],
+    "class_screen": {
+      "One person": {
+        "accepted_frames": 4751,
+        "precision": 1.0
+      },
+      "Waiting / listening": {
+        "accepted_frames": 0,
+        "precision": null
+      },
+      "Group turn-taking": {
+        "accepted_frames": 262,
+        "precision": 1.0
+      },
+      "Holding on a talker": {
+        "accepted_frames": 61,
+        "precision": 1.0
+      },
+      "Crowd pan": {
+        "accepted_frames": 0,
+        "precision": null
+      }
+    },
+    "tau": 0.7,
+    "persist_s": 0.0,
+    "validation": {
+      "frames": 14260,
+      "eligible": 5806,
+      "accepted": 5312,
+      "coverage": 0.9149156045470204,
+      "agreement_when_accepted": 0.9719503012048193,
+      "executed_agreement_overall": 0.9895511921458625,
+      "rule_switches_per_min": 0.6668423124225196,
+      "executed_switches_per_min": 0.8237463859337006,
+      "switch_ratio": 1.2352941176470589,
+      "false_switches": 8,
+      "latency_median_s": 0.0,
+      "latency_p90_s": 0.5750000476837158,
+      "rare_behaviour_errors": 0,
+      "per_class": {
+        "Group turn-taking": {
+          "accepted_frames": 495,
+          "precision": 0.705050505050505
+        },
+        "One person": {
+          "accepted_frames": 4817,
+          "precision": 0.9993772057297073
+        }
+      },
+      "reasons": {
+        "protected": 8250,
+        "proposal not allowed": 253,
+        "abstain": 196,
+        "accepted": 5312,
+        "rule behaviour not delegated": 45,
+        "protected behaviour": 204
+      },
+      "protected_accepts": 0
+    },
+    "validation_checks": {
+      "C1": true,
+      "C2": true,
+      "C3": false,
+      "C4": true,
+      "C5": true,
+      "C6": true
+    },
+    "grid": [
+      {
+        "tau": 0.6,
+        "persist_s": 0.0,
+        "passed": 3,
+        "coverage": 0.9288666896314158,
+        "agreement": 0.9694047839792324,
+        "switch_ratio": 1.3529411764705883
+      },
+      {
+        "tau": 0.6,
+        "persist_s": 0.25,
+        "passed": 3,
+        "coverage": 0.9262831553565277,
+        "agreement": 0.9698772777984381,
+        "switch_ratio": 1.3529411764705883
+      },
+      {
+        "tau": 0.6,
+        "persist_s": 0.5,
+        "passed": 4,
+        "coverage": 0.9228384429900104,
+        "agreement": 0.9712579320642031,
+        "switch_ratio": 1.3529411764705883
+      },
+      {
+        "tau": 0.6,
+        "persist_s": 0.75,
+        "passed": 4,
+        "coverage": 0.919221495005167,
+        "agreement": 0.9722690650178003,
+        "switch_ratio": 1.3529411764705883
+      },
+      {
+        "tau": 0.6,
+        "persist_s": 1.0,
+        "passed": 4,
+        "coverage": 0.9150878401653462,
+        "agreement": 0.9736495388669302,
+        "switch_ratio": 1.3529411764705883
+      },
+      {
+        "tau": 0.7,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.9149156045470204,
+        "agreement": 0.9719503012048193,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.7,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.9137099552187392,
+        "agreement": 0.9722902921771913,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.7,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.9109541853255253,
+        "agreement": 0.9729627528833428,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.7,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.9078539441956597,
+        "agreement": 0.9740087269967748,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.7,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.9044092318291422,
+        "agreement": 0.9754332508093696,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.8,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.9001033413709956,
+        "agreement": 0.9743589743589743,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.8,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.8999311057526697,
+        "agreement": 0.974354066985646,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.8,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.8980365139510851,
+        "agreement": 0.9748753356348293,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.8,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.8959696865311746,
+        "agreement": 0.9755863129565552,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.8,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.8930416810196349,
+        "agreement": 0.9766634522661524,
+        "switch_ratio": 1.1176470588235294
+      },
+      {
+        "tau": 0.85,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.8925249741646573,
+        "agreement": 0.9762639907371671,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.85,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.8923527385463313,
+        "agreement": 0.9762594093804284,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.85,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.8913193248363762,
+        "agreement": 0.976231884057971,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.85,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.8901136755080951,
+        "agreement": 0.9765866873065016,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.85,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.8878746124698588,
+        "agreement": 0.9773035887487875,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.9,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.8837409576300379,
+        "agreement": 0.9775872149678425,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.9,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.8837409576300379,
+        "agreement": 0.9775872149678425,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.9,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.8832242507750603,
+        "agreement": 0.9775741029641186,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.9,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.882363072683431,
+        "agreement": 0.9775522154987312,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.9,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.8804684808818464,
+        "agreement": 0.9780907668231612,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.95,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.8577333792628316,
+        "agreement": 0.9859437751004017,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.95,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.8577333792628316,
+        "agreement": 0.9859437751004017,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.95,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.8577333792628316,
+        "agreement": 0.9859437751004017,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.95,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.8573889080261798,
+        "agreement": 0.9859381277621535,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.95,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.8566999655528763,
+        "agreement": 0.9859268194611982,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.97,
+        "persist_s": 0.0,
+        "passed": 5,
+        "coverage": 0.8380985187736824,
+        "agreement": 0.9901356350184957,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.97,
+        "persist_s": 0.25,
+        "passed": 5,
+        "coverage": 0.8380985187736824,
+        "agreement": 0.9901356350184957,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.97,
+        "persist_s": 0.5,
+        "passed": 5,
+        "coverage": 0.8380985187736824,
+        "agreement": 0.9901356350184957,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.97,
+        "persist_s": 0.75,
+        "passed": 5,
+        "coverage": 0.8380985187736824,
+        "agreement": 0.9901356350184957,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.97,
+        "persist_s": 1.0,
+        "passed": 5,
+        "coverage": 0.8379262831553566,
+        "agreement": 0.9901336073997945,
+        "switch_ratio": 1.2352941176470589
+      },
+      {
+        "tau": 0.99,
+        "persist_s": 0.0,
+        "passed": 3,
+        "coverage": 0.0,
+        "agreement": null,
+        "switch_ratio": 1.0
+      },
+      {
+        "tau": 0.99,
+        "persist_s": 0.25,
+        "passed": 3,
+        "coverage": 0.0,
+        "agreement": null,
+        "switch_ratio": 1.0
+      },
+      {
+        "tau": 0.99,
+        "persist_s": 0.5,
+        "passed": 3,
+        "coverage": 0.0,
+        "agreement": null,
+        "switch_ratio": 1.0
+      },
+      {
+        "tau": 0.99,
+        "persist_s": 0.75,
+        "passed": 3,
+        "coverage": 0.0,
+        "agreement": null,
+        "switch_ratio": 1.0
+      },
+      {
+        "tau": 0.99,
+        "persist_s": 1.0,
+        "passed": 3,
+        "coverage": 0.0,
+        "agreement": null,
+        "switch_ratio": 1.0
+      }
+    ]
+  },
+  "test": {
+    "policy-20261208-153408 (second half)": {
+      "metrics": {
+        "frames": 14261,
+        "eligible": 6945,
+        "accepted": 2454,
+        "coverage": 0.3533477321814255,
+        "agreement_when_accepted": 0.28728606356968217,
+        "executed_agreement_overall": 0.8773578290442465,
+        "rule_switches_per_min": 2.577010001163056,
+        "executed_switches_per_min": 3.7598998377624917,
+        "switch_ratio": 1.459016393442623,
+        "false_switches": 54,
+        "latency_median_s": 0.0,
+        "latency_p90_s": 7.737200021743771,
+        "rare_behaviour_errors": 0,
+        "per_class": {
+          "Group turn-taking": {
+            "accepted_frames": 2012,
+            "precision": 0.18091451292246521
+          },
+          "One person": {
+            "accepted_frames": 442,
+            "precision": 0.7714932126696833
+          }
+        },
+        "reasons": {
+          "protected": 7078,
+          "proposal not allowed": 2000,
+          "rule behaviour not delegated": 669,
+          "protected behaviour": 238,
+          "accepted": 2454,
+          "abstain": 1822
+        },
+        "protected_accepts": 0
+      },
+      "checks": {
+        "C1": false,
+        "C2": false,
+        "C3": false,
+        "C4": true,
+        "C5": true,
+        "C6": true
+      }
+    },
+    "policy-20261208-162416": {
+      "metrics": {
+        "frames": 13791,
+        "eligible": 12111,
+        "accepted": 3734,
+        "coverage": 0.3083147551812402,
+        "agreement_when_accepted": 0.6416711301553294,
+        "executed_agreement_overall": 0.9029802044811834,
+        "rule_switches_per_min": 2.628402549044097,
+        "executed_switches_per_min": 4.099056356247342,
+        "switch_ratio": 1.5595238095238095,
+        "false_switches": 54,
+        "latency_median_s": 0.0,
+        "latency_p90_s": 10.334239959716792,
+        "rare_behaviour_errors": 0,
+        "per_class": {
+          "Group turn-taking": {
+            "accepted_frames": 1569,
+            "precision": 0.14722753346080306
+          },
+          "One person": {
+            "accepted_frames": 2165,
+            "precision": 1.0
+          }
+        },
+        "reasons": {
+          "protected": 1663,
+          "proposal not allowed": 5887,
+          "abstain": 2395,
+          "accepted": 3734,
+          "rule behaviour not delegated": 95,
+          "protected behaviour": 17
+        },
+        "protected_accepts": 0
+      },
+      "checks": {
+        "C1": false,
+        "C2": false,
+        "C3": false,
+        "C4": true,
+        "C5": true,
+        "C6": true
+      }
+    },
+    "all test": {
+      "metrics": {
+        "frames": 28052,
+        "eligible": 19056,
+        "accepted": 6188,
+        "coverage": 0.32472712006717047,
+        "agreement_when_accepted": 0.501131221719457,
+        "executed_agreement_overall": 0.8899543704548696,
+        "rule_switches_per_min": 2.6237245621124994,
+        "executed_switches_per_min": 3.9715282755264543,
+        "switch_ratio": 1.5136986301369861,
+        "false_switches": 108,
+        "latency_median_s": 0.0,
+        "latency_p90_s": 9.157159972190858,
+        "rare_behaviour_errors": 0,
+        "per_class": {
+          "Group turn-taking": {
+            "accepted_frames": 3581,
+            "precision": 0.16615470538955598
+          },
+          "One person": {
+            "accepted_frames": 2607,
+            "precision": 0.9612581511315689
+          }
+        },
+        "reasons": {
+          "protected": 8741,
+          "proposal not allowed": 7887,
+          "rule behaviour not delegated": 764,
+          "protected behaviour": 255,
+          "accepted": 6188,
+          "abstain": 4217
+        },
+        "protected_accepts": 0
+      },
+      "checks": {
+        "C1": false,
+        "C2": false,
+        "C3": false,
+        "C4": true,
+        "C5": true,
+        "C6": true
+      }
+    }
+  },
+  "passes": false
+}

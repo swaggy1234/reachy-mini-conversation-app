@@ -2,5 +2,6 @@
 
 from .main import FaceInsightLauncher
 
+
 if __name__ == "__main__":
     FaceInsightLauncher().wrapped_run()

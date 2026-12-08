@@ -8,7 +8,6 @@ opens the Mac's Face Insight dashboard. MovementManager on the Mac remains the o
 """
 
 from __future__ import annotations
-
 import threading
 
 from reachy_mini import ReachyMini, ReachyMiniApp

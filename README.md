@@ -16,6 +16,14 @@ tags:
 
 Conversational app for the Reachy Mini robot combining realtime voice, vision, personality-aware tools, and choreographed motion.
 
+> **PARCS Lab fork.** This fork of Pollen Robotics' [reachy_mini_conversation_app](https://github.com/pollen-robotics/reachy_mini_conversation_app)
+> adds a social-gaze lab host: Follow Voice ("Hey Reachy" body and head turns), group, crowd and talker gaze, a
+> visitor host with co-host mode, the Face Insight dashboard, and research on learning the gaze policy
+> (`research/`). **Start here: [HANDOVER.md](HANDOVER.md)** for installation on a companion Mac, starting from
+> Reachy Mini Control (`robot_app/` + `companion/`), architecture, experiment reproduction and open problems.
+> Ordinary launch: press Start on "Face Insight (Reachy Mini)" in Reachy Mini Control; developer launch:
+> `./start.sh --all-tracking [ROBOT_HOST]`.
+
 ## Quick start for this repository
 
 You need Git, Git LFS, Python 3.11 or newer, and access to this private repository. Power on Reachy, start its daemon using Reachy Mini Control, and stop other robot apps. For wireless Reachy, connect your computer to the same network. Internet access is needed for dependencies, face models, and the hosted conversation service.
@@ -625,15 +633,17 @@ Apache 2.0
 
 ## Personal data snapshot
 
-This private repository includes `data/guest_profiles.sqlite3`, an explicitly requested snapshot of local face profiles, face vectors, saved facts, and conversation notes. It contains personal data and is retained in Git history. Runtime changes do not automatically update this snapshot.
-
-To restore it, stop the app, back up the destination database, and copy the snapshot to `guest_profiles.sqlite3` inside the app's instance directory. The current Mac launcher uses `cache/reachy-instance/`. Restart with that same instance directory. Model downloads and credentials are not part of this snapshot.
+`data/guest_profiles.sqlite3` is now an empty schema snapshot: face profiles live only in the app's instance
+directory on the companion Mac (`cache/reachy-instance/`) and are never committed. An earlier snapshot with one
+profile remains in this private repository's history (commit `cf017ab`); purge it with `git filter-repo` before
+the repository is ever made public. To restore a snapshot, stop the app, back up the destination database, copy
+the snapshot to `guest_profiles.sqlite3` in the instance directory, and restart.
 
 ## Research and legacy paths
 
 - `GroupAttention` is the ordinary visual gaze policy. It prioritizes supported speakers and explicit addressees and holds a target during brief face loss. `MultipartyAttentionPolicy` also logs a comparison timeline. Its separate flag allows it to propose the ordinary track preference for a legacy research run.
 - `SocialAttentionPolicy` generates shadow proposals in the standard launch. In the dashboard's Turn Toward Voice and Social Group Gaze modes, one selector publishes a target through MovementManager. `SpeechDirectionAdapter` combines acoustic evidence with measured pose and visible bearings. A verified off-camera wake may also publish a bounded turn when its separate gate is enabled. The older one-shot voice path is retained for adapter-disabled research launches with explicit motor authorization. Simulated nods remain proposals.
-- `scripts/crowd_sim_server.py`, `simulation.parcs_demo`, `simulation.speech_direction_demo` and `scripts/multiparty_dryrun_probe.py` replay controlled evidence. `scripts/live_parcs_shadow.py` records the running app's evidence for comparison with operator annotations. The parent repository's `experiments/active_speaker/` includes the separate LR-ASD experiment. Default Face Insight uses DoA-based observations. Keep these consumers separate from the production media session.
+- `scripts/crowd_sim_server.py`, `simulation.parcs_demo`, `simulation.speech_direction_demo` and `scripts/multiparty_dryrun_probe.py` replay controlled evidence. `scripts/live_parcs_shadow.py` records the running app's evidence for comparison with operator annotations. `research/experiments/active_speaker/` includes the separate LR-ASD experiment. Default Face Insight uses DoA-based observations. Keep these consumers separate from the production media session.
 - The parent Haar demonstration and the legacy browser H.264 launch are distinct. The Haar demo can delegate physical tracking to the daemon. The browser H.264 launch keeps this app's movement owner and relays browser frames for CV. Run one app and one WebRTC consumer at a time.
 
 The social-policy role and timing model draws on work by [Oertel et al.](https://www.frontiersin.org/journals/robotics-and-ai/articles/10.3389/frobt.2021.555913/full), [Furhat's attention model](https://docs.furhat.io/skill-development/reference/users), and [REP-155](https://reps.openrobotics.org/rep-0155/). The simulator and real robot have different evidence and timing. Record speaker handoffs, overlapping speech, passersby, occlusion, and replay vs. live decisions before drawing accuracy conclusions.

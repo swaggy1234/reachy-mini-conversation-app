@@ -1,0 +1,2476 @@
+{
+  "snapshot_until": 1796765395.373438,
+  "feature_version": 2,
+  "features": [
+    "n_visible",
+    "n_fresh",
+    "n_known",
+    "big_area",
+    "big_cx",
+    "big_cy",
+    "spread_cx",
+    "centre_offset",
+    "speech_now",
+    "speech_rel_head",
+    "speech_to_nearest_face",
+    "responding",
+    "head_yaw",
+    "body_yaw",
+    "neck_yaw",
+    "group_enabled",
+    "mode_off",
+    "mode_face",
+    "mode_voice",
+    "mode_social",
+    "mode_shadow",
+    "evidence_none",
+    "evidence_vad_direction",
+    "evidence_firmware_direction",
+    "mem_people",
+    "mem_extent",
+    "mem_people_in_view",
+    "speech_run_s",
+    "since_speech_s",
+    "speech_frac_3s",
+    "speech_frac_10s",
+    "speech_bearing_std_3s",
+    "speech_to_mem_person",
+    "reply_run_s",
+    "since_reply_s",
+    "reply_frac_10s",
+    "faces_max_5s",
+    "faces_mean_5s",
+    "since_face_s",
+    "since_new_face_s",
+    "head_vel",
+    "head_range_5s",
+    "body_vel"
+  ],
+  "n_features": 43,
+  "excluded_teacher_fields": [
+    "interaction_state",
+    "primary_track",
+    "speaker_track",
+    "survey",
+    "acquiring_face",
+    "offscreen",
+    "n_remembered"
+  ],
+  "split": {
+    "block_s": 60.0,
+    "folds": 5,
+    "purge_s": 10.0,
+    "seq_len": 24
+  },
+  "sessions": {
+    "policy-20261207-144204": {
+      "frames": 4441,
+      "labels": {
+        "Waiting / listening": 465,
+        "One person": 2929,
+        "Holding on a talker": 284,
+        "Co-host: audience": 330,
+        "Group turn-taking": 433
+      },
+      "bad_gaze": 0,
+      "role": "pool"
+    },
+    "policy-20261207-144925": {
+      "frames": 13064,
+      "labels": {
+        "Waiting / listening": 5897,
+        "One person": 5435,
+        "Holding on a talker": 32,
+        "Co-host: audience": 192,
+        "Group turn-taking": 1146,
+        "Crowd pan": 362
+      },
+      "bad_gaze": 0,
+      "role": "pool"
+    },
+    "policy-20261207-150654": {
+      "frames": 56643,
+      "labels": {
+        "Waiting / listening": 10197,
+        "One person": 43804,
+        "Co-host: audience": 30,
+        "Group turn-taking": 2411,
+        "Crowd pan": 111,
+        "Holding on a talker": 90
+      },
+      "bad_gaze": 1,
+      "role": "pool"
+    },
+    "policy-20261207-163956": {
+      "frames": 1069,
+      "labels": {
+        "Waiting / listening": 1069
+      },
+      "bad_gaze": 0,
+      "role": "pool"
+    },
+    "policy-20261208-151156": {
+      "frames": 2323,
+      "labels": {
+        "Waiting / listening": 2323
+      },
+      "bad_gaze": 0,
+      "role": "pool"
+    },
+    "policy-20261208-153408": {
+      "frames": 28317,
+      "labels": {
+        "Waiting / listening": 15375,
+        "One person": 9327,
+        "Group turn-taking": 1204,
+        "Holding on a talker": 259,
+        "Crowd pan": 1914,
+        "Co-host: audience": 238
+      },
+      "bad_gaze": 6,
+      "role": "holdout"
+    },
+    "policy-20261208-162416": {
+      "frames": 2620,
+      "labels": {
+        "Waiting / listening": 150,
+        "One person": 2470
+      },
+      "bad_gaze": 0,
+      "role": "holdout"
+    }
+  },
+  "folds": [
+    {
+      "test": {
+        "Group turn-taking": 865,
+        "Co-host: audience": 161,
+        "One person": 10274,
+        "Waiting / listening": 3921
+      },
+      "train_frames": 43274,
+      "val_frames": 12695,
+      "purged_frames": 6350
+    },
+    {
+      "test": {
+        "One person": 10707,
+        "Waiting / listening": 3891,
+        "Group turn-taking": 649,
+        "Co-host: audience": 131,
+        "Holding on a talker": 90
+      },
+      "train_frames": 44341,
+      "val_frames": 12393,
+      "purged_frames": 5338
+    },
+    {
+      "test": {
+        "One person": 10292,
+        "Waiting / listening": 4143,
+        "Holding on a talker": 32,
+        "Co-host: audience": 61,
+        "Group turn-taking": 817,
+        "Crowd pan": 343
+      },
+      "train_frames": 44251,
+      "val_frames": 12032,
+      "purged_frames": 5569
+    },
+    {
+      "test": {
+        "One person": 10551,
+        "Holding on a talker": 255,
+        "Group turn-taking": 792,
+        "Co-host: audience": 164,
+        "Crowd pan": 19,
+        "Waiting / listening": 4015
+      },
+      "train_frames": 44533,
+      "val_frames": 11971,
+      "purged_frames": 5240
+    },
+    {
+      "test": {
+        "Waiting / listening": 3981,
+        "One person": 10344,
+        "Holding on a talker": 29,
+        "Co-host: audience": 35,
+        "Group turn-taking": 867,
+        "Crowd pan": 111
+      },
+      "train_frames": 44738,
+      "val_frames": 12141,
+      "purged_frames": 5294
+    }
+  ],
+  "training": {
+    "folds": [
+      {
+        "mlp_best_epoch": 39,
+        "gru_best_epoch": 12,
+        "gru_history": [
+          {
+            "epoch": 1,
+            "train_loss": 0.775427524505043,
+            "val_macro_f1": 0.5035977274474791
+          },
+          {
+            "epoch": 2,
+            "train_loss": 0.23432156462087184,
+            "val_macro_f1": 0.4999722072923702
+          },
+          {
+            "epoch": 3,
+            "train_loss": 0.15074080182594518,
+            "val_macro_f1": 0.5118211662781246
+          },
+          {
+            "epoch": 4,
+            "train_loss": 0.11950101882774398,
+            "val_macro_f1": 0.49242883636037343
+          },
+          {
+            "epoch": 5,
+            "train_loss": 0.10070803562905258,
+            "val_macro_f1": 0.5200121862461545
+          },
+          {
+            "epoch": 6,
+            "train_loss": 0.08838084458481138,
+            "val_macro_f1": 0.5264253200562085
+          },
+          {
+            "epoch": 7,
+            "train_loss": 0.08439307237534581,
+            "val_macro_f1": 0.5030110539301186
+          },
+          {
+            "epoch": 8,
+            "train_loss": 0.08240099176564769,
+            "val_macro_f1": 0.5175741201903723
+          },
+          {
+            "epoch": 9,
+            "train_loss": 0.0686141197693331,
+            "val_macro_f1": 0.5293828464172875
+          },
+          {
+            "epoch": 10,
+            "train_loss": 0.0622748209127993,
+            "val_macro_f1": 0.5218531348854699
+          },
+          {
+            "epoch": 11,
+            "train_loss": 0.060818553547297295,
+            "val_macro_f1": 0.5074511888174384
+          },
+          {
+            "epoch": 12,
+            "train_loss": 0.0756413095069467,
+            "val_macro_f1": 0.5330279485398846
+          },
+          {
+            "epoch": 13,
+            "train_loss": 0.053069554017705634,
+            "val_macro_f1": 0.5242145720030037
+          },
+          {
+            "epoch": 14,
+            "train_loss": 0.04956646578054736,
+            "val_macro_f1": 0.5201759560574637
+          },
+          {
+            "epoch": 15,
+            "train_loss": 0.06624384351150796,
+            "val_macro_f1": 0.50015754780556
+          },
+          {
+            "epoch": 16,
+            "train_loss": 0.056695348533102756,
+            "val_macro_f1": 0.5174663098764042
+          },
+          {
+            "epoch": 17,
+            "train_loss": 0.04778843728570033,
+            "val_macro_f1": 0.517369814900132
+          },
+          {
+            "epoch": 18,
+            "train_loss": 0.04568470092138654,
+            "val_macro_f1": 0.5135637459383735
+          },
+          {
+            "epoch": 19,
+            "train_loss": 0.041745464460274405,
+            "val_macro_f1": 0.5155001852544515
+          },
+          {
+            "epoch": 20,
+            "train_loss": 0.03576042011806795,
+            "val_macro_f1": 0.5212991591126501
+          }
+        ]
+      },
+      {
+        "mlp_best_epoch": 9,
+        "gru_best_epoch": 15,
+        "gru_history": [
+          {
+            "epoch": 1,
+            "train_loss": 0.7879473668512021,
+            "val_macro_f1": 0.6701610073274118
+          },
+          {
+            "epoch": 2,
+            "train_loss": 0.2431570470204725,
+            "val_macro_f1": 0.7301640204467634
+          },
+          {
+            "epoch": 3,
+            "train_loss": 0.1521760389469743,
+            "val_macro_f1": 0.7295598821015924
+          },
+          {
+            "epoch": 4,
+            "train_loss": 0.11901005983719133,
+            "val_macro_f1": 0.739700004620244
+          },
+          {
+            "epoch": 5,
+            "train_loss": 0.10677142147599787,
+            "val_macro_f1": 0.7406963002653952
+          },
+          {
+            "epoch": 6,
+            "train_loss": 0.09200055871951685,
+            "val_macro_f1": 0.7495528346430254
+          },
+          {
+            "epoch": 7,
+            "train_loss": 0.09305243805494111,
+            "val_macro_f1": 0.7354103815897215
+          },
+          {
+            "epoch": 8,
+            "train_loss": 0.06986917818066765,
+            "val_macro_f1": 0.74778994188328
+          },
+          {
+            "epoch": 9,
+            "train_loss": 0.05888418150143941,
+            "val_macro_f1": 0.7300793300262335
+          },
+          {
+            "epoch": 10,
+            "train_loss": 0.06719134661938497,
+            "val_macro_f1": 0.7482310313482834
+          },
+          {
+            "epoch": 11,
+            "train_loss": 0.05474848833593517,
+            "val_macro_f1": 0.7402240417211268
+          },
+          {
+            "epoch": 12,
+            "train_loss": 0.06274380689558147,
+            "val_macro_f1": 0.7509707342498531
+          },
+          {
+            "epoch": 13,
+            "train_loss": 0.0499388060017774,
+            "val_macro_f1": 0.7504168493497482
+          },
+          {
+            "epoch": 14,
+            "train_loss": 0.05330666068512292,
+            "val_macro_f1": 0.7469308219255074
+          },
+          {
+            "epoch": 15,
+            "train_loss": 0.06032331790129409,
+            "val_macro_f1": 0.7633518436250724
+          },
+          {
+            "epoch": 16,
+            "train_loss": 0.043114264676533176,
+            "val_macro_f1": 0.750725278618001
+          },
+          {
+            "epoch": 17,
+            "train_loss": 0.03756517896649285,
+            "val_macro_f1": 0.7535814048876144
+          },
+          {
+            "epoch": 18,
+            "train_loss": 0.04365480695496081,
+            "val_macro_f1": 0.7571796038660322
+          },
+          {
+            "epoch": 19,
+            "train_loss": 0.03787814435564917,
+            "val_macro_f1": 0.7570266679234744
+          },
+          {
+            "epoch": 20,
+            "train_loss": 0.0365746000837567,
+            "val_macro_f1": 0.7525380162355011
+          },
+          {
+            "epoch": 21,
+            "train_loss": 0.0396073961961103,
+            "val_macro_f1": 0.7533497293117637
+          },
+          {
+            "epoch": 22,
+            "train_loss": 0.08609575288054483,
+            "val_macro_f1": 0.754443791021931
+          },
+          {
+            "epoch": 23,
+            "train_loss": 0.0615927873150426,
+            "val_macro_f1": 0.7542846307857896
+          }
+        ]
+      },
+      {
+        "mlp_best_epoch": 6,
+        "gru_best_epoch": 13,
+        "gru_history": [
+          {
+            "epoch": 1,
+            "train_loss": 0.7626270146502584,
+            "val_macro_f1": 0.7040900256473671
+          },
+          {
+            "epoch": 2,
+            "train_loss": 0.2351737762251934,
+            "val_macro_f1": 0.7117483231662668
+          },
+          {
+            "epoch": 3,
+            "train_loss": 0.15773119044606693,
+            "val_macro_f1": 0.6594670744771929
+          },
+          {
+            "epoch": 4,
+            "train_loss": 0.12695776132165434,
+            "val_macro_f1": 0.7250032435049172
+          },
+          {
+            "epoch": 5,
+            "train_loss": 0.10014774929982535,
+            "val_macro_f1": 0.7273464180989644
+          },
+          {
+            "epoch": 6,
+            "train_loss": 0.09084053640809991,
+            "val_macro_f1": 0.7251009946340563
+          },
+          {
+            "epoch": 7,
+            "train_loss": 0.08746656900069012,
+            "val_macro_f1": 0.7344078704832002
+          },
+          {
+            "epoch": 8,
+            "train_loss": 0.07360433830100976,
+            "val_macro_f1": 0.7362380771214604
+          },
+          {
+            "epoch": 9,
+            "train_loss": 0.06169201912337062,
+            "val_macro_f1": 0.7424374519452804
+          },
+          {
+            "epoch": 10,
+            "train_loss": 0.05772101359089518,
+            "val_macro_f1": 0.742400951304097
+          },
+          {
+            "epoch": 11,
+            "train_loss": 0.05043110867133814,
+            "val_macro_f1": 0.7487334553268068
+          },
+          {
+            "epoch": 12,
+            "train_loss": 0.04909686562734532,
+            "val_macro_f1": 0.7516491807995562
+          },
+          {
+            "epoch": 13,
+            "train_loss": 0.051570962566621144,
+            "val_macro_f1": 0.7596422145446129
+          },
+          {
+            "epoch": 14,
+            "train_loss": 0.06280561209490053,
+            "val_macro_f1": 0.736402734733908
+          },
+          {
+            "epoch": 15,
+            "train_loss": 0.06348284424308981,
+            "val_macro_f1": 0.7365582878415284
+          },
+          {
+            "epoch": 16,
+            "train_loss": 0.04383383303569542,
+            "val_macro_f1": 0.7323916865186255
+          },
+          {
+            "epoch": 17,
+            "train_loss": 0.043945023470265535,
+            "val_macro_f1": 0.746917772408555
+          },
+          {
+            "epoch": 18,
+            "train_loss": 0.039774986466560865,
+            "val_macro_f1": 0.748324097993324
+          },
+          {
+            "epoch": 19,
+            "train_loss": 0.05249959970947647,
+            "val_macro_f1": 0.7369308940816803
+          },
+          {
+            "epoch": 20,
+            "train_loss": 0.03960175915287405,
+            "val_macro_f1": 0.7463682324407521
+          },
+          {
+            "epoch": 21,
+            "train_loss": 0.03843538381792549,
+            "val_macro_f1": 0.7530865314093336
+          }
+        ]
+      },
+      {
+        "mlp_best_epoch": 1,
+        "gru_best_epoch": 19,
+        "gru_history": [
+          {
+            "epoch": 1,
+            "train_loss": 0.7711673717726394,
+            "val_macro_f1": 0.8672739150446157
+          },
+          {
+            "epoch": 2,
+            "train_loss": 0.24202423204866103,
+            "val_macro_f1": 0.841757738989313
+          },
+          {
+            "epoch": 3,
+            "train_loss": 0.15669660550416006,
+            "val_macro_f1": 0.8571162425248163
+          },
+          {
+            "epoch": 4,
+            "train_loss": 0.1276964005471411,
+            "val_macro_f1": 0.8715760961351648
+          },
+          {
+            "epoch": 5,
+            "train_loss": 0.10492754629084627,
+            "val_macro_f1": 0.8791550683319568
+          },
+          {
+            "epoch": 6,
+            "train_loss": 0.09016327227245824,
+            "val_macro_f1": 0.8673695374484964
+          },
+          {
+            "epoch": 7,
+            "train_loss": 0.0700536411109792,
+            "val_macro_f1": 0.8938883205225604
+          },
+          {
+            "epoch": 8,
+            "train_loss": 0.06328793974364534,
+            "val_macro_f1": 0.8871298018221765
+          },
+          {
+            "epoch": 9,
+            "train_loss": 0.09834307577713049,
+            "val_macro_f1": 0.8746827468778964
+          },
+          {
+            "epoch": 10,
+            "train_loss": 0.0783908875628617,
+            "val_macro_f1": 0.8912196993951218
+          },
+          {
+            "epoch": 11,
+            "train_loss": 0.0635710108450632,
+            "val_macro_f1": 0.8836406235865577
+          },
+          {
+            "epoch": 12,
+            "train_loss": 0.05557639781090618,
+            "val_macro_f1": 0.8765576489598749
+          },
+          {
+            "epoch": 13,
+            "train_loss": 0.05509359871013024,
+            "val_macro_f1": 0.881237385959805
+          },
+          {
+            "epoch": 14,
+            "train_loss": 0.047470799907702324,
+            "val_macro_f1": 0.8996640454743865
+          },
+          {
+            "epoch": 15,
+            "train_loss": 0.04844371719851377,
+            "val_macro_f1": 0.9013685466336399
+          },
+          {
+            "epoch": 16,
+            "train_loss": 0.045184333568365986,
+            "val_macro_f1": 0.9043856660132029
+          },
+          {
+            "epoch": 17,
+            "train_loss": 0.03994965613605404,
+            "val_macro_f1": 0.9048763904779165
+          },
+          {
+            "epoch": 18,
+            "train_loss": 0.043481008812983904,
+            "val_macro_f1": 0.9040669429257552
+          },
+          {
+            "epoch": 19,
+            "train_loss": 0.03888983904575578,
+            "val_macro_f1": 0.907948987674679
+          },
+          {
+            "epoch": 20,
+            "train_loss": 0.03870446656189644,
+            "val_macro_f1": 0.9020505411828776
+          },
+          {
+            "epoch": 21,
+            "train_loss": 0.03701621877279282,
+            "val_macro_f1": 0.904552283716186
+          },
+          {
+            "epoch": 22,
+            "train_loss": 0.039937563292559874,
+            "val_macro_f1": 0.9064507927444353
+          },
+          {
+            "epoch": 23,
+            "train_loss": 0.039241806546038885,
+            "val_macro_f1": 0.899869024104596
+          },
+          {
+            "epoch": 24,
+            "train_loss": 0.03568901407707416,
+            "val_macro_f1": 0.8942806359180304
+          },
+          {
+            "epoch": 25,
+            "train_loss": 0.032022713948242555,
+            "val_macro_f1": 0.8992789440540605
+          },
+          {
+            "epoch": 26,
+            "train_loss": 0.030186891792605947,
+            "val_macro_f1": 0.8988137430575632
+          },
+          {
+            "epoch": 27,
+            "train_loss": 0.03352497712813638,
+            "val_macro_f1": 0.8998587546652055
+          }
+        ]
+      },
+      {
+        "mlp_best_epoch": 1,
+        "gru_best_epoch": 5,
+        "gru_history": [
+          {
+            "epoch": 1,
+            "train_loss": 0.772793553203692,
+            "val_macro_f1": 0.6527763658109793
+          },
+          {
+            "epoch": 2,
+            "train_loss": 0.27062646841015897,
+            "val_macro_f1": 0.6300386329255033
+          },
+          {
+            "epoch": 3,
+            "train_loss": 0.19721039738563534,
+            "val_macro_f1": 0.5833238580828931
+          },
+          {
+            "epoch": 4,
+            "train_loss": 0.16162803067453396,
+            "val_macro_f1": 0.6609823012260743
+          },
+          {
+            "epoch": 5,
+            "train_loss": 0.12948844975738288,
+            "val_macro_f1": 0.6872912754987391
+          },
+          {
+            "epoch": 6,
+            "train_loss": 0.12899903390976084,
+            "val_macro_f1": 0.6346660439394003
+          },
+          {
+            "epoch": 7,
+            "train_loss": 0.09941811100826899,
+            "val_macro_f1": 0.64860932611531
+          },
+          {
+            "epoch": 8,
+            "train_loss": 0.0909128783467981,
+            "val_macro_f1": 0.6422473547375002
+          },
+          {
+            "epoch": 9,
+            "train_loss": 0.08647536519794792,
+            "val_macro_f1": 0.6384949977434511
+          },
+          {
+            "epoch": 10,
+            "train_loss": 0.07820853772991392,
+            "val_macro_f1": 0.6350122075673363
+          },
+          {
+            "epoch": 11,
+            "train_loss": 0.06836758593884305,
+            "val_macro_f1": 0.6404677770555621
+          },
+          {
+            "epoch": 12,
+            "train_loss": 0.07334880500790729,
+            "val_macro_f1": 0.6573512133333466
+          },
+          {
+            "epoch": 13,
+            "train_loss": 0.07776873474358191,
+            "val_macro_f1": 0.64980808208392
+          }
+        ]
+      }
+    ],
+    "final": {
+      "mlp_best_epoch": 1,
+      "gru_best_epoch": 3,
+      "gru_history": [
+        {
+          "epoch": 1,
+          "train_loss": 0.6444043979373526,
+          "val_macro_f1": 0.5151761482909512
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.18513593034085907,
+          "val_macro_f1": 0.4908604523343933
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.1406561865998859,
+          "val_macro_f1": 0.5733495018206781
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.1152819620723836,
+          "val_macro_f1": 0.5028682316140769
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.0972096749930155,
+          "val_macro_f1": 0.5068212326882378
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.0841136858292024,
+          "val_macro_f1": 0.5232988801113303
+        },
+        {
+          "epoch": 7,
+          "train_loss": 0.0767366441092982,
+          "val_macro_f1": 0.5067469692030799
+        },
+        {
+          "epoch": 8,
+          "train_loss": 0.07635171934217151,
+          "val_macro_f1": 0.5181372732455983
+        },
+        {
+          "epoch": 9,
+          "train_loss": 0.07966613699222326,
+          "val_macro_f1": 0.5139814353906658
+        },
+        {
+          "epoch": 10,
+          "train_loss": 0.06647263877436102,
+          "val_macro_f1": 0.5145258854634412
+        },
+        {
+          "epoch": 11,
+          "train_loss": 0.05341686871489003,
+          "val_macro_f1": 0.5326557742962715
+        }
+      ],
+      "mlp_history": [
+        {
+          "epoch": 1,
+          "train_loss": 0.6042154066518629,
+          "val_macro_f1": 0.5367576560423253
+        },
+        {
+          "epoch": 2,
+          "train_loss": 0.16468421371095626,
+          "val_macro_f1": 0.507030031177208
+        },
+        {
+          "epoch": 3,
+          "train_loss": 0.11514437447883073,
+          "val_macro_f1": 0.49820022511417134
+        },
+        {
+          "epoch": 4,
+          "train_loss": 0.09814331084955354,
+          "val_macro_f1": 0.498378385271678
+        },
+        {
+          "epoch": 5,
+          "train_loss": 0.08544810969685543,
+          "val_macro_f1": 0.5136480449814107
+        },
+        {
+          "epoch": 6,
+          "train_loss": 0.07712857303646031,
+          "val_macro_f1": 0.5007197963658994
+        },
+        {
+          "epoch": 7,
+          "train_loss": 0.07094316952150613,
+          "val_macro_f1": 0.4980580786300749
+        },
+        {
+          "epoch": 8,
+          "train_loss": 0.0655379898018084,
+          "val_macro_f1": 0.5000093484624845
+        },
+        {
+          "epoch": 9,
+          "train_loss": 0.06138183547121983,
+          "val_macro_f1": 0.501447362880468
+        },
+        {
+          "epoch": 10,
+          "train_loss": 0.05769537131136745,
+          "val_macro_f1": 0.4962547208083675
+        },
+        {
+          "epoch": 11,
+          "train_loss": 0.053734915812075915,
+          "val_macro_f1": 0.5014050828332122
+        },
+        {
+          "epoch": 12,
+          "train_loss": 0.054081801250314164,
+          "val_macro_f1": 0.49757912253343867
+        },
+        {
+          "epoch": 13,
+          "train_loss": 0.04813670626976554,
+          "val_macro_f1": 0.5006056220204034
+        },
+        {
+          "epoch": 14,
+          "train_loss": 0.048211337265675856,
+          "val_macro_f1": 0.5230159349648459
+        },
+        {
+          "epoch": 15,
+          "train_loss": 0.04465204158837127,
+          "val_macro_f1": 0.4992598312460837
+        },
+        {
+          "epoch": 16,
+          "train_loss": 0.043898808352850774,
+          "val_macro_f1": 0.5150951335997096
+        }
+      ]
+    }
+  },
+  "results": {
+    "pool_cv": {
+      "Random forest (teacher's 31)": {
+        "frames": 77540,
+        "accuracy": 0.9881480526180036,
+        "balanced_accuracy": 0.8292897286375047,
+        "macro_f1": 0.836364625536049,
+        "per_class": {
+          "One person": {
+            "precision": 0.9922861955439859,
+            "recall": 0.9937317896028216,
+            "support": 52168,
+            "predicted": 52244
+          },
+          "Waiting / listening": {
+            "precision": 0.9998494807084441,
+            "recall": 0.9988471755801714,
+            "support": 19951,
+            "predicted": 19931
+          },
+          "Group turn-taking": {
+            "precision": 0.9704127299850821,
+            "recall": 0.9781954887218045,
+            "support": 3990,
+            "predicted": 4022
+          },
+          "Co-host: audience": {
+            "precision": 0.7674418604651163,
+            "recall": 0.4782608695652174,
+            "support": 552,
+            "predicted": 344
+          },
+          "Crowd pan": {
+            "precision": 1.0,
+            "recall": 0.9725158562367865,
+            "support": 473,
+            "predicted": 460
+          },
+          "Holding on a talker": {
+            "precision": 0.4174397031539889,
+            "recall": 0.5541871921182266,
+            "support": 406,
+            "predicted": 539
+          }
+        },
+        "false_alarms": {},
+        "confusion": {
+          "labels": [
+            "One person",
+            "Waiting / listening",
+            "Group turn-taking",
+            "Co-host: audience",
+            "Crowd pan",
+            "Holding on a talker"
+          ],
+          "matrix": [
+            [
+              51841,
+              1,
+              12,
+              0,
+              0,
+              314
+            ],
+            [
+              21,
+              19928,
+              2,
+              0,
+              0,
+              0
+            ],
+            [
+              5,
+              2,
+              3903,
+              80,
+              0,
+              0
+            ],
+            [
+              196,
+              0,
+              92,
+              264,
+              0,
+              0
+            ],
+            [
+              0,
+              0,
+              13,
+              0,
+              460,
+              0
+            ],
+            [
+              181,
+              0,
+              0,
+              0,
+              0,
+              225
+            ]
+          ]
+        },
+        "stability": {
+          "minutes": 121.55334998369212,
+          "model_switches_per_min": 2.1801126833242606,
+          "teacher_switches_per_min": 1.47260441628318,
+          "model_flickers_per_min": 0.9460866361595849
+        }
+      },
+      "Random forest": {
+        "frames": 77540,
+        "accuracy": 0.960704152695383,
+        "balanced_accuracy": 0.6607683276236005,
+        "macro_f1": 0.6699044090027707,
+        "per_class": {
+          "One person": {
+            "precision": 0.9794278735138643,
+            "recall": 0.9838023309308388,
+            "support": 52168,
+            "predicted": 52401
+          },
+          "Waiting / listening": {
+            "precision": 0.9913749874636446,
+            "recall": 0.9909277730439577,
+            "support": 19951,
+            "predicted": 19942
+          },
+          "Group turn-taking": {
+            "precision": 0.7356628434249133,
+            "recall": 0.6912280701754386,
+            "support": 3990,
+            "predicted": 3749
+          },
+          "Co-host: audience": {
+            "precision": 0.8604118993135011,
+            "recall": 0.6811594202898551,
+            "support": 552,
+            "predicted": 437
+          },
+          "Crowd pan": {
+            "precision": 0.2,
+            "recall": 0.22832980972515857,
+            "support": 473,
+            "predicted": 540
+          },
+          "Holding on a talker": {
+            "precision": 0.3354564755838641,
+            "recall": 0.3891625615763547,
+            "support": 406,
+            "predicted": 471
+          }
+        },
+        "false_alarms": {},
+        "confusion": {
+          "labels": [
+            "One person",
+            "Waiting / listening",
+            "Group turn-taking",
+            "Co-host: audience",
+            "Crowd pan",
+            "Holding on a talker"
+          ],
+          "matrix": [
+            [
+              51323,
+              5,
+              527,
+              3,
+              2,
+              308
+            ],
+            [
+              39,
+              19770,
+              142,
+              0,
+              0,
+              0
+            ],
+            [
+              589,
+              156,
+              2758,
+              57,
+              430,
+              0
+            ],
+            [
+              138,
+              0,
+              33,
+              376,
+              0,
+              5
+            ],
+            [
+              65,
+              11,
+              289,
+              0,
+              108,
+              0
+            ],
+            [
+              247,
+              0,
+              0,
+              1,
+              0,
+              158
+            ]
+          ]
+        },
+        "stability": {
+          "minutes": 121.55334998369212,
+          "model_switches_per_min": 2.7559915053344426,
+          "teacher_switches_per_min": 1.47260441628318,
+          "model_flickers_per_min": 1.3080676099945565
+        }
+      },
+      "MLP (64-32)": {
+        "frames": 77540,
+        "accuracy": 0.9415398503997937,
+        "balanced_accuracy": 0.6596415453636612,
+        "macro_f1": 0.594603851339309,
+        "per_class": {
+          "One person": {
+            "precision": 0.9857683513364346,
+            "recall": 0.9586336451464499,
+            "support": 52168,
+            "predicted": 50732
+          },
+          "Waiting / listening": {
+            "precision": 0.9900332225913622,
+            "recall": 0.9858152473560222,
+            "support": 19951,
+            "predicted": 19866
+          },
+          "Group turn-taking": {
+            "precision": 0.5993740219092332,
+            "recall": 0.6719298245614035,
+            "support": 3990,
+            "predicted": 4473
+          },
+          "Co-host: audience": {
+            "precision": 0.3167006109979633,
+            "recall": 0.5634057971014492,
+            "support": 552,
+            "predicted": 982
+          },
+          "Crowd pan": {
+            "precision": 0.21720116618075802,
+            "recall": 0.3150105708245243,
+            "support": 473,
+            "predicted": 686
+          },
+          "Holding on a talker": {
+            "precision": 0.23470661672908863,
+            "recall": 0.4630541871921182,
+            "support": 406,
+            "predicted": 801
+          }
+        },
+        "false_alarms": {},
+        "confusion": {
+          "labels": [
+            "One person",
+            "Waiting / listening",
+            "Group turn-taking",
+            "Co-host: audience",
+            "Crowd pan",
+            "Holding on a talker"
+          ],
+          "matrix": [
+            [
+              50010,
+              20,
+              1338,
+              304,
+              43,
+              453
+            ],
+            [
+              67,
+              19668,
+              142,
+              70,
+              2,
+              2
+            ],
+            [
+              585,
+              138,
+              2681,
+              82,
+              492,
+              12
+            ],
+            [
+              69,
+              9,
+              17,
+              311,
+              0,
+              146
+            ],
+            [
+              0,
+              29,
+              295,
+              0,
+              149,
+              0
+            ],
+            [
+              1,
+              2,
+              0,
+              215,
+              0,
+              188
+            ]
+          ]
+        },
+        "stability": {
+          "minutes": 121.55334998369212,
+          "model_switches_per_min": 3.3647776886023495,
+          "teacher_switches_per_min": 1.47260441628318,
+          "model_flickers_per_min": 1.2175723665358136
+        }
+      },
+      "GRU (32)": {
+        "frames": 77540,
+        "accuracy": 0.9254707247872066,
+        "balanced_accuracy": 0.7103478017786826,
+        "macro_f1": 0.620366747716884,
+        "per_class": {
+          "One person": {
+            "precision": 0.9861263680377558,
+            "recall": 0.9292286459132035,
+            "support": 52168,
+            "predicted": 49158
+          },
+          "Waiting / listening": {
+            "precision": 0.9943711967545639,
+            "recall": 0.9828580021051576,
+            "support": 19951,
+            "predicted": 19720
+          },
+          "Group turn-taking": {
+            "precision": 0.4609872611464968,
+            "recall": 0.7255639097744361,
+            "support": 3990,
+            "predicted": 6280
+          },
+          "Co-host: audience": {
+            "precision": 0.41415313225058004,
+            "recall": 0.6467391304347826,
+            "support": 552,
+            "predicted": 862
+          },
+          "Crowd pan": {
+            "precision": 0.2570659488559892,
+            "recall": 0.40380549682875266,
+            "support": 473,
+            "predicted": 743
+          },
+          "Holding on a talker": {
+            "precision": 0.29987129987129985,
+            "recall": 0.5738916256157636,
+            "support": 406,
+            "predicted": 777
+          }
+        },
+        "false_alarms": {},
+        "confusion": {
+          "labels": [
+            "One person",
+            "Waiting / listening",
+            "Group turn-taking",
+            "Co-host: audience",
+            "Crowd pan",
+            "Holding on a talker"
+          ],
+          "matrix": [
+            [
+              48476,
+              21,
+              2813,
+              367,
+              44,
+              447
+            ],
+            [
+              135,
+              19609,
+              169,
+              16,
+              22,
+              0
+            ],
+            [
+              487,
+              90,
+              2895,
+              32,
+              486,
+              0
+            ],
+            [
+              23,
+              0,
+              75,
+              357,
+              0,
+              97
+            ],
+            [
+              0,
+              0,
+              282,
+              0,
+              191,
+              0
+            ],
+            [
+              37,
+              0,
+              46,
+              90,
+              0,
+              233
+            ]
+          ]
+        },
+        "stability": {
+          "minutes": 121.55334998369212,
+          "model_switches_per_min": 1.711182785401684,
+          "teacher_switches_per_min": 1.47260441628318,
+          "model_flickers_per_min": 0.24680520943293519
+        }
+      },
+      "Random forest, no robot-motion features": {
+        "frames": 77540,
+        "accuracy": 0.9579184936806809,
+        "balanced_accuracy": 0.6613783426305259,
+        "macro_f1": 0.6624775571305732,
+        "per_class": {
+          "One person": {
+            "precision": 0.9814355722110119,
+            "recall": 0.9789334457905229,
+            "support": 52168,
+            "predicted": 52035
+          },
+          "Waiting / listening": {
+            "precision": 0.9923511473279009,
+            "recall": 0.9949375971129266,
+            "support": 19951,
+            "predicted": 20003
+          },
+          "Group turn-taking": {
+            "precision": 0.6840909090909091,
+            "recall": 0.6789473684210526,
+            "support": 3990,
+            "predicted": 3960
+          },
+          "Co-host: audience": {
+            "precision": 0.7405940594059406,
+            "recall": 0.677536231884058,
+            "support": 552,
+            "predicted": 505
+          },
+          "Crowd pan": {
+            "precision": 0.1722560975609756,
+            "recall": 0.23890063424947147,
+            "support": 473,
+            "predicted": 656
+          },
+          "Holding on a talker": {
+            "precision": 0.4251968503937008,
+            "recall": 0.39901477832512317,
+            "support": 406,
+            "predicted": 381
+          }
+        },
+        "false_alarms": {},
+        "confusion": {
+          "labels": [
+            "One person",
+            "Waiting / listening",
+            "Group turn-taking",
+            "Co-host: audience",
+            "Crowd pan",
+            "Holding on a talker"
+          ],
+          "matrix": [
+            [
+              51069,
+              15,
+              835,
+              37,
+              3,
+              209
+            ],
+            [
+              0,
+              19850,
+              101,
+              0,
+              0,
+              0
+            ],
+            [
+              561,
+              124,
+              2709,
+              56,
+              540,
+              0
+            ],
+            [
+              136,
+              5,
+              27,
+              374,
+              0,
+              10
+            ],
+            [
+              63,
+              9,
+              288,
+              0,
+              113,
+              0
+            ],
+            [
+              206,
+              0,
+              0,
+              38,
+              0,
+              162
+            ]
+          ]
+        },
+        "stability": {
+          "minutes": 121.55334998369212,
+          "model_switches_per_min": 2.8464867487931858,
+          "teacher_switches_per_min": 1.47260441628318,
+          "model_flickers_per_min": 1.19289184559252
+        }
+      }
+    },
+    "holdout": {
+      "policy-20261208-153408": {
+        "Random forest (teacher's 31)": {
+          "frames": 28317,
+          "accuracy": 0.9763393014796765,
+          "balanced_accuracy": 0.6786328792035506,
+          "macro_f1": 0.6753887696844552,
+          "per_class": {
+            "One person": {
+              "precision": 0.995938001068947,
+              "recall": 0.998927843894071,
+              "support": 9327,
+              "predicted": 9355
+            },
+            "Waiting / listening": {
+              "precision": 0.9998687319506432,
+              "recall": 0.9908292682926829,
+              "support": 15375,
+              "predicted": 15236
+            },
+            "Group turn-taking": {
+              "precision": 0.9845890410958904,
+              "recall": 0.9551495016611296,
+              "support": 1204,
+              "predicted": 1168
+            },
+            "Co-host: audience": {
+              "precision": 0.0,
+              "recall": 0.0,
+              "support": 238,
+              "predicted": 19
+            },
+            "Crowd pan": {
+              "precision": 0.7642828605673192,
+              "recall": 0.9994775339602926,
+              "support": 1914,
+              "predicted": 2503
+            },
+            "Holding on a talker": {
+              "precision": 0.9166666666666666,
+              "recall": 0.1274131274131274,
+              "support": 259,
+              "predicted": 36
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                9317,
+                1,
+                3,
+                3,
+                0,
+                3
+              ],
+              [
+                2,
+                15234,
+                14,
+                0,
+                125,
+                0
+              ],
+              [
+                4,
+                1,
+                1150,
+                16,
+                33,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                238,
+                0
+              ],
+              [
+                0,
+                0,
+                1,
+                0,
+                1913,
+                0
+              ],
+              [
+                32,
+                0,
+                0,
+                0,
+                194,
+                33
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 49.4611233552297,
+            "model_switches_per_min": 1.7791751183648652,
+            "teacher_switches_per_min": 1.556778228569257,
+            "model_flickers_per_min": 0.5863190730975124
+          }
+        },
+        "Random forest": {
+          "frames": 28317,
+          "accuracy": 0.877953173005615,
+          "balanced_accuracy": 0.6302233701190462,
+          "macro_f1": 0.5954201696040871,
+          "per_class": {
+            "One person": {
+              "precision": 0.936648129974921,
+              "recall": 0.920982094993031,
+              "support": 9327,
+              "predicted": 9171
+            },
+            "Waiting / listening": {
+              "precision": 0.9834206512368194,
+              "recall": 0.9644878048780487,
+              "support": 15375,
+              "predicted": 15079
+            },
+            "Group turn-taking": {
+              "precision": 0.2633088938476251,
+              "recall": 0.686046511627907,
+              "support": 1204,
+              "predicted": 3137
+            },
+            "Co-host: audience": {
+              "precision": 0.496,
+              "recall": 0.7815126050420168,
+              "support": 238,
+              "predicted": 375
+            },
+            "Crowd pan": {
+              "precision": 0.754601226993865,
+              "recall": 0.19278996865203762,
+              "support": 1914,
+              "predicted": 489
+            },
+            "Holding on a talker": {
+              "precision": 0.9242424242424242,
+              "recall": 0.23552123552123552,
+              "support": 259,
+              "predicted": 66
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                8590,
+                0,
+                729,
+                3,
+                0,
+                5
+              ],
+              [
+                212,
+                14829,
+                253,
+                41,
+                40,
+                0
+              ],
+              [
+                265,
+                33,
+                826,
+                0,
+                80,
+                0
+              ],
+              [
+                20,
+                23,
+                9,
+                186,
+                0,
+                0
+              ],
+              [
+                0,
+                194,
+                1274,
+                77,
+                369,
+                0
+              ],
+              [
+                84,
+                0,
+                46,
+                68,
+                0,
+                61
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 49.4611233552297,
+            "model_switches_per_min": 8.936311389968981,
+            "teacher_switches_per_min": 1.556778228569257,
+            "model_flickers_per_min": 5.297089556949939
+          }
+        },
+        "MLP (64-32)": {
+          "frames": 28317,
+          "accuracy": 0.8620969735494579,
+          "balanced_accuracy": 0.6996086147056809,
+          "macro_f1": 0.5796064606107345,
+          "per_class": {
+            "One person": {
+              "precision": 0.9642688121154757,
+              "recall": 0.8738072263321539,
+              "support": 9327,
+              "predicted": 8452
+            },
+            "Waiting / listening": {
+              "precision": 0.9794892692203205,
+              "recall": 0.9380162601626016,
+              "support": 15375,
+              "predicted": 14724
+            },
+            "Group turn-taking": {
+              "precision": 0.2821380243572395,
+              "recall": 0.6926910299003323,
+              "support": 1204,
+              "predicted": 2956
+            },
+            "Co-host: audience": {
+              "precision": 0.2839160839160839,
+              "recall": 0.8529411764705882,
+              "support": 238,
+              "predicted": 715
+            },
+            "Crowd pan": {
+              "precision": 0.8030842230130486,
+              "recall": 0.35370950888192265,
+              "support": 1914,
+              "predicted": 843
+            },
+            "Holding on a talker": {
+              "precision": 0.20095693779904306,
+              "recall": 0.4864864864864865,
+              "support": 259,
+              "predicted": 627
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                8150,
+                2,
+                1043,
+                1,
+                1,
+                130
+              ],
+              [
+                39,
+                14422,
+                184,
+                280,
+                90,
+                360
+              ],
+              [
+                252,
+                43,
+                834,
+                0,
+                75,
+                0
+              ],
+              [
+                0,
+                0,
+                28,
+                203,
+                0,
+                7
+              ],
+              [
+                11,
+                257,
+                830,
+                135,
+                677,
+                4
+              ],
+              [
+                0,
+                0,
+                37,
+                96,
+                0,
+                126
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 49.4611233552297,
+            "model_switches_per_min": 6.328202409638668,
+            "teacher_switches_per_min": 1.556778228569257,
+            "model_flickers_per_min": 1.7589572192925371
+          }
+        },
+        "GRU (32)": {
+          "frames": 28317,
+          "accuracy": 0.8256171204576755,
+          "balanced_accuracy": 0.7387560493327402,
+          "macro_f1": 0.5471988563630923,
+          "per_class": {
+            "One person": {
+              "precision": 0.9814353006372957,
+              "recall": 0.7595153854401201,
+              "support": 9327,
+              "predicted": 7218
+            },
+            "Waiting / listening": {
+              "precision": 0.9808095141563619,
+              "recall": 0.9440650406504065,
+              "support": 15375,
+              "predicted": 14799
+            },
+            "Group turn-taking": {
+              "precision": 0.2387914230019493,
+              "recall": 0.813953488372093,
+              "support": 1204,
+              "predicted": 4104
+            },
+            "Co-host: audience": {
+              "precision": 0.2638522427440633,
+              "recall": 0.8403361344537815,
+              "support": 238,
+              "predicted": 758
+            },
+            "Crowd pan": {
+              "precision": 0.7099236641221374,
+              "recall": 0.19435736677115986,
+              "support": 1914,
+              "predicted": 524
+            },
+            "Holding on a talker": {
+              "precision": 0.24945295404814005,
+              "recall": 0.8803088803088803,
+              "support": 259,
+              "predicted": 914
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                7084,
+                3,
+                2045,
+                70,
+                6,
+                119
+              ],
+              [
+                1,
+                14515,
+                147,
+                76,
+                99,
+                537
+              ],
+              [
+                133,
+                34,
+                980,
+                10,
+                47,
+                0
+              ],
+              [
+                0,
+                0,
+                11,
+                200,
+                0,
+                27
+              ],
+              [
+                0,
+                247,
+                909,
+                383,
+                372,
+                3
+              ],
+              [
+                0,
+                0,
+                12,
+                19,
+                0,
+                228
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 49.4611233552297,
+            "model_switches_per_min": 3.5583502367297304,
+            "teacher_switches_per_min": 1.556778228569257,
+            "model_flickers_per_min": 0.3032684860849202
+          }
+        },
+        "Random forest, no robot-motion features": {
+          "frames": 28317,
+          "accuracy": 0.8598721615990395,
+          "balanced_accuracy": 0.5531867364624901,
+          "macro_f1": 0.5249797093409183,
+          "per_class": {
+            "One person": {
+              "precision": 0.9471098926205164,
+              "recall": 0.8889246274257532,
+              "support": 9327,
+              "predicted": 8754
+            },
+            "Waiting / listening": {
+              "precision": 0.9819040649324728,
+              "recall": 0.9599349593495935,
+              "support": 15375,
+              "predicted": 15031
+            },
+            "Group turn-taking": {
+              "precision": 0.24025783767946088,
+              "recall": 0.6810631229235881,
+              "support": 1204,
+              "predicted": 3413
+            },
+            "Co-host: audience": {
+              "precision": 0.36012861736334406,
+              "recall": 0.47058823529411764,
+              "support": 238,
+              "predicted": 311
+            },
+            "Crowd pan": {
+              "precision": 0.42894393741851367,
+              "recall": 0.17189132706374086,
+              "support": 1914,
+              "predicted": 767
+            },
+            "Holding on a talker": {
+              "precision": 0.926829268292683,
+              "recall": 0.14671814671814673,
+              "support": 259,
+              "predicted": 41
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                8291,
+                0,
+                1033,
+                0,
+                0,
+                3
+              ],
+              [
+                27,
+                14759,
+                219,
+                44,
+                326,
+                0
+              ],
+              [
+                276,
+                33,
+                820,
+                0,
+                75,
+                0
+              ],
+              [
+                48,
+                34,
+                7,
+                112,
+                37,
+                0
+              ],
+              [
+                24,
+                205,
+                1277,
+                79,
+                329,
+                0
+              ],
+              [
+                88,
+                0,
+                57,
+                76,
+                0,
+                38
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 49.4611233552297,
+            "model_switches_per_min": 4.811859979214067,
+            "teacher_switches_per_min": 1.556778228569257,
+            "model_flickers_per_min": 1.8196109165095211
+          }
+        }
+      },
+      "policy-20261208-162416": {
+        "Random forest (teacher's 31)": {
+          "frames": 2620,
+          "accuracy": 0.9965648854961832,
+          "balanced_accuracy": 0.97,
+          "macro_f1": 0.9836268078732973,
+          "per_class": {
+            "One person": {
+              "precision": 0.9963695038321904,
+              "recall": 1.0,
+              "support": 2470,
+              "predicted": 2479
+            },
+            "Waiting / listening": {
+              "precision": 1.0,
+              "recall": 0.94,
+              "support": 150,
+              "predicted": 141
+            }
+          },
+          "false_alarms": {},
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                2470,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                9,
+                141,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 5.632630002498627,
+            "model_switches_per_min": 1.5978326280987056,
+            "teacher_switches_per_min": 1.9529065454539736,
+            "model_flickers_per_min": 0.7101478347105359
+          }
+        },
+        "Random forest": {
+          "frames": 2620,
+          "accuracy": 0.9114503816793893,
+          "balanced_accuracy": 0.9123346828609986,
+          "macro_f1": 0.9531498449326372,
+          "per_class": {
+            "One person": {
+              "precision": 0.9955771782397169,
+              "recall": 0.911336032388664,
+              "support": 2470,
+              "predicted": 2261
+            },
+            "Waiting / listening": {
+              "precision": 1.0,
+              "recall": 0.9133333333333333,
+              "support": 150,
+              "predicted": 137
+            }
+          },
+          "false_alarms": {
+            "Group turn-taking": 222
+          },
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                2251,
+                0,
+                219,
+                0,
+                0,
+                0
+              ],
+              [
+                10,
+                137,
+                3,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 5.632630002498627,
+            "model_switches_per_min": 16.68847411569759,
+            "teacher_switches_per_min": 1.9529065454539736,
+            "model_flickers_per_min": 11.539902314046207
+          }
+        },
+        "MLP (64-32)": {
+          "frames": 2620,
+          "accuracy": 0.8259541984732824,
+          "balanced_accuracy": 0.8795141700404858,
+          "macro_f1": 0.9250034284532394,
+          "per_class": {
+            "One person": {
+              "precision": 1.0,
+              "recall": 0.8190283400809717,
+              "support": 2470,
+              "predicted": 2023
+            },
+            "Waiting / listening": {
+              "precision": 0.9591836734693877,
+              "recall": 0.94,
+              "support": 150,
+              "predicted": 147
+            }
+          },
+          "false_alarms": {
+            "Group turn-taking": 450
+          },
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                2023,
+                6,
+                441,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                141,
+                9,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 5.632630002498627,
+            "model_switches_per_min": 7.63408922313826,
+            "teacher_switches_per_min": 1.9529065454539736,
+            "model_flickers_per_min": 1.9529065454539736
+          }
+        },
+        "GRU (32)": {
+          "frames": 2620,
+          "accuracy": 0.5530534351145038,
+          "balanced_accuracy": 0.715991902834008,
+          "macro_f1": 0.7927961400791241,
+          "per_class": {
+            "One person": {
+              "precision": 1.0,
+              "recall": 0.5319838056680162,
+              "support": 2470,
+              "predicted": 1314
+            },
+            "Waiting / listening": {
+              "precision": 0.8823529411764706,
+              "recall": 0.9,
+              "support": 150,
+              "predicted": 153
+            }
+          },
+          "false_alarms": {
+            "Group turn-taking": 733,
+            "Co-host: audience": 7,
+            "Crowd pan": 413
+          },
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                1314,
+                18,
+                722,
+                7,
+                409,
+                0
+              ],
+              [
+                0,
+                135,
+                11,
+                0,
+                4,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 5.632630002498627,
+            "model_switches_per_min": 9.231921851236965,
+            "teacher_switches_per_min": 1.9529065454539736,
+            "model_flickers_per_min": 1.0652217520658038
+          }
+        },
+        "Random forest, no robot-motion features": {
+          "frames": 2620,
+          "accuracy": 0.7812977099236641,
+          "balanced_accuracy": 0.8433063427800269,
+          "macro_f1": 0.9134249757370372,
+          "per_class": {
+            "One person": {
+              "precision": 1.0,
+              "recall": 0.7732793522267206,
+              "support": 2470,
+              "predicted": 1910
+            },
+            "Waiting / listening": {
+              "precision": 1.0,
+              "recall": 0.9133333333333333,
+              "support": 150,
+              "predicted": 137
+            }
+          },
+          "false_alarms": {
+            "Group turn-taking": 573
+          },
+          "confusion": {
+            "labels": [
+              "One person",
+              "Waiting / listening",
+              "Group turn-taking",
+              "Co-host: audience",
+              "Crowd pan",
+              "Holding on a talker"
+            ],
+            "matrix": [
+              [
+                1910,
+                0,
+                560,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                137,
+                13,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ],
+              [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+              ]
+            ]
+          },
+          "stability": {
+            "minutes": 5.632630002498627,
+            "model_switches_per_min": 19.884139371895003,
+            "teacher_switches_per_min": 1.9529065454539736,
+            "model_flickers_per_min": 11.007291438013306
+          }
+        }
+      }
+    }
+  },
+  "latency_ms": {
+    "feature_extraction": 0.04244283348089084,
+    "Random forest": 3.875958500429988,
+    "MLP (64-32)": 0.1296039845328778,
+    "GRU (32)": 0.35766648943535984,
+    "Random forest (teacher's 31)": 3.7277289666235447
+  }
+}

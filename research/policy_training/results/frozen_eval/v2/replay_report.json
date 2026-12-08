@@ -1,0 +1,232 @@
+{
+  "models_dir": "models",
+  "generated": "2026-12-08 16:46",
+  "sessions": {
+    "policy-20261208-153408": {
+      "frames": 28521,
+      "models": {
+        "gru": {
+          "agreement": 0.8198169769643421,
+          "ece": 0.09391780187850339,
+          "mean_confidence": 0.902859339262935
+        },
+        "mlp": {
+          "agreement": 0.8559307177167701,
+          "ece": 0.06436041392029788,
+          "mean_confidence": 0.858232164502035
+        },
+        "rf": {
+          "agreement": 0.8716735037340907,
+          "ece": 0.05634253959088481,
+          "mean_confidence": 0.8313237019201462
+        }
+      },
+      "scenarios": {
+        "co-hosting (audience address)": {
+          "frames": 238,
+          "gru": 0.8403361344537815,
+          "mlp": 0.8529411764705882,
+          "rf": 0.7815126050420168
+        },
+        "face temporarily gone (3 s)": {
+          "frames": 401,
+          "gru": 0.3740648379052369,
+          "mlp": 0.3192019950124688,
+          "rf": 0.44139650872817954
+        },
+        "group: 1": {
+          "frames": 11642,
+          "gru": 0.7221267823398042,
+          "mlp": 0.7953100841779763,
+          "rf": 0.8246005840920804
+        },
+        "group: 2-3": {
+          "frames": 1508,
+          "gru": 0.4277188328912467,
+          "mlp": 0.6094164456233422,
+          "rf": 0.3163129973474801
+        },
+        "group: 4+": {
+          "frames": 137,
+          "gru": 0.7299270072992701,
+          "mlp": 0.8175182481751825,
+          "rf": 0.014598540145985401
+        },
+        "group: nobody in view": {
+          "frames": 15234,
+          "gru": 0.934094787974268,
+          "mlp": 0.9270053826965997,
+          "rf": 0.9703295260601287
+        },
+        "speaker change (2 s)": {
+          "frames": 35,
+          "gru": 0.5142857142857142,
+          "mlp": 0.2571428571428571,
+          "rf": 0.0
+        }
+      },
+      "arbiter": {
+        "would_accept_rate": 0.12639809263349813,
+        "agreement_when_accepted": 0.9969486823855755,
+        "fallback_reasons": {
+          "safety": 15531,
+          "low confidence": 8942,
+          "confident, agreeing and stable": 3605,
+          "hosting": 290,
+          "context": 114,
+          "not yet stable": 31,
+          "models disagree": 8
+        },
+        "applied": false
+      }
+    },
+    "policy-20261208-162416": {
+      "frames": 13791,
+      "models": {
+        "gru": {
+          "agreement": 0.555144659560583,
+          "ece": 0.08233139222496856,
+          "mean_confidence": 0.6314509884198299
+        },
+        "mlp": {
+          "agreement": 0.8558480168225654,
+          "ece": 0.28142479768066164,
+          "mean_confidence": 0.6051940032982874
+        },
+        "rf": {
+          "agreement": 0.88623015009789,
+          "ece": 0.15446844576034843,
+          "mean_confidence": 0.7317617043375415
+        }
+      },
+      "scenarios": {
+        "co-hosting (audience address)": {
+          "frames": 17,
+          "gru": 0.23529411764705882,
+          "mlp": 0.0,
+          "rf": 0.8235294117647058
+        },
+        "face temporarily gone (3 s)": {
+          "frames": 154,
+          "gru": 0.8701298701298701,
+          "mlp": 0.8766233766233766,
+          "rf": 0.8701298701298701
+        },
+        "group: 1": {
+          "frames": 11924,
+          "gru": 0.48976853404897686,
+          "mlp": 0.8445152633344515,
+          "rf": 0.8700939282120094
+        },
+        "group: 2-3": {
+          "frames": 187,
+          "gru": 0.8342245989304813,
+          "mlp": 0.41711229946524064,
+          "rf": 1.0
+        },
+        "group: nobody in view": {
+          "frames": 1680,
+          "gru": 0.9880952380952381,
+          "mlp": 0.9851190476190477,
+          "rf": 0.9880952380952381
+        }
+      },
+      "arbiter": {
+        "would_accept_rate": 0.002030309622217388,
+        "agreement_when_accepted": 1.0,
+        "fallback_reasons": {
+          "low confidence": 12078,
+          "safety": 1663,
+          "confident, agreeing and stable": 28,
+          "hosting": 17,
+          "models disagree": 5
+        },
+        "applied": false
+      }
+    }
+  },
+  "gru_temperature": {
+    "fit_on": "policy-20261208-153408 first half (14158 frames)",
+    "temperature": 1.0237747324710975,
+    "ece_second_half_T1": 0.15754914932461797,
+    "ece_second_half_fitted": 0.1532208611377679
+  },
+  "all": {
+    "frames": 42312,
+    "models": {
+      "gru": {
+        "agreement": 0.7335507657402155,
+        "ece": 0.08308576036784868,
+        "mean_confidence": 0.8143976128856127
+      },
+      "mlp": {
+        "agreement": 0.8559037625259973,
+        "ece": 0.13208054524137613,
+        "mean_confidence": 0.7757579425044719
+      },
+      "rf": {
+        "agreement": 0.8764180374361883,
+        "ece": 0.08302651129963544,
+        "mean_confidence": 0.7988728721635358
+      }
+    },
+    "scenarios": {
+      "co-hosting (audience address)": {
+        "frames": 255,
+        "gru": 0.8,
+        "mlp": 0.796078431372549,
+        "rf": 0.7843137254901961
+      },
+      "face temporarily gone (3 s)": {
+        "frames": 555,
+        "gru": 0.5117117117117117,
+        "mlp": 0.47387387387387386,
+        "rf": 0.5603603603603604
+      },
+      "group: 1": {
+        "frames": 23566,
+        "gru": 0.604557413222439,
+        "mlp": 0.8202070779937197,
+        "rf": 0.8476194517525248
+      },
+      "group: 2-3": {
+        "frames": 1695,
+        "gru": 0.4725663716814159,
+        "mlp": 0.5882005899705015,
+        "rf": 0.391740412979351
+      },
+      "group: 4+": {
+        "frames": 137,
+        "gru": 0.7299270072992701,
+        "mlp": 0.8175182481751825,
+        "rf": 0.014598540145985401
+      },
+      "group: nobody in view": {
+        "frames": 16914,
+        "gru": 0.9394584367979188,
+        "mlp": 0.9327775807023767,
+        "rf": 0.9720941232115408
+      },
+      "speaker change (2 s)": {
+        "frames": 35,
+        "gru": 0.5142857142857142,
+        "mlp": 0.2571428571428571,
+        "rf": 0.0
+      }
+    },
+    "arbiter": {
+      "would_accept_rate": 0.0858621667612025,
+      "agreement_when_accepted": 0.996972199284338,
+      "fallback_reasons": {
+        "low confidence": 21020,
+        "safety": 17194,
+        "confident, agreeing and stable": 3633,
+        "hosting": 307,
+        "context": 114,
+        "not yet stable": 31,
+        "models disagree": 13
+      },
+      "applied": false
+    }
+  }
+}

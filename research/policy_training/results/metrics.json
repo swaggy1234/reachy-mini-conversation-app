@@ -1,0 +1,150 @@
+{
+  "log_files": [
+    "policy-20261207-144204.jsonl",
+    "policy-20261207-144925.jsonl",
+    "policy-20261207-150654.jsonl"
+  ],
+  "frames": 23897,
+  "minutes": 22.1,
+  "train_frames": 19110,
+  "test_frames": 4787,
+  "test_blocks": 14,
+  "block_s": 30.0,
+  "overall_agreement": 0.9149780655943179,
+  "majority_baseline": 0.5009400459578024,
+  "majority_label": "One person",
+  "balanced_agreement": 0.6303166432078623,
+  "per_behaviour": {
+    "One person": {
+      "test_frames": 2398,
+      "train_frames": 9115,
+      "agreement": 0.9983319432860718,
+      "enough_data": true
+    },
+    "Waiting / listening": {
+      "test_frames": 1281,
+      "train_frames": 7132,
+      "agreement": 0.9898516783762685,
+      "enough_data": true
+    },
+    "Group turn-taking": {
+      "test_frames": 544,
+      "train_frames": 2197,
+      "agreement": 0.9816176470588235,
+      "enough_data": true
+    },
+    "Co-host: audience": {
+      "test_frames": 222,
+      "train_frames": 330,
+      "agreement": 0.6711711711711712,
+      "enough_data": true
+    },
+    "Crowd pan": {
+      "test_frames": 310,
+      "train_frames": 52,
+      "agreement": 0.10967741935483871,
+      "enough_data": true
+    },
+    "Holding on a talker": {
+      "test_frames": 32,
+      "train_frames": 284,
+      "agreement": 0.03125,
+      "enough_data": true
+    }
+  },
+  "top_features": [
+    [
+      "n_remembered",
+      0.193
+    ],
+    [
+      "body_yaw",
+      0.091
+    ],
+    [
+      "big_cy",
+      0.088
+    ],
+    [
+      "head_yaw",
+      0.074
+    ],
+    [
+      "big_cx",
+      0.063
+    ],
+    [
+      "big_area",
+      0.061
+    ],
+    [
+      "n_fresh",
+      0.047
+    ],
+    [
+      "n_visible",
+      0.044
+    ]
+  ],
+  "corrections": [],
+  "confusion": {
+    "labels": [
+      "One person",
+      "Waiting / listening",
+      "Group turn-taking",
+      "Co-host: audience",
+      "Crowd pan",
+      "Holding on a talker"
+    ],
+    "matrix": [
+      [
+        2394,
+        1,
+        0,
+        0,
+        0,
+        3
+      ],
+      [
+        13,
+        1268,
+        0,
+        0,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        534,
+        10,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        73,
+        149,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        276,
+        0,
+        34,
+        0
+      ],
+      [
+        31,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    ]
+  }
+}

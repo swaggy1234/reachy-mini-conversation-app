@@ -1,0 +1,563 @@
+{
+  "controlled": true,
+  "sessions": {
+    "policy-20261208-153408": {
+      "frames": 28521,
+      "first_t": 1796762048.2551,
+      "last_t": 1796765024.0134,
+      "v1": {
+        "frames": 28521,
+        "models": {
+          "gru": {
+            "agreement": 0.7723081238385751,
+            "ece": 0.11344640411702756,
+            "mean_confidence": 0.8219223516057657,
+            "switches_per_min": 3.5187573848840628
+          },
+          "mlp": {
+            "agreement": 0.7738859086287297,
+            "ece": 0.10446034521483938,
+            "mean_confidence": 0.8780606124722793,
+            "switches_per_min": 4.657777116407227
+          },
+          "rf": {
+            "agreement": 0.7839837312857193,
+            "ece": 0.11979175873951611,
+            "mean_confidence": 0.8671871244126801,
+            "switches_per_min": 3.2340024520032715
+          }
+        },
+        "scenarios": {
+          "co-hosting (audience address)": {
+            "frames": 238,
+            "gru": 0.6008403361344538,
+            "mlp": 0.8571428571428571,
+            "rf": 0.7773109243697479
+          },
+          "face temporarily gone (3 s)": {
+            "frames": 401,
+            "gru": 0.26683291770573564,
+            "mlp": 0.3341645885286783,
+            "rf": 0.38902743142144636
+          },
+          "group: 1": {
+            "frames": 11642,
+            "gru": 0.5795395980072152,
+            "mlp": 0.6209414190001717,
+            "rf": 0.6137261638893661
+          },
+          "group: 2-3": {
+            "frames": 1508,
+            "gru": 0.613395225464191,
+            "mlp": 0.45954907161803715,
+            "rf": 0.3003978779840849
+          },
+          "group: 4+": {
+            "frames": 137,
+            "gru": 0.9781021897810219,
+            "mlp": 0.6277372262773723,
+            "rf": 0.014598540145985401
+          },
+          "group: nobody in view": {
+            "frames": 15234,
+            "gru": 0.933504004201129,
+            "mlp": 0.9231981094919259,
+            "rf": 0.968885387948011
+          },
+          "speaker change (2 s)": {
+            "frames": 35,
+            "gru": 0.5142857142857142,
+            "mlp": 0.0,
+            "rf": 0.0
+          }
+        },
+        "arbiter": {
+          "would_accept_rate": 0.15854984046842677,
+          "agreement_when_accepted": 0.9898275099513489,
+          "fallback_reasons": {
+            "safety": 15531,
+            "low confidence": 8053,
+            "confident, agreeing and stable": 4522,
+            "hosting": 292,
+            "context": 114,
+            "not yet stable": 8,
+            "models disagree": 1
+          },
+          "applied": false,
+          "accepted_frames": 4522,
+          "intervention_rate": 0.0016128466743802812,
+          "executed_switches_per_min": 1.7085295972847472,
+          "fallback_reasons_detailed": {
+            "safety: operator off screen": 15297,
+            "confident, agreeing and stable": 4522,
+            "low confidence: rf, mlp, gru": 4026,
+            "low confidence: rf, gru": 1394,
+            "low confidence: mlp, gru": 1125,
+            "low confidence: rf": 843,
+            "hosting: co-host audience gaze stays rule-based": 292,
+            "low confidence: rf, mlp": 248
+          }
+        },
+        "rule_switches_per_min": 1.5864917689072653
+      },
+      "v2": {
+        "frames": 28521,
+        "models": {
+          "gru": {
+            "agreement": 0.8198169769643421,
+            "ece": 0.09391780187850339,
+            "mean_confidence": 0.902859339262935,
+            "switches_per_min": 3.661134851324458
+          },
+          "mlp": {
+            "agreement": 0.8559307177167701,
+            "ece": 0.06436041392029788,
+            "mean_confidence": 0.858232164502035,
+            "switches_per_min": 6.630722008509852
+          },
+          "rf": {
+            "agreement": 0.8716735037340907,
+            "ece": 0.05634253959088481,
+            "mean_confidence": 0.8313237019201462,
+            "switches_per_min": 9.356233508940281
+          }
+        },
+        "scenarios": {
+          "co-hosting (audience address)": {
+            "frames": 238,
+            "gru": 0.8403361344537815,
+            "mlp": 0.8529411764705882,
+            "rf": 0.7815126050420168
+          },
+          "face temporarily gone (3 s)": {
+            "frames": 401,
+            "gru": 0.3740648379052369,
+            "mlp": 0.3192019950124688,
+            "rf": 0.44139650872817954
+          },
+          "group: 1": {
+            "frames": 11642,
+            "gru": 0.7221267823398042,
+            "mlp": 0.7953100841779763,
+            "rf": 0.8246005840920804
+          },
+          "group: 2-3": {
+            "frames": 1508,
+            "gru": 0.4277188328912467,
+            "mlp": 0.6094164456233422,
+            "rf": 0.3163129973474801
+          },
+          "group: 4+": {
+            "frames": 137,
+            "gru": 0.7299270072992701,
+            "mlp": 0.8175182481751825,
+            "rf": 0.014598540145985401
+          },
+          "group: nobody in view": {
+            "frames": 15234,
+            "gru": 0.934094787974268,
+            "mlp": 0.9270053826965997,
+            "rf": 0.9703295260601287
+          },
+          "speaker change (2 s)": {
+            "frames": 35,
+            "gru": 0.5142857142857142,
+            "mlp": 0.2571428571428571,
+            "rf": 0.0
+          }
+        },
+        "arbiter": {
+          "would_accept_rate": 0.12639809263349813,
+          "agreement_when_accepted": 0.9969486823855755,
+          "fallback_reasons": {
+            "safety": 15531,
+            "low confidence": 8942,
+            "confident, agreeing and stable": 3605,
+            "hosting": 290,
+            "context": 114,
+            "not yet stable": 31,
+            "models disagree": 8
+          },
+          "applied": false,
+          "accepted_frames": 3605,
+          "intervention_rate": 0.0003856807264822412,
+          "executed_switches_per_min": 1.830567425662229,
+          "fallback_reasons_detailed": {
+            "safety: operator off screen": 15297,
+            "confident, agreeing and stable": 3605,
+            "low confidence: rf, mlp": 3029,
+            "low confidence: rf, mlp, gru": 2394,
+            "low confidence: rf": 1396,
+            "low confidence: mlp": 1178,
+            "low confidence: rf, gru": 585,
+            "low confidence: mlp, gru": 314
+          }
+        },
+        "rule_switches_per_min": 1.5864917689072653
+      }
+    },
+    "policy-20261208-162416": {
+      "frames": 13791,
+      "first_t": 1796765056.6697,
+      "last_t": 1796767005.918,
+      "v1": {
+        "frames": 13791,
+        "models": {
+          "gru": {
+            "agreement": 0.33978681748966716,
+            "ece": 0.24499999481481516,
+            "mean_confidence": 0.5297655892306437,
+            "switches_per_min": 2.8161455882615325
+          },
+          "mlp": {
+            "agreement": 0.7135088100935393,
+            "ece": 0.16191844248282727,
+            "mean_confidence": 0.6192990587237961,
+            "switches_per_min": 4.318089902001017
+          },
+          "rf": {
+            "agreement": 0.7463563193386992,
+            "ece": 0.08533894833493863,
+            "mean_confidence": 0.8010531851605052,
+            "switches_per_min": 4.4119614216097345
+          }
+        },
+        "scenarios": {
+          "co-hosting (audience address)": {
+            "frames": 17,
+            "gru": 0.0,
+            "mlp": 0.0,
+            "rf": 0.7058823529411765
+          },
+          "face temporarily gone (3 s)": {
+            "frames": 154,
+            "gru": 0.8766233766233766,
+            "mlp": 0.8766233766233766,
+            "rf": 0.9155844155844156
+          },
+          "group: 1": {
+            "frames": 11924,
+            "gru": 0.2401878564240188,
+            "mlp": 0.675360617242536,
+            "rf": 0.7085709493458571
+          },
+          "group: 2-3": {
+            "frames": 187,
+            "gru": 0.8770053475935828,
+            "mlp": 0.7754010695187166,
+            "rf": 0.946524064171123
+          },
+          "group: nobody in view": {
+            "frames": 1680,
+            "gru": 0.986904761904762,
+            "mlp": 0.9773809523809524,
+            "rf": 0.9922619047619048
+          }
+        },
+        "arbiter": {
+          "would_accept_rate": 0.000507577405554347,
+          "agreement_when_accepted": 1.0,
+          "fallback_reasons": {
+            "low confidence": 12104,
+            "safety": 1663,
+            "hosting": 17,
+            "confident, agreeing and stable": 7
+          },
+          "applied": false,
+          "accepted_frames": 7,
+          "intervention_rate": 0.0,
+          "executed_switches_per_min": 2.628402549044097,
+          "fallback_reasons_detailed": {
+            "low confidence: mlp, gru": 7399,
+            "low confidence: rf, mlp, gru": 3921,
+            "safety: operator off screen": 1620,
+            "low confidence: rf, gru": 431,
+            "low confidence: rf": 242,
+            "low confidence: rf, mlp": 74,
+            "safety: acquiring a face": 43,
+            "low confidence: gru": 37
+          }
+        },
+        "rule_switches_per_min": 2.628402549044097
+      },
+      "v2": {
+        "frames": 13791,
+        "models": {
+          "gru": {
+            "agreement": 0.555144659560583,
+            "ece": 0.08233139222496856,
+            "mean_confidence": 0.6314509884198299,
+            "switches_per_min": 5.131643071943237
+          },
+          "mlp": {
+            "agreement": 0.8558480168225654,
+            "ece": 0.28142479768066164,
+            "mean_confidence": 0.6051940032982874,
+            "switches_per_min": 5.601000669986826
+          },
+          "rf": {
+            "agreement": 0.88623015009789,
+            "ece": 0.15446844576034843,
+            "mean_confidence": 0.7317617043375415,
+            "switches_per_min": 7.10294498372631
+          }
+        },
+        "scenarios": {
+          "co-hosting (audience address)": {
+            "frames": 17,
+            "gru": 0.23529411764705882,
+            "mlp": 0.0,
+            "rf": 0.8235294117647058
+          },
+          "face temporarily gone (3 s)": {
+            "frames": 154,
+            "gru": 0.8701298701298701,
+            "mlp": 0.8766233766233766,
+            "rf": 0.8701298701298701
+          },
+          "group: 1": {
+            "frames": 11924,
+            "gru": 0.48976853404897686,
+            "mlp": 0.8445152633344515,
+            "rf": 0.8700939282120094
+          },
+          "group: 2-3": {
+            "frames": 187,
+            "gru": 0.8342245989304813,
+            "mlp": 0.41711229946524064,
+            "rf": 1.0
+          },
+          "group: nobody in view": {
+            "frames": 1680,
+            "gru": 0.9880952380952381,
+            "mlp": 0.9851190476190477,
+            "rf": 0.9880952380952381
+          }
+        },
+        "arbiter": {
+          "would_accept_rate": 0.002030309622217388,
+          "agreement_when_accepted": 1.0,
+          "fallback_reasons": {
+            "low confidence": 12078,
+            "safety": 1663,
+            "confident, agreeing and stable": 28,
+            "hosting": 17,
+            "models disagree": 5
+          },
+          "applied": false,
+          "accepted_frames": 28,
+          "intervention_rate": 0.0,
+          "executed_switches_per_min": 2.628402549044097,
+          "fallback_reasons_detailed": {
+            "low confidence: rf, mlp, gru": 7004,
+            "low confidence: rf, mlp": 2608,
+            "low confidence: mlp": 1990,
+            "safety: operator off screen": 1620,
+            "low confidence: mlp, gru": 201,
+            "low confidence: rf": 169,
+            "low confidence: rf, gru": 75,
+            "safety: acquiring a face": 43
+          }
+        },
+        "rule_switches_per_min": 2.628402549044097
+      }
+    }
+  },
+  "checksums": [
+    "fa2984a053b87081251fce2f751994a98bf31a8a718c7031d602caa63d587c1c  results/frozen_eval/logs/policy-20261208-153408.jsonl",
+    "ac347154ecff4a6fb0292682ca9bdd28a7bbf6d6a4fb7111c6157ab5d79f0a7c  results/frozen_eval/logs/policy-20261208-162416.jsonl"
+  ],
+  "all": {
+    "frames": 42312,
+    "v1": {
+      "frames": 42312,
+      "models": {
+        "gru": {
+          "agreement": 0.6313339005483078,
+          "ece": 0.14174647961114015,
+          "mean_confidence": 0.7266979729445039,
+          "switches_per_min": 3.253622659825587
+        },
+        "mlp": {
+          "agreement": 0.7542068443940253,
+          "ece": 0.10575091757423837,
+          "mean_confidence": 0.7937209313476495,
+          "switches_per_min": 4.535352798544758
+        },
+        "rf": {
+          "agreement": 0.7717196067309511,
+          "ece": 0.09905759280178568,
+          "mean_confidence": 0.8456316990906263,
+          "switches_per_min": 3.709622805331446
+        }
+      },
+      "scenarios": {
+        "co-hosting (audience address)": {
+          "frames": 255,
+          "gru": 0.5607843137254902,
+          "mlp": 0.8,
+          "rf": 0.7725490196078432
+        },
+        "face temporarily gone (3 s)": {
+          "frames": 555,
+          "gru": 0.436036036036036,
+          "mlp": 0.4846846846846847,
+          "rf": 0.5351351351351351
+        },
+        "group: 1": {
+          "frames": 23566,
+          "gru": 0.4078333191886616,
+          "mlp": 0.6484766188576763,
+          "rf": 0.6617160315709072
+        },
+        "group: 2-3": {
+          "frames": 1695,
+          "gru": 0.6424778761061947,
+          "mlp": 0.4943952802359882,
+          "rf": 0.37168141592920356
+        },
+        "group: 4+": {
+          "frames": 137,
+          "gru": 0.9781021897810219,
+          "mlp": 0.6277372262773723,
+          "rf": 0.014598540145985401
+        },
+        "group: nobody in view": {
+          "frames": 16914,
+          "gru": 0.938808087974459,
+          "mlp": 0.9285798746600449,
+          "rf": 0.9712072839068228
+        },
+        "speaker change (2 s)": {
+          "frames": 35,
+          "gru": 0.5142857142857142,
+          "mlp": 0.0,
+          "rf": 0.0
+        }
+      },
+      "arbiter": {
+        "would_accept_rate": 0.107038192474948,
+        "agreement_when_accepted": 0.989843232501656,
+        "fallback_reasons": {
+          "low confidence": 20157,
+          "safety": 17194,
+          "confident, agreeing and stable": 4529,
+          "hosting": 309,
+          "context": 114,
+          "not yet stable": 8,
+          "models disagree": 1
+        },
+        "applied": false,
+        "accepted_frames": 4529,
+        "intervention_rate": 0.0010871620344110417,
+        "executed_switches_per_min": 2.0828114754186524,
+        "fallback_reasons_detailed": {
+          "safety: operator off screen": 16917,
+          "low confidence: mlp, gru": 8524,
+          "low confidence: rf, mlp, gru": 7947,
+          "confident, agreeing and stable": 4529,
+          "low confidence: rf, gru": 1825,
+          "low confidence: rf": 1085,
+          "low confidence: rf, mlp": 322,
+          "hosting: co-host audience gaze stays rule-based": 309
+        }
+      },
+      "rule_switches_per_min": 2.008865505877162
+    },
+    "v2": {
+      "frames": 42312,
+      "models": {
+        "gru": {
+          "agreement": 0.7335507657402155,
+          "ece": 0.08308576036784868,
+          "mean_confidence": 0.8143976128856127,
+          "switches_per_min": 4.251893248635711
+        },
+        "mlp": {
+          "agreement": 0.8559037625259973,
+          "ece": 0.13208054524137613,
+          "mean_confidence": 0.7757579425044719,
+          "switches_per_min": 6.236110097999043
+        },
+        "rf": {
+          "agreement": 0.8764180374361883,
+          "ece": 0.08302651129963544,
+          "mean_confidence": 0.7988728721635358,
+          "switches_per_min": 8.479137840757591
+        }
+      },
+      "scenarios": {
+        "co-hosting (audience address)": {
+          "frames": 255,
+          "gru": 0.8,
+          "mlp": 0.796078431372549,
+          "rf": 0.7843137254901961
+        },
+        "face temporarily gone (3 s)": {
+          "frames": 555,
+          "gru": 0.5117117117117117,
+          "mlp": 0.47387387387387386,
+          "rf": 0.5603603603603604
+        },
+        "group: 1": {
+          "frames": 23566,
+          "gru": 0.604557413222439,
+          "mlp": 0.8202070779937197,
+          "rf": 0.8476194517525248
+        },
+        "group: 2-3": {
+          "frames": 1695,
+          "gru": 0.4725663716814159,
+          "mlp": 0.5882005899705015,
+          "rf": 0.391740412979351
+        },
+        "group: 4+": {
+          "frames": 137,
+          "gru": 0.7299270072992701,
+          "mlp": 0.8175182481751825,
+          "rf": 0.014598540145985401
+        },
+        "group: nobody in view": {
+          "frames": 16914,
+          "gru": 0.9394584367979188,
+          "mlp": 0.9327775807023767,
+          "rf": 0.9720941232115408
+        },
+        "speaker change (2 s)": {
+          "frames": 35,
+          "gru": 0.5142857142857142,
+          "mlp": 0.2571428571428571,
+          "rf": 0.0
+        }
+      },
+      "arbiter": {
+        "would_accept_rate": 0.0858621667612025,
+        "agreement_when_accepted": 0.996972199284338,
+        "fallback_reasons": {
+          "low confidence": 21020,
+          "safety": 17194,
+          "confident, agreeing and stable": 3633,
+          "hosting": 307,
+          "context": 114,
+          "not yet stable": 31,
+          "models disagree": 13
+        },
+        "applied": false,
+        "accepted_frames": 3633,
+        "intervention_rate": 0.00025997352996785783,
+        "executed_switches_per_min": 2.156757444960143,
+        "fallback_reasons_detailed": {
+          "safety: operator off screen": 16917,
+          "low confidence: rf, mlp, gru": 9398,
+          "low confidence: rf, mlp": 5637,
+          "confident, agreeing and stable": 3633,
+          "low confidence: mlp": 3168,
+          "low confidence: rf": 1565,
+          "low confidence: rf, gru": 660,
+          "low confidence: mlp, gru": 515
+        }
+      },
+      "rule_switches_per_min": 2.008865505877162
+    }
+  }
+}
