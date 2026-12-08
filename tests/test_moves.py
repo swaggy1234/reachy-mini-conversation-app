@@ -1391,6 +1391,7 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     leads = []
     head_leads = []
     measured = {"head": base, "body": math.radians(start_body)}
+    feedback_on = [True]
     worker = MovementManager(
         robot, TrackingSettings(settle_time=0.35), supervised_voice_trial=True, coordinated_body=True,
         trial_step_rad=math.radians(90),
@@ -1398,6 +1399,7 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
     worker._now = lambda: clock[0]
     worker.set_motion_feedback_source(
         lambda now: MeasuredHeadPose(now, measured["head"], 0.0, measured["body"], measured.get("antennas", (0.1, -0.2)))
+        if feedback_on[0] else None
     )
 
     def tick():
@@ -1503,6 +1505,23 @@ def test_coordinated_follow_voice_wake_turns_body_finds_face_and_keeps_tracking(
         tick()
     assert worker.get_status()["motion_fault"] is None
     assert _yaw_deg(measured["head"]) == pytest.approx(face_yaw[0], abs=residual + 2.0)
+    # A 4.8 s Wi-Fi motor-feedback stall while tracking (live 2026-12-07 15:00:37 latched stale_head_feedback)
+    # holds with no motor writes and no fault, then tracking resumes on re-verified feedback.
+    feedback_on[0] = False
+    calls, stall = robot.set_target.call_count, clock[0]
+    while clock[0] - stall < 5.0:
+        worker.update_tracking_faces(
+            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+        )
+        tick()
+    assert worker.get_status()["motion_fault"] is None and robot.set_target.call_count == calls
+    feedback_on[0] = True
+    for _ in range(20):
+        worker.update_tracking_faces(
+            [(7, 400, 200)], clock[0], preferred_person=7, group_selected=True, operator_mode="social",
+        )
+        tick()
+    assert worker.get_status()["motion_fault"] is None
     for call in robot.set_target.call_args_list:
         body = math.degrees(call.kwargs["body_yaw"])
         assert abs(body) <= body_limit + 1e-6  # Body travel limit (±125°).
@@ -1804,6 +1823,66 @@ def test_continuous_follow_voice_never_clears_a_motion_fault_without_operator_an
     assert worker.clear_motion_fault() == "cleared"
     tick(5)
     assert worker.get_status()["voice_trial_result"] == "armed" and worker.voice_trial_generation == 2
+
+
+def test_only_a_lost_connection_fault_clears_itself_after_verified_recovery():
+    """A failed SDK write (lost connection) resumes once feedback is back and the robot is still; others never do."""
+    from reachy_mini.io.protocol import MotorControlMode
+
+    robot = MagicMock()
+    base = create_head_pose(yaw=3, mm=True)
+    robot.get_current_head_pose.return_value = base
+    robot.client.get_status.return_value.state = "running"
+    robot.client.get_status.return_value.backend_status.motor_control_mode = MotorControlMode.Enabled
+    clock = [10.0]
+    feedback = [True]
+    worker = MovementManager(
+        robot, TrackingSettings(settle_time=0), supervised_voice_trial=True, coordinated_body=True,
+        trial_step_rad=math.radians(45), continuous_follow_voice=True,
+    )
+    worker._now = lambda: clock[0]
+    worker.set_motion_feedback_source(
+        lambda now: MeasuredHeadPose(now, base, 0.0, 0.0, (0.1, -0.2)) if feedback[0] else None
+    )
+
+    def tick(n=1):
+        for _ in range(n):
+            worker._poll_signals(clock[0])
+            worker._auto_clear_connection_fault(clock[0])
+            worker._continuous_rearm(clock[0])
+            worker._issue_control_command(*worker._apply_head_tracking(worker._get_primary_pose(clock[0]), clock[0]))
+            clock[0] += 0.02
+
+    worker.prepare_for_start()
+    worker.request_gaze_mode("voice", offscreen=True)
+    worker.request_voice_trial_arm(lambda _now: True, lambda _now: True)
+    tick()
+    assert worker.voice_trial_generation == 1
+
+    # Any other fault stays latched however long the loop runs with healthy feedback.
+    with worker._status_lock:
+        worker._latch_motion_fault("stale_head_feedback", clock[0])
+    tick(500)
+    assert worker.get_status()["motion_fault"] == "stale_head_feedback" and worker.voice_trial_generation == 1
+    clock[0] += 0.4
+    worker.clear_motion_fault()
+    clock[0] += 0.4
+    assert worker.clear_motion_fault() == "cleared"
+    tick(5)
+    assert worker.voice_trial_generation == 2
+
+    # A lost connection holds while feedback is missing ...
+    feedback[0] = False
+    clock[0] += 0.1
+    with worker._status_lock:
+        worker._latch_motion_fault("sdk_set_target_failed", clock[0])
+    tick(250)
+    assert worker.get_status()["motion_fault"] == "sdk_set_target_failed" and worker.voice_trial_generation == 2
+    # ... and clears itself once fresh feedback shows the robot standing still.
+    feedback[0] = True
+    tick(100)
+    assert worker.get_status()["motion_fault"] is None
+    assert worker.voice_trial_generation == 3
 
 
 def _continuous_worker(start_yaw_deg: float, start_body_deg: float, camera_fresh: bool = True):
@@ -2277,8 +2356,9 @@ def test_turn_that_stalls_short_of_the_bearing_still_looks_around():
 
 def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
     """The array reads 0-180°: a voice 150° behind-left reads as 30° front-left. After one full look-around
-    at 30° with nobody there, the turn re-aims at the mirror (150°) within the body limit, without a fault."""
-    from reachy_mini_conversation_app.moves import _BODY_YAW_LIMIT_RAD
+    at 30° with nobody there, the turn re-aims at the mirror (150°) without a fault, keeping the body within
+    90° (live 2026-12-07: the base stalled near the 110° limit) and letting the head cover the rest."""
+    from reachy_mini_conversation_app.moves import _MIRROR_BODY_LIMIT_RAD
 
     worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
     worker._trial_step_rad = math.pi
@@ -2289,7 +2369,7 @@ def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
         math.radians(30), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
         offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
     )["published"]
-    mirrored_at = None
+    mirrored_at, peak_body = None, 0.0
     for i in range(6000):
         tick()
         trial = worker._voice_trial
@@ -2298,9 +2378,53 @@ def test_no_face_at_the_heard_bearing_then_checks_the_mirror_direction_behind():
         if trial.mirror_tried and mirrored_at is None:
             mirrored_at = i
             assert math.degrees(trial.target_yaw) > 100  # Re-aimed behind on the same (left) side.
-        if mirrored_at is not None and math.degrees(measured["body"]) > 90:
+        peak_body = max(peak_body, measured["body"])
+        if mirrored_at is not None and math.degrees(measured["body"]) > 85:
             break
     status = worker.get_status()
     assert mirrored_at is not None, status
     assert status["motion_fault"] is None
-    assert 90 < math.degrees(measured["body"]) <= math.degrees(_BODY_YAW_LIMIT_RAD) + 1e-6
+    assert 85 < math.degrees(measured["body"]) and peak_body <= _MIRROR_BODY_LIMIT_RAD + 1e-6
+
+
+def test_wake_straight_ahead_with_nobody_in_view_turns_around():
+    """Live 2026-12-07 14:00: "Hey Reachy" read as straight ahead (the array cannot tell front from back) with no
+    face in view, and the wake ended without a turn. It now turns around, the body staying within 90°."""
+    from reachy_mini_conversation_app.moves import _MIRROR_BODY_LIMIT_RAD
+
+    worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
+    worker._trial_step_rad = math.pi
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    current = math.atan2(measured["head"][1, 0], measured["head"][0, 0])
+    result = worker.publish_world_gaze(
+        current + math.radians(1), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+        nobody_in_view=True,
+    )
+    assert result["published"], result
+    assert math.degrees(worker._voice_trial.target_yaw) > 120  # Around toward behind, not a 1° nudge.
+    peak_body = 0.0
+    for _ in range(6000):
+        tick()
+        peak_body = max(peak_body, measured["body"])
+        if worker._voice_trial is None or math.degrees(measured["body"]) > 85:
+            break
+    assert worker.get_status()["motion_fault"] is None
+    assert math.degrees(peak_body) > 85 and peak_body <= _MIRROR_BODY_LIMIT_RAD + 1e-6
+
+
+def test_wake_straight_ahead_with_someone_in_view_does_not_turn_around():
+    worker, robot, clock, feedback, epoch, measured, tick = _armed_coordinated_listener()
+    worker._trial_step_rad = math.pi
+    speech_at = clock[0]
+    assert worker.trial_accepts_wake(speech_at, reserve=True)
+    clock[0] += 0.02
+    current = math.atan2(measured["head"][1, 0], measured["head"][0, 0])
+    result = worker.publish_world_gaze(
+        current + math.radians(1), offscreen_frame_at=clock[0], offscreen_speech_at=speech_at,
+        offscreen_measured_yaw=lambda: math.atan2(measured["head"][1, 0], measured["head"][0, 0]),
+    )
+    trial = worker._voice_trial
+    assert not result["published"] or (trial is not None and abs(math.degrees(trial.target_yaw - current)) < 12)

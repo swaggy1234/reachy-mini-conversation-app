@@ -532,6 +532,16 @@ class FacePreview:
       <button id="applyGazeMode" type="button" disabled>Apply tracking mode</button>
       <label><input id="offscreenVoice" type="checkbox" disabled> Allow one off-camera “Hey Reachy” turn</label>
       <div id="gazeBehavior" role="status" aria-live="polite" style="font-weight:800;font-size:1.25em">Gaze idle</div>
+      <div id="gazeFeedback" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0">
+        <button id="badGaze" type="button" style="font-weight:700">👎 Bad gaze</button>
+        <input id="badGazeNote" type="text" maxlength="500" placeholder="Note (optional): what should it have done?" style="flex:1;min-width:14em"/>
+        <span id="badGazeStatus" class="muted" role="status" aria-live="polite"></span>
+      </div>
+      <div id="liveTranscript" aria-live="polite" style="margin:6px 0;padding:6px 8px;border:1px solid #8884;border-radius:6px;max-height:11em;overflow-y:auto;font-size:0.95em">
+        <div class="muted" style="font-size:0.8em">Live transcript</div>
+        <div id="transcriptLines"></div>
+        <div id="transcriptPartial" style="font-style:italic"></div>
+      </div>
       <div id="voiceTrialStatus" role="status" style="font-weight:700"></div>
       <div id="gazeStatus" class="muted" aria-live="polite"></div>
       <button id="tourToggle" type="button" disabled>Start PARCS tour</button>
@@ -614,6 +624,19 @@ const SDK_PREVIEW = {json.dumps(sdk_preview)};
 const ROBOT_AUDIO = {robot_audio};
 const ROBOT_AUDIO_MODE = {robot_audio_mode};
 const video = document.getElementById("live");
+// Reconnect the camera stream after an app restart or a dropped connection (operator 2026-12-07).
+function reconnectVideo() {{ video.src = "/raw.mjpg?t=" + Date.now(); }}
+video.addEventListener("error", () => setTimeout(reconnectVideo, 1000));
+let streamFrameId = -1;
+setInterval(async () => {{
+  try {{
+    const d = await (await fetch("/overlay.json", {{ cache: "no-store" }})).json();
+    if (typeof d.frame_id === "number") {{
+      if (d.frame_id < streamFrameId) reconnectVideo();  // Frame counter reset: the app restarted.
+      streamFrameId = d.frame_id;
+    }}
+  }} catch (e) {{ setTimeout(reconnectVideo, 1000); }}
+}}, 3000);
 const canvas = document.getElementById("boxes");
 const ctx = canvas.getContext("2d");
 const status = document.getElementById("status");
@@ -662,6 +685,29 @@ const applyGaze = document.getElementById("applyGazeMode");
 const gazeStatus = document.getElementById("gazeStatus");
 const voiceTrialStatus = document.getElementById("voiceTrialStatus");
 const gazeBehavior = document.getElementById("gazeBehavior");
+// "Bad gaze": stamps this moment (plus the optional note) into the policy log for training (operator 2026-12-07).
+const badGaze = document.getElementById("badGaze");
+const badGazeNote = document.getElementById("badGazeNote");
+const badGazeStatus = document.getElementById("badGazeStatus");
+async function sendBadGaze() {{
+  badGaze.disabled = true;
+  try {{
+    const res = await fetch("/api/gaze-feedback", {{
+      method: "POST", headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ note: badGazeNote.value }}),
+    }});
+    const result = await res.json();
+    if (!res.ok || !result.ok) throw new Error(result.error || "Could not save");
+    badGazeStatus.textContent = "Saved " + new Date().toLocaleTimeString() + " (was: " + (result.behaviour || "idle") + ")";
+    badGazeNote.value = "";
+  }} catch (error) {{
+    badGazeStatus.textContent = error.message;
+  }} finally {{
+    badGaze.disabled = false;
+  }}
+}}
+badGaze.addEventListener("click", sendBadGaze);
+badGazeNote.addEventListener("keydown", (event) => {{ if (event.key === "Enter") sendBadGaze(); }});
 let gazeControlBusy = false;
 let gazeChoiceDirty = false;
 let gazeRevision = 0;
@@ -773,6 +819,32 @@ applyGaze.addEventListener("click", async () => {{
 }});
 void refreshGazeControl();
 setInterval(refreshGazeControl, 1000);
+// Live transcript (operator request 2026-12-07): user words as they are recognised, plus Reachy's replies.
+let transcriptRevision = -1;
+function transcriptRow(role, text, live) {{
+  const row = document.createElement("div");
+  const who = document.createElement("b");
+  who.textContent = role === "user" ? "You: " : "Reachy: ";
+  row.append(who, document.createTextNode(text + (live ? " \u2026" : "")));
+  if (role !== "user") row.style.opacity = "0.75";
+  return row;
+}}
+async function refreshTranscript() {{
+  try {{
+    const res = await fetch("/transcript.json", {{ cache: "no-store" }});
+    if (!res.ok) return;
+    const t = await res.json();
+    if (t.revision === transcriptRevision) return;
+    transcriptRevision = t.revision;
+    const lines = document.getElementById("transcriptLines");
+    lines.replaceChildren(...t.lines.map(line => transcriptRow(line.role, line.text, false)));
+    const partial = document.getElementById("transcriptPartial");
+    partial.replaceChildren(...["user", "assistant"].filter(r => t.partial[r]).map(r => transcriptRow(r, t.partial[r], true)));
+    const box = document.getElementById("liveTranscript");
+    box.scrollTop = box.scrollHeight;
+  }} catch (error) {{}}
+}}
+setInterval(refreshTranscript, 250);
 function setTour(action) {{
   return new Promise((resolve, reject) => {{
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1612,7 +1684,7 @@ document.getElementById("enroll").onclick = async () => {{
   const name = document.getElementById("name").value.trim();
   if (!name) {{ alert("Enter a name"); return; }}
   if (!(await ensureSession())) {{
-    alert("Open this page as http://127.0.0.1:8765/ to enroll");
+    alert("Open this page from http://127.0.0.1 (the address in the app log) to enroll");
     return;
   }}
   const res = await fetch("/api/enroll", {{
@@ -1688,6 +1760,25 @@ document.getElementById("enroll").onclick = async () => {{
                                 payload = {"ok": False, "error": str(exc)}
                         body = json.dumps(payload).encode("utf-8")
                         self.send_response(200 if payload.get("ok") else 500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if path == "/api/gaze-feedback":
+                        # Operator "Bad gaze" + note: a labelled moment in the behaviour-cloning log (logging only).
+                        from reachy_mini_conversation_app import policy_log
+
+                        length = int(self.headers.get("Content-Length", "0") or 0)
+                        raw = self.rfile.read(min(max(length, 0), 8_000)) if length > 0 else b""
+                        try:
+                            note = str((json.loads(raw.decode("utf-8") or "{}") or {}).get("note", ""))
+                        except (ValueError, AttributeError):
+                            note = ""
+                        payload = policy_log.feedback(note)
+                        body = json.dumps(payload).encode("utf-8")
+                        self.send_response(200 if payload.get("ok") else 409)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(body)))
@@ -1774,6 +1865,17 @@ document.getElementById("enroll").onclick = async () => {{
                         return
                     if preview._dashboard.handles(path):
                         preview._dashboard.handle(self)
+                        return
+                    if path == "/transcript.json":
+                        from reachy_mini_conversation_app import live_transcript
+
+                        payload = json.dumps(live_transcript.snapshot()).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
                         return
                     if path == "/overlay.json":
                         with preview._lock:
@@ -1881,11 +1983,19 @@ document.getElementById("enroll").onclick = async () => {{
                     return
                 super().handle_error(request, client_address)
 
-        self._server = PreviewServer(("127.0.0.1", 8765), Handler)
+        # 8765 first; if another program holds it (2026-12-07: an unrelated local server), use the next free port.
+        for port in range(8765, 8771):
+            try:
+                self._server = PreviewServer(("127.0.0.1", port), Handler)
+                break
+            except OSError:
+                if port == 8770:
+                    raise
+                logger.warning("Face preview port %d is in use; trying %d", port, port + 1)
         threading.Thread(target=self._server.serve_forever, name="face-preview", daemon=True).start()
         self._doa_hint.start()
         logger.info(
-            "Face preview at http://127.0.0.1:8765 — %s display; CV from %s (%s); "
+            f"Face preview at http://127.0.0.1:{port} — %s display; CV from %s (%s); "
             "Face Insight with DoA speaking overlay",
             "H.264" if self._preview_mode == "h264" else "MJPEG",
             (

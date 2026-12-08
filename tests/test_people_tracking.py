@@ -164,7 +164,8 @@ def test_detector_publishes_centers_without_commanding_robot(monkeypatch: pytest
     tracker._step()  # confirmed
     faces, timestamp, captured_head = sink.update_tracking_faces.call_args.args
     assert captured_head is not None
-    assert faces == [(1, 320.0, 240.0)]
+    # Box centre horizontally; the eye line (38% down the 80 px box from y=200) vertically.
+    assert faces == [(1, 320.0, pytest.approx(230.4))]
     assert isinstance(timestamp, float)
     robot.set_target.assert_not_called()
     robot.look_at_image.assert_not_called()

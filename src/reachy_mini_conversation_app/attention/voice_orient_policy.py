@@ -43,6 +43,15 @@ def wrap_pi(angle: float) -> float:
     return a
 
 
+def voice_no_hesitation() -> bool:
+    """Operator decision (2026-12-07, "for right now"): turn to the best-guess bearing without evidence checks.
+
+    Only the acoustic evidence gates are skipped. Motor feedback, joint limits, the stall stop, faults and
+    STOP MOTION stay in force in MovementManager.
+    """
+    return os.getenv("REACHY_MINI_VOICE_NO_HESITATION", "0") == "1"
+
+
 def evaluate_motor_evidence(event: Any, *, supported_side: bool = False) -> dict[str, Any]:
     """Accept only speech-correlated, non-weak DoA for physical orientation.
 
@@ -76,6 +85,10 @@ def evaluate_motor_evidence(event: Any, *, supported_side: bool = False) -> dict
         return out
     if angle is None or not math.isfinite(float(angle)):
         out["decision"] = "reject_missing_doa"
+        return out
+    if voice_no_hesitation():
+        out["accepted"] = True
+        out["decision"] = "accept_best_guess_no_hesitation"
         return out
     if "weak" in reason.lower() or "without_speech_flag" in corr:
         out["decision"] = "reject_weak_interval_doa"

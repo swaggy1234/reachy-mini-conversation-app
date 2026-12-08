@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import math
+import os
 from collections.abc import Mapping
 
 import numpy as np
@@ -81,10 +82,12 @@ def assess_interval(
     ]
     result["poll_times_ms"] = [round((stamp - start) * 1000) for stamp in sorted(samples)]
     result["interval_ms"] = round((end - start) * 1000)
-    if len(angles) < (2 if flagged else 3):
+    # Operator decision (2026-12-07): no hesitation, take the best guess from whatever was heard.
+    best_guess = os.getenv("REACHY_MINI_VOICE_NO_HESITATION", "0") == "1"
+    if len(angles) < (1 if best_guess else 2 if flagged else 3):
         result["reason"] = "too_few_in_window_polls"
         return result
-    wide_direction = span is not None and span > math.radians(15)
+    wide_direction = span is not None and span > math.radians(15) and not best_guess
     if wide_direction and (len(samples) < 3 or max(samples) - min(samples) < 0.30):
         result["reason"] = "unstable_direction"
         return result
@@ -102,7 +105,7 @@ def assess_interval(
     # pose at its start and end still agree within 3° (checked next); the bearing stays head-relative.
     result["pose_feedback_gap"] = not pose_continuous
     delta = head_at_start[:3, :3].T @ head_at_end[:3, :3]
-    if not np.all(np.isfinite(delta)) or np.trace(delta) < 1 + 2 * math.cos(math.radians(3)):
+    if not np.all(np.isfinite(delta)) or (np.trace(delta) < 1 + 2 * math.cos(math.radians(3)) and not best_guess):
         result["reason"] = "head_pose_changed"
         return result
     if wide_direction:

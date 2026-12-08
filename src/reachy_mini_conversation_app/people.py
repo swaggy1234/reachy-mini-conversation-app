@@ -33,6 +33,7 @@ from reachy_mini_conversation_app.identity import (
 from reachy_mini_conversation_app.dashboard import DashboardRouter
 from reachy_mini_conversation_app.parcs.host import InteractionOrchestrator, host_enabled
 from reachy_mini_conversation_app.face_preview import FacePreview
+from reachy_mini_conversation_app import policy_log
 from reachy_mini_conversation_app.webrtc_health import PeerHealth
 from reachy_mini_conversation_app.robot_feedback import HeadPoseFeedback, MeasuredHeadPose
 from reachy_mini_conversation_app.camera_pipeline import (
@@ -130,6 +131,7 @@ _FORGET_AFTER_SECONDS = 60.0 * 60.0
 _CENTER_FILTER_TAU = 0.08
 # Brief empty YOLO results should not wipe the box — coast until this gap.
 _COAST_MISS_SECONDS = 1.0
+_EYE_LINE_FRAC = 0.38  # Eyes sit ~38% down a face detection box; the gaze aims there (eye contact).
 # Preview keeps the last box this long so slow YOLO does not flash on/off.
 _PREVIEW_BOX_HOLD_SECONDS = 1.2
 # SDK get_frame fallback rate. When the H.264 page POSTs /vision_frame, CV uses those
@@ -319,6 +321,7 @@ class _TrackingSink(Protocol):
         offscreen_measured_yaw: Callable[[], float | None] | None = None,
         dry_run: bool = False,
         wake_side: int | None = None,
+        nobody_in_view: bool = False,
     ) -> dict:
         """Optional: bounded world-yaw step for offscreen voice (MovementManager)."""
         ...
@@ -456,6 +459,7 @@ class PeopleGaze:
         self._presenter = PresenterSweep()
         self._pending_introduction: tuple[str, str, float] | None = None
         self._group_framing = GroupFraming()
+        self._policy_log = policy_log.make()  # Behaviour-cloning data (logging only; never drives motion).
         # Body ±110° plus the 48.7° neck, less a margin: the ~87° camera then covers the full circle.
         self._survey = SurveySweep(reach_rad=math.radians(148))
         self._survey_requested_at: float | None = None
@@ -1592,7 +1596,7 @@ class PeopleGaze:
             offscreen_speech_at=wake.speech_started,
             offscreen_wake_deadline=wake.deadline,
             offscreen_measured_yaw=lambda: self._head_feedback.current_yaw(pose_epoch, time.monotonic()),
-            dry_run=shadow, wake_side=wake.side,
+            dry_run=shadow, wake_side=wake.side, nobody_in_view=not visible_ids,
         )
         if result["decision"] == "reject_stale_head_feedback":
             self._wake_seek_reason = "stale_head_feedback"
@@ -1865,6 +1869,7 @@ class PeopleGaze:
                 movement.get("voice_trial_phase"),
                 attention.get("visible_count") if attention_fresh else None,
                 attention.get("interaction_state") if attention_fresh else None,
+                fault=movement.get("motion_fault"),
             ),
             "behavior_state": phase.value,
             "voice_orientation_reached": measured is not None and bool(movement.get("voice_orientation_reached")),
@@ -3521,6 +3526,21 @@ class PeopleGaze:
                             caller = sole_side_caller = fresh_ids[0]
                     else:
                         caller = acquire_voice_face(acquisition.caller_bearing, bearings)
+                        if caller is None:
+                            # Live 2026-12-07 13:51: the sound bearing was ~38° off, so the turn passed the only
+                            # person in the room (recognised) and drove on to the mirror. Operator decision: the
+                            # only face in view, or the only recognised one, is the caller. MovementManager still
+                            # requires it on the wake side.
+                            fresh = [track for track in visible if track.last_seen >= now and track.id in bearings]
+                            named = [track for track in fresh if track.identity_name is not None]
+                            pick = fresh if len(fresh) == 1 else named if len(named) == 1 else []
+                            if pick:
+                                caller = sole_side_caller = pick[0].id
+                                logger.info(
+                                    "Wake turn: adopting %s face %d %.0f° from the sound bearing",
+                                    "the only" if len(fresh) == 1 else "the recognised", caller,
+                                    math.degrees(abs(math.remainder(bearings[caller] - acquisition.caller_bearing, math.tau))),
+                                )
                 # During the handoff, acoustic and visual candidates must agree if both exist.
                 directional_target = caller if directional_target in {None, caller} else None
             wake = self._eligible_wake(now)
@@ -3701,11 +3721,13 @@ class PeopleGaze:
             inset = 8
 
             def _aim_point(track: PersonTrack) -> tuple[int, float, float] | None:
+                # Operator rules (2026-12-07): gaze aims from the face bounding box, never the InsightFace
+                # landmark dots (recognition only); vertically at the eye line, ~38% down the box, for eye contact.
                 x, y, bw, bh = track.bounding_box
                 if bw * bh < min_area:
                     return None
                 cx = float(track.raw_center[0])
-                cy = float(track.raw_center[1])
+                cy = float(y + _EYE_LINE_FRAC * bh)
                 if y <= 2:
                     # Top-clipped: aim near the top of the visible box → stronger look-up.
                     cy = float(y + max(6.0, bh * 0.18))
@@ -3817,8 +3839,11 @@ class PeopleGaze:
                     if direction is not None and direction.evidence in {"vad_direction", "firmware_direction"}
                     and not self._responding else None
                 )
+                measured = self._head_feedback.current_sample(time.monotonic())
                 framing = self._group_framing.plan(
                     fresh_faces, width, now, speaker=speaker, speech_yaw=speech_yaw, responding=bool(self._responding),
+                    body_yaw=measured.body_yaw if measured is not None else None,
+                    gaze_yaw=float(measured.yaw) if measured is not None else None,
                 )
                 if framing is not None:
                     group_glance = None
@@ -3833,6 +3858,23 @@ class PeopleGaze:
                         aim_observed_at = observed_at
                     self._last_multiparty["social_actuation"] = {"target": framing.target, "reason": f"group_{framing.kind}"}
                     self._last_multiparty["actual_gaze_track_id"] = framing.target
+                elif not faces and fresh_faces:
+                    # Individual gaze (operator 2026-12-07): centre the person in view even while the social
+                    # policy has no primary yet (no_fresh_primary left the head parked off their face).
+                    solo = next(t.id for t in ranked if t.id in fresh_faces)
+                    faces, preferred = [fresh_faces[solo]], solo
+                    self._last_multiparty["social_actuation"] = {"target": solo, "reason": "individual_gaze"}
+                    self._last_multiparty["actual_gaze_track_id"] = solo
+            if self._policy_log is not None:
+                try:
+                    self._record_policy_frame(
+                        visible, fresh_faces, width, height, now, operator_mode, group_enabled,
+                        acquiring_face, social_decision, direction, present_target,
+                    )
+                except Exception:
+                    first = not getattr(self, "_policy_log_failed", False)
+                    self._policy_log_failed = True
+                    (logger.warning if first else logger.debug)("Policy log row skipped", exc_info=True)
             with self._tracking_publish_lock:
                 if (
                     self._movement_manager is not None
@@ -3951,6 +3993,52 @@ class PeopleGaze:
             self._face_future = self._face_executor.submit(
                 self._recognize_faces, crops, frame.copy()
             )
+
+    def _record_policy_frame(
+        self, visible: list[PersonTrack], fresh_faces: dict[int, tuple[int, float, float]], width: int, height: int,
+        now: float, operator_mode: object, group_enabled: bool, acquiring_face: bool,
+        social_decision: object, direction: object, present_target: object,
+    ) -> None:
+        """One behaviour-cloning row: the situation (inputs) and the rule policy's choice (label)."""
+        log = self._policy_log
+        if log is None:
+            return
+        measured = self._head_feedback.current_sample(time.monotonic())
+        speech_yaw = getattr(direction, "world_yaw_rad", None) if direction is not None else None
+        evidence = getattr(direction, "evidence", None) if direction is not None else None
+        actuation = (self._last_multiparty or {}).get("social_actuation") or {}
+        faces = []
+        for track in sorted(visible, key=lambda t: t.raw_center[0]):
+            x, y, bw, bh = track.bounding_box
+            faces.append({
+                "id": track.id,
+                "cx": track.raw_center[0] / max(1, width), "cy": (y + _EYE_LINE_FRAC * bh) / max(1, height),
+                "area": (bw * bh) / max(1, width * height),
+                "fresh": track.id in fresh_faces, "known": track.identity_name is not None,
+            })
+        log.record({
+            # Inputs: what Reachy saw and heard.
+            "faces": faces,
+            "n_visible": len(visible),
+            "n_remembered": self._group_framing.people(now),
+            "speaker_track": getattr(social_decision, "speech_aim_track_id", None),
+            "primary_track": getattr(social_decision, "primary", None),
+            "interaction_state": getattr(social_decision, "interaction_state", None),
+            "speech_yaw": speech_yaw if evidence in {"vad_direction", "firmware_direction"} else None,
+            "speech_evidence": evidence,
+            "responding": bool(self._responding),
+            "head_yaw": float(measured.yaw) if measured is not None else None,
+            "body_yaw": measured.body_yaw if measured is not None else None,
+            "operator_mode": operator_mode,
+            "group_enabled": group_enabled,
+            "acquiring_face": acquiring_face,
+            "offscreen": bool(self._operator_offscreen),
+            "survey": bool(self._survey.active),
+            # Label: what the hand-written policy chose this frame.
+            "behaviour": actuation.get("reason"),
+            "target": actuation.get("target"),
+            "world_yaw": present_target[1] if isinstance(present_target, tuple) and len(present_target) > 1 else None,
+        })
 
     def _step(self) -> None:
         """Synchronous one-shot for unit tests: capture → YOLO → apply once."""
@@ -4702,8 +4790,13 @@ def _detect_faces(frame: _Frame) -> list[tuple[int, int, int, int, float]]:
     return detect_face_boxes(np.asarray(frame))
 
 
-def _gaze_behavior_label(phase: object, visible_count: object, interaction_state: object) -> str:
+def _gaze_behavior_label(
+    phase: object, visible_count: object, interaction_state: object, *, fault: object = None,
+) -> str:
     """One line for the dashboard: which gaze behavior is playing out."""
+    if isinstance(fault, str) and fault:
+        # Live 2026-12-07: a latched fault read "Gaze idle" with the operator in view.
+        return f"Stopped \u2014 motion fault ({fault.replace('_', ' ')}); clear it to resume"
     labels = {
         "listening": "Listening for \u201cHey Reachy\u201d",
         "turning_to_voice": "Turning toward the voice",

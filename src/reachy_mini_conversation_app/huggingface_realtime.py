@@ -30,6 +30,7 @@ from openai.types.realtime import (
 from websockets.exceptions import ConnectionClosedError
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 
+from reachy_mini_conversation_app import live_transcript
 from reachy_mini_conversation_app.audio.pcm_diagnostic import PCMChunk, PCMSubmitCapture
 from reachy_mini_conversation_app.parcs.host import HOST_MOTION_TOOLS, InteractionOrchestrator, host_enabled, host_instructions
 from reachy_mini_conversation_app.parcs.tour_intent import is_topic_reference
@@ -1068,6 +1069,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         current_partial = "".join(input_transcript.deltas)
                         sequence_counter = len(input_transcript.deltas) - 1
+                        live_transcript.set_partial("user", current_partial)  # Dashboard: words as recognised.
 
                         await self._cancel_partial_transcript_task()
 
@@ -1082,6 +1084,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         raw_transcript = event.transcript or ""
                         transcript = raw_transcript.strip()
                         logger.debug("User transcript: %s", raw_transcript)
+                        live_transcript.finish("user", transcript)  # Everything heard, before PARCS filtering.
                         self.deps.movement_manager.set_listening(False)
 
                         await self._cancel_partial_transcript_task()
@@ -1153,8 +1156,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             await self._refresh_people_instructions()
                             await self._safe_response_create()
 
+                    if event.type == "response.output_audio_transcript.delta":
+                        live_transcript.append_partial("assistant", getattr(event, "delta", "") or "")
+
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.done":
+                        live_transcript.finish("assistant", event.transcript or "")
                         if self.deps.parcs_host is not None:
                             if event.response_id in self._parcs_interrupted_ids:
                                 continue

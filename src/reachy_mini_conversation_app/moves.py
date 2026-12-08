@@ -82,6 +82,11 @@ _VOICE_TRIAL_STEP_RAD = math.radians(5)
 # while every world yaw stays unambiguous (no ±180° wrap). Live 15:38: above ~110° the base crept at ~1°/s and the
 # turn faulted orient_not_following, so the limit stays inside the range the base follows at speed.
 _BODY_YAW_LIMIT_RAD = math.radians(110)
+# Live 2026-12-07 13:51: the behind-me mirror turn drove the body toward 110°, the base slowed near the limit
+# and the turn faulted orient_not_following. The mirror search keeps the body to 90° and lets the head cover
+# the rest on the body (operator decision 2026-12-07).
+_MIRROR_BODY_LIMIT_RAD = math.radians(90)
+_AHEAD_OR_BEHIND_RAD = math.radians(12)  # A wake heard this close to the current gaze, with no face: behind.
 # A coordinated wake turn pauses (no new writes) through a WebRTC keyframe stall this short; longer ends it.
 # Microphone bearing is a few degrees off; accept the caller's face this far past the committed gaze.
 _HANDOFF_MARGIN_RAD = math.radians(15)
@@ -120,6 +125,12 @@ _RECENTER_THRESHOLD_RAD = math.radians(10)  # Re-centre between interactions whe
 # fault. The robot finishes its last submitted target, nothing new is written until feedback returns, and
 # the fresh pose is then re-verified by every envelope and error check. Longer gaps end the turn quietly.
 _FEEDBACK_GAP_GRACE_S = 3.0
+# A lost SDK connection (a command that never reached the robot) is the only fault that clears itself,
+# and only through the same verified-recovery check as the operator's Clear (fresh feedback after the
+# fault, motors enabled, stationary over two samples). Stalls, pose and tracking faults still wait for
+# the operator. User decision 2026-12-07.
+_AUTO_CLEAR_FAULTS = frozenset({"sdk_set_target_failed"})
+_AUTO_CLEAR_PROBE_S = 0.5  # Spacing between the two stationary samples (clear_motion_fault needs 0.3–2 s).
 _SCAN_STALL_S = 0.8  # The head made no progress for this long near the bearing: start looking around.
 _SCAN_STALL_RAD = math.radians(10)
 # While parked and listening the head settles ~2-3° under load (live 13:06:35 reset the listener twice).
@@ -406,6 +417,7 @@ class MovementManager:
         # Re-arm the same supervised trial after every turn, handoff or verified hold (no per-turn ARM).
         self._continuous = continuous_follow_voice
         self._tracking_gap_since: float | None = None
+        self._tracking_gap_long = False  # Logged once per long feedback gap during face tracking.
         # Auto-armed continuous Follow Voice wakes and settles the robot before the worker starts.
         self._startup_wake = bool(startup_wake and continuous_follow_voice)
         self._rearm_callables: tuple[Callable[[float], bool], Callable[[float], bool]] | None = None
@@ -416,6 +428,7 @@ class MovementManager:
         self._skip_recenter_once = False  # A failed re-centre listens from where it stopped instead.
         self._voice_trial_generation = 0
         self._fault_clear_probe: tuple[float, float, float] | None = None
+        self._auto_clear_at = float("-inf")  # Last automatic recovery check after a lost connection.
         self.current_robot = current_robot
         self.supervised_shadow = supervised_shadow or supervised_head_test or stationary
         self._stationary = stationary
@@ -588,6 +601,7 @@ class MovementManager:
 
     def _coordinated_turn_plan(
         self, start_yaw: float, start_body: float, target_yaw: float, body_goal: float | None = None,
+        body_limit: float = _BODY_YAW_LIMIT_RAD,
     ) -> tuple[float, float] | None:
         """Return (body target, gaze target) for a coordinated turn, or None if it cannot move toward it.
 
@@ -601,7 +615,7 @@ class MovementManager:
         if abs(neck_keep) > neck_limit:
             return None
         body = body_goal if body_goal is not None else target_yaw - neck_keep
-        body = max(-_BODY_YAW_LIMIT_RAD, min(_BODY_YAW_LIMIT_RAD, body))
+        body = max(-body_limit, min(body_limit, body))
         yaw = max(body - neck_limit, min(body + neck_limit, target_yaw))
         if body_goal is not None:
             moves = max(abs(body - start_body), abs(yaw - start_yaw)) > _SETTLED_ERROR_RAD
@@ -644,6 +658,7 @@ class MovementManager:
         plan = (
             self._coordinated_turn_plan(
                 trial.start_yaw, start_body, yaw_c, body_goal=0.0 if trial.recenter else None,
+                body_limit=_MIRROR_BODY_LIMIT_RAD if trial.mirror_tried else _BODY_YAW_LIMIT_RAD,
             ) if self._coordinated_body else None
         )
         body_target = plan[0] if plan is not None else None
@@ -703,6 +718,7 @@ class MovementManager:
         """Allow the feedback-regulated turn to finish, plus the existing 2 s search window."""
         plan = self._coordinated_turn_plan(
             trial.start_yaw, trial.start[2], yaw_c, body_goal=0.0 if trial.recenter else None,
+            body_limit=_MIRROR_BODY_LIMIT_RAD if trial.mirror_tried else _BODY_YAW_LIMIT_RAD,
         )
         body_target, gaze = plan if plan is not None else (trial.start[2], yaw_c)
         body_travel = abs(body_target - trial.start[2])
@@ -752,6 +768,15 @@ class MovementManager:
             "max_step_rad": self._trial_step_rad,
             "side_step_limit_rad": min(self._trial_step_rad, math.radians(45)),
         }
+
+    def _auto_clear_connection_fault(self, now: float) -> None:
+        """Clear a lost-connection fault once verified recovery passes. Runs on the movement thread."""
+        if self._motion_fault not in _AUTO_CLEAR_FAULTS or now - self._auto_clear_at < _AUTO_CLEAR_PROBE_S:
+            return
+        self._auto_clear_at = now
+        fault = self._motion_fault
+        if self.clear_motion_fault() == "cleared":
+            logger.info("Connection back: motion fault %s cleared automatically after verified recovery", fault)
 
     def clear_motion_fault(self) -> str:
         """Clear a latched motion fault on explicit operator request, only after verified recovery.
@@ -812,7 +837,8 @@ class MovementManager:
             if self._voice_trial is not None or now < self._rearm_at:
                 return
             if self._motion_fault is not None:
-                # A motion fault is never cleared automatically: it waits for clear_motion_fault().
+                # Only a lost connection clears itself (_auto_clear_connection_fault); every other
+                # motion fault waits for the operator's clear_motion_fault().
                 return
             self._rearm_at = now + 1.0
             self._voice_trial_result = "awaiting_arm"
@@ -1185,6 +1211,7 @@ class MovementManager:
         offscreen_measured_yaw: Callable[[], float | None] | None = None,
         dry_run: bool = False,
         wake_side: int | None = None,
+        nobody_in_view: bool = False,
     ) -> dict[str, Any]:
         """Publish a bounded world-yaw step (offscreen voice) via the face controller.
 
@@ -1294,6 +1321,21 @@ class MovementManager:
                 result["decision"] = "shadow_target_validated"
                 return result
             yaw_c = float(plan["commanded_yaw_rad"])
+            if (
+                trial is not None and coordinated and wake_side is None and not trial.mirror_tried
+                and nobody_in_view and abs(yaw_c - current) < _AHEAD_OR_BEHIND_RAD
+            ):
+                # Live 2026-12-07 14:00: "Hey Reachy" read as straight ahead with nobody in view (a face in
+                # front would have been matched), so the caller is behind; the array cannot tell front from
+                # back. Turn around within the mirror body cap instead of ending without a turn.
+                behind_side = 1.0 if yaw_c >= current else -1.0
+                reach = _MIRROR_BODY_LIMIT_RAD + min(self.tracking_settings.yaw_limit, HEAD_BODY_YAW_LIMIT_RAD) - math.radians(5)
+                trial.heard_yaw, trial.mirror_tried = yaw_c, True
+                yaw_c = max(-reach, min(reach, current + behind_side * math.pi))
+                logger.info(
+                    "Follow Voice heard the wake straight ahead with nobody in view; turning around to %.0f°",
+                    math.degrees(yaw_c),
+                )
             if trial is not None:
                 # Positive yaw turns toward the robot's left. The wake fixes one side of the envelope.
                 side = 1 if yaw_c > trial.start_yaw else -1
@@ -2408,13 +2450,19 @@ class MovementManager:
                     gap_since = self._tracking_gap_since
                     if sample is not None:
                         logger.info("Face tracking feedback gap closed; re-verifying pose")
-                        self._tracking_gap_since = None
+                        self._tracking_gap_since, self._tracking_gap_long = None, False
                         self._motion_feedback_epoch = sample.feedback_epoch
                         reason = None
-                    elif gap_since is None or now - gap_since <= _FEEDBACK_GAP_GRACE_S:
+                    else:
+                        # Write nothing until feedback returns, however long the Wi-Fi gap: a gap is not a pose
+                        # error (operator 2026-12-06), and a 4.8 s stall latched stale_head_feedback (live 15:00:37).
                         if gap_since is None:
                             self._tracking_gap_since = now
                             logger.info("Face tracking feedback gap: holding the last target until feedback returns")
+                        elif now - gap_since > _FEEDBACK_GAP_GRACE_S and not self._tracking_gap_long:
+                            self._tracking_gap_long = True
+                            logger.info("Face tracking feedback gap over %.0f s; still holding, no motor writes",
+                                        _FEEDBACK_GAP_GRACE_S)
                         return
                 if reason is not None:
                     if trial is not None and trial.wake_at is None:
@@ -2898,7 +2946,7 @@ class MovementManager:
         mirror = trial.start_yaw + mirror_relative
         # Aim no further than body plus neck can face (live 15:38: an unclamped 189° mirror drove the base into
         # its limit and faulted); the camera's half-FOV covers the rest of the way behind.
-        reach = _BODY_YAW_LIMIT_RAD + min(self.tracking_settings.yaw_limit, HEAD_BODY_YAW_LIMIT_RAD) - math.radians(5)
+        reach = _MIRROR_BODY_LIMIT_RAD + min(self.tracking_settings.yaw_limit, HEAD_BODY_YAW_LIMIT_RAD) - math.radians(5)
         mirror = max(-reach, min(reach, mirror))  # Clamp unwrapped: 189° means "behind on the left", not -171°.
         if abs(mirror - trial.start_yaw) - abs(relative) < math.radians(20):
             return False  # The reachable mirror is no further than the first search.
@@ -3256,6 +3304,7 @@ class MovementManager:
 
             # 1) Poll external commands
             self._poll_signals(loop_start)
+            self._auto_clear_connection_fault(loop_start)
             self._continuous_rearm(loop_start)
             if loop_start - self._motor_gate_sample_at >= 0.25:
                 self._read_motor_gate(loop_start)
