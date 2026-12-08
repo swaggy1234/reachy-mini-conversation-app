@@ -336,3 +336,41 @@ def test_track_snapshot_payload_has_no_vectors() -> None:
     dumped = json.dumps(payload)
     assert "embedding" not in dumped
     assert payload["tracks"][0]["label"] == "UNKNOWN"
+
+
+def test_dashboard_gallery_lists_and_deletes_samples(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The gallery lists a person's samples and deletes one sample or a whole person (same-origin only)."""
+    from reachy_mini_conversation_app.face_embeddings import FaceEncoder
+
+    monkeypatch.setattr(FaceEncoder, "encode", lambda self, image: np.eye(128, dtype=np.float32)[int(image.mean()) % 128])
+    obs = reset_observatory_for_tests()
+    store = LocalIdentityStore(tmp_path)
+    store.enroll("Sraghvi", np.full((160, 160, 3), 0, dtype=np.uint8))
+    store.enroll("Sraghvi", np.full((160, 160, 3), 0, dtype=np.uint8))
+    store.enroll("Joe", np.full((160, 160, 3), 1, dtype=np.uint8))
+    router = DashboardRouter(identity_store_provider=lambda: store)
+    token = json.dumps({"token": obs.session_token}).encode()
+    login = _FakeHandler(path="/api/session/login", method="POST",
+                         headers={"Host": "127.0.0.1:8765", "Content-Length": str(len(token))}, body=token)
+    router.handle(login)  # type: ignore[arg-type]
+    cookie = "reachy_dash_session=" + login.response_headers["Set-Cookie"].split("reachy_dash_session=")[1].split(";")[0]
+    me = store.profile_id("Sraghvi")
+
+    listing = _FakeHandler(path=f"/api/people/samples?profile_id={me}", headers={"Host": "127.0.0.1:8765", "Cookie": cookie})
+    router.handle(listing)  # type: ignore[arg-type]
+    samples = json.loads(listing.wfile.getvalue())["samples"]
+    assert listing.status == 200 and len(samples) == 2
+    assert all(s["similarity_to_others"] == pytest.approx(1.0) for s in samples)
+
+    def post(path: str, payload: dict, origin: str = "http://127.0.0.1:8765") -> _FakeHandler:
+        body = json.dumps(payload).encode()
+        h = _FakeHandler(path=path, method="POST", body=body, headers={
+            "Host": "127.0.0.1:8765", "Origin": origin, "Cookie": cookie, "Content-Length": str(len(body))})
+        router.handle(h)  # type: ignore[arg-type]
+        return h
+
+    assert post("/api/people/delete-sample", {"sample_id": samples[0]["sample_id"]}, origin="http://evil").status == 403
+    assert post("/api/people/delete-sample", {"sample_id": samples[0]["sample_id"]}).status == 200
+    assert len(store.list_face_samples(me)) == 1
+    assert post("/api/people/forget", {"profile_id": store.profile_id("Joe")}).status == 200
+    assert [p["display_name"] for p in store.list_profile_summaries()] == ["Sraghvi"]

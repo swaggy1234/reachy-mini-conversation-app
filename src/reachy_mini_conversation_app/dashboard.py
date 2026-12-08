@@ -104,6 +104,15 @@ class DashboardRouter:
                 return
             self._enroll(handler)
             return
+        if method == "POST" and path in {"/api/people/delete-sample", "/api/people/forget"}:
+            if (
+                handler.headers.get("Origin") != "http://" + (handler.headers.get("Host") or "")
+                or not get_observatory().authorized(self._session(handler))
+            ):
+                self._json(handler, 403, {"error": "Open Face Insight locally to edit the gallery"})
+                return
+            self._edit_gallery(handler, path)
+            return
         if method != "GET":
             handler.send_error(405)
             return
@@ -151,6 +160,20 @@ class DashboardRouter:
                     "note": "Visible faces do not create profiles. Enrollment requires an explicit name (dashboard or spoken intro).",
                 },
             )
+            return
+        if path == "/api/people/samples":
+            store = self._store()
+            try:
+                profile_id = int((parse_qs(parsed.query).get("profile_id") or [""])[0])
+            except ValueError:
+                self._json(handler, 400, {"error": "profile_id must be an integer"})
+                return
+            name = store.profile_name(profile_id) if store is not None else None
+            if name is None:
+                self._json(handler, 404, {"error": "No such profile"})
+                return
+            self._json(handler, 200, {"profile_id": profile_id, "display_name": name,
+                                      "samples": store.list_face_samples(profile_id)})
             return
         if path == "/api/facts":
             store = self._store()
@@ -200,6 +223,35 @@ class DashboardRouter:
             self._json(handler, 500, {"error": str(exc)})
             return
         self._json(handler, 200, {"ok": True, **result})
+
+    def _edit_gallery(self, handler: BaseHTTPRequestHandler, path: str) -> None:
+        """Delete one face sample, or a whole person, from the local gallery."""
+        store, people = self._store(), self._people()
+        try:
+            size = int(handler.headers.get("Content-Length", "0"))
+            if not 0 < size <= 256:
+                raise ValueError("Invalid body length")
+            payload = json.loads(handler.rfile.read(size))
+            key = "sample_id" if path.endswith("delete-sample") else "profile_id"
+            target = int(payload[key])
+        except (ValueError, TypeError, KeyError):
+            self._json(handler, 400, {"error": "Invalid gallery request"})
+            return
+        if store is None:
+            self._json(handler, 503, {"error": "Gallery unavailable"})
+            return
+        if key == "sample_id":
+            removed = store.delete_face_sample(target)
+            logger.info("Dashboard deleted face sample %s: %s", target, removed)
+            self._json(handler, 200 if removed else 404, {"ok": removed})
+            return
+        name = store.profile_name(target)
+        if name is None:
+            self._json(handler, 404, {"error": "No such profile"})
+            return
+        removed = people.forget_guest(name) if people is not None else store.forget(name)
+        logger.info("Dashboard forgot profile %s (%s): %s", target, name, removed)
+        self._json(handler, 200 if removed else 404, {"ok": removed, "display_name": name})
 
     def _session(self, handler: BaseHTTPRequestHandler) -> str | None:
         raw = handler.headers.get("Cookie", "")

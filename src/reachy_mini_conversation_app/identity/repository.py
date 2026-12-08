@@ -289,6 +289,43 @@ class LocalIdentityStore:
         with self._lock, self._connect() as connection:
             return connection.execute("DELETE FROM profiles WHERE name = ?", (name.strip(),)).rowcount > 0
 
+    def list_face_samples(self, profile_id: int) -> list[dict[str, Any]]:
+        """One profile's face templates (metadata, no embeddings) with each one's mean similarity to its siblings."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id, embedding, model, source, trusted, quarantined, created_at FROM face_vectors "
+                "WHERE profile_id = ? ORDER BY created_at, id",
+                (int(profile_id),),
+            ).fetchall()
+        current = [(int(r[0]), _normalise_embedding(np.frombuffer(r[1], dtype=np.float32))) for r in rows if r[2] == FACE_MODEL]
+        # A template far below its siblings may be someone else's face saved under this name.
+        sims: dict[int, float] = {}
+        if len(current) > 1:
+            matrix = np.stack([vector for _, vector in current])
+            gram = matrix @ matrix.T
+            for i, (sample_id, _) in enumerate(current):
+                sims[sample_id] = float((gram[i].sum() - gram[i, i]) / (len(current) - 1))
+        return [
+            {
+                "sample_id": int(r[0]), "model": str(r[2]), "source": str(r[3] or ""),
+                "trusted": bool(r[4]), "quarantined": bool(r[5]),
+                "created_ms": int(r[6]) if r[6] is not None else None,
+                "current_model": r[2] == FACE_MODEL, "similarity_to_others": sims.get(int(r[0])),
+            }
+            for r in rows
+        ]
+
+    def delete_face_sample(self, sample_id: int) -> bool:
+        """Delete one face template; the profile and its other templates stay."""
+        with self._lock, self._connect() as connection:
+            return connection.execute("DELETE FROM face_vectors WHERE id = ?", (int(sample_id),)).rowcount > 0
+
+    def profile_name(self, profile_id: int) -> str | None:
+        """Return the name stored for a profile id, or None."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT name FROM profiles WHERE id = ?", (int(profile_id),)).fetchone()
+        return str(row[0]) if row else None
+
     def list_profile_summaries(self) -> list[dict[str, Any]]:
         """Read-only profile browser rows (no embeddings, images, or audio)."""
         with self._connect() as connection:

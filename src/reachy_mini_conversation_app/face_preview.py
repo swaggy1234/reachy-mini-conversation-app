@@ -503,6 +503,13 @@ class FacePreview:
   #mpPeople .row{{font-size:12px;padding:4px 0;border-bottom:1px solid #1c2530}}
   a{{color:var(--accent)}}
   .warn{{color:var(--warn);font-size:12px;margin-top:12px}}
+  #gallery li{{cursor:pointer;padding:6px 8px;border-radius:6px;list-style:none}}
+  #gallery li:hover,#gallery li[aria-selected="true"]{{background:#1a2330}}
+  #samples table{{width:100%;border-collapse:collapse;font-size:12px}}
+  #samples td,#samples th{{padding:4px;border-bottom:1px solid #243041;text-align:left}}
+  #samples td button{{margin:0;padding:3px 6px;width:auto}}
+  button.danger{{background:#5a1d24;border-color:#8a2a36}}
+  .odd{{color:var(--warn)}}
 </style>
 </head><body>
 <div id="layout">
@@ -587,6 +594,12 @@ class FacePreview:
     <section id="faceGalleryPanel" hidden>
       <h2>Face gallery <span id="galleryCount"></span></h2>
       <ul id="gallery" aria-live="polite"></ul>
+      <div id="samples" hidden>
+        <h3 id="samplesTitle"></h3>
+        <p class="muted" style="font-size:12px">Only face templates are stored, not photos. "Match" is how similar a sample is to this person's other samples; a low one (orange) may be someone else's face.</p>
+        <table><thead><tr><th>#</th><th>Saved</th><th>Source</th><th>Match</th><th></th></tr></thead><tbody id="sampleRows"></tbody></table>
+        <button id="forgetPerson" class="danger" type="button">Delete this whole person</button>
+      </div>
       <button id="refreshPeople" class="secondary">Refresh gallery</button>
     <label>Name for selected track</label>
     <input id="name" placeholder="e.g. Sraghvi" value="Sraghvi"/>
@@ -881,6 +894,64 @@ async function faceData(path) {{
   if (!res.ok) throw new Error("Request failed");
   return res.json();
 }}
+let openProfile = null;
+function hideSamples() {{
+  openProfile = null;
+  document.getElementById("samples").hidden = true;
+}}
+async function galleryPost(path, body) {{
+  if (!(await ensureSession())) {{ alert("Open this page from http://127.0.0.1 to edit the gallery"); return null; }}
+  const res = await fetch(path, {{
+    method: "POST", headers: {{ "Content-Type": "application/json" }}, credentials: "same-origin",
+    body: JSON.stringify(body),
+  }});
+  const data = await res.json().catch(() => ({{}}));
+  if (!res.ok) {{ alert(data.error || "Gallery change failed"); return null; }}
+  return data;
+}}
+async function showSamples(profileId) {{
+  let data;
+  try {{ data = await faceData("/api/people/samples?profile_id=" + encodeURIComponent(profileId)); }}
+  catch (_) {{ alert("Could not load samples"); return; }}
+  openProfile = profileId;
+  document.getElementById("samples").hidden = false;
+  document.getElementById("samplesTitle").textContent = data.display_name + " · " + data.samples.length + " samples";
+  document.getElementById("forgetPerson").onclick = async () => {{
+    if (!confirm("Delete " + data.display_name + " completely (face samples, voice, notes)? This cannot be undone.")) return;
+    if (await galleryPost("/api/people/forget", {{ profile_id: profileId }})) {{
+      setStatus("Deleted " + data.display_name);
+      hideSamples();
+      refreshGallery();
+    }}
+  }};
+  document.getElementById("sampleRows").replaceChildren(...data.samples.map((sample, i) => {{
+    const row = document.createElement("tr");
+    const saved = sample.created_ms ? new Date(sample.created_ms).toLocaleString() : "unknown (legacy)";
+    const sim = sample.similarity_to_others;
+    const cells = [String(i + 1), saved, sample.source + (sample.current_model ? "" : " · old model"),
+                   sim == null ? "—" : sim.toFixed(2)];
+    cells.forEach((text, k) => {{
+      const td = document.createElement("td");
+      td.textContent = text;
+      if (k === 3 && sim != null && sim < 0.45) td.className = "odd";
+      row.appendChild(td);
+    }});
+    const td = document.createElement("td");
+    const del = document.createElement("button");
+    del.type = "button"; del.className = "danger"; del.textContent = "Delete";
+    del.onclick = async () => {{
+      if (!confirm("Delete sample " + (i + 1) + " of " + data.display_name + "?")) return;
+      if (await galleryPost("/api/people/delete-sample", {{ sample_id: sample.sample_id }})) {{
+        await showSamples(profileId);
+        refreshGallery();
+      }}
+    }};
+    td.appendChild(del);
+    row.appendChild(td);
+    return row;
+  }}));
+  refreshGallery();
+}}
 async function refreshGallery() {{
   const list = document.getElementById("gallery");
   const count = document.getElementById("galleryCount");
@@ -892,9 +963,12 @@ async function refreshGallery() {{
       const row = document.createElement("li");
       row.textContent = (profile.display_name || profile.profile_id) + " · "
         + (profile.face_template_count ?? 0) + " face samples";
+      row.setAttribute("aria-selected", String(profile.profile_id === openProfile));
+      row.onclick = () => showSamples(profile.profile_id);
       return row;
     }}));
     if (!profiles.length) list.textContent = "No enrolled people.";
+    if (openProfile != null && !profiles.some(p => p.profile_id === openProfile)) hideSamples();
   }} catch (_) {{
     list.textContent = "Gallery unavailable.";
   }}
